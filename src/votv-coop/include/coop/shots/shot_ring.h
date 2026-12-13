@@ -26,6 +26,7 @@ struct Entry {
     uint8_t  attemptsLeft = 0; // entries the judge may still look at, applied or refused: twice the row's hits
     bool     blastSpent = false;
     bool     expiryNoted = false;  // its life has passed and the ring has counted that
+    bool     rpgEnvelopeNoted = false;  // count the first rejected pose, still check every sample
     float    origin[3]  = {};
     float    dir[3]     = {};
     float    end[3]     = {};
@@ -33,6 +34,7 @@ struct Entry {
     // The peers the shot's cue reached (bit 0 the host itself): its SPENT goes to the same ones, once. Empty when no cue
     // was sent or SPENT has gone.
     coop::players::SlotMask cueMask;
+    uint32_t rpgViewerWorld[coop::players::kMaxPeers] = {};
 };
 
 inline constexpr size_t kCap = 128;
