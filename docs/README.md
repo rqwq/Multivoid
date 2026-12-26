@@ -11,6 +11,7 @@ mod and the rules for changing it.
 | | |
 |---|---|
 | [install.md](install.md) | Install, update, uninstall. The single owner of that text; the README and every release only link here |
+| [rules.md](rules.md) | Who decides what: the server rules the host sets, the host's own settings, your player choices and your own machine, and what a joiner sees |
 | [../SECURITY.md](../SECURITY.md) | What the mod does and does not protect, and how to report a vulnerability. Read the "what does not hold" part before hosting for strangers |
 | [../README.md](../README.md) | The front page: what works today, where to get builds, who contributed |
 | [credits.md](credits.md) | Every outside code contribution, report and review that changed the mod, and what shipped from it; each code contributor's story is a page in [credits-code/](credits-code/) |
@@ -26,7 +27,7 @@ Start here, in this order:
 | [scope.md](scope.md) | What is and is not replicated. This one is law: anything not listed is deliberately not synced |
 | [devs-gauntlet.md](devs-gauntlet.md) | The game developers' public statement on why multiplayer mods fail, and the answer to each claim. It is the bar this project builds to |
 | [feasibility.md](feasibility.md) | Whether this is possible at all, answered with measurements |
-| [roadmap.md](roadmap.md) | Where it is going: the phases and where we are in them |
+| [roadmap.md](roadmap.md) | Where it is going in the long run |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | The rules a change must respect, and the shape a commit and a doc must have |
 
 Then, if you are going to touch code:
@@ -56,7 +57,9 @@ messages, the late-join answer, the known limits with their evidence, and the co
 | | |
 |---|---|
 | [join.md](join.md) | Joining a game: admission, the save transfer, the connect replay, the join window, and the late-join rule every lane answers |
-| [players.md](players.md) | The remote player: the puppet, the pose stream, names, skins, damage, death, sleep, inventory, moderation |
+| [players.md](players.md) | The remote player: the puppet, the pose stream, names, skins, damage, death, sleep, inventory |
+| [motion.md](motion.md) | Smooth motion: the three clocks, the window and the delayed ring, what a jump or a silence shows, what still moves 60 times a second |
+| [moderation.md](moderation.md) | The roster, kick and ban, the host's commands, the rights a friend is given, the cheats |
 | [props.md](props.md) | Props: identity, the birth and death seams, holding and throwing, containers, the props that change on their own |
 | [props-switches.md](props-switches.md) | A light's, the hot plate's or the smoke alarm's switch, the butter churn and a custom picture: the host's state, a client's press asked and judged, the plate's heat level, the joiner's snapshot |
 | [props-buckets.md](props-buckets.md) | Buckets and cement bags: the host's water and concrete, the rows, a client's verbs as asked families, a dropped item's record gate |
@@ -79,10 +82,10 @@ messages, the late-join answer, the known limits with their evidence, and the co
 | [kitchen-and-media.md](kitchen-and-media.md) | The microwave, the mini oven and the grill, the placed radios and TVs, the ATV's radio, and the 3D printer and what it prints |
 | [base-computer.md](base-computer.md) | The base laptop and the economy: the balance, upgrades, the laptop's tab and inbox, shop orders, the coin gun, the floppy slot |
 | [vehicles.md](vehicles.md) | The ATV: a mirror that runs the vehicle's physics natively and is steered, the two authority predicates, the condition that travels |
-| [ui.md](ui.md) | The native screens, the F1 overlay, the HUD, and the game's notifications |
+| [ui.md](ui.md) | The native screens, the Tools window, the HUD, and the game's notifications |
 | [send-path.md](send-path.md) | How fast each connection is paced, measured rather than configured; who may fill a send buffer, and where a held-back send waits |
 | [master-server.md](master-server.md) | The lobby list, the join brokering, the signaling relay and TURN, self-hosting |
-| [voice-and-chat.md](voice-and-chat.md) | Host-authored chat and its history, proximity voice over the same connection |
+| [voice-and-chat.md](voice-and-chat.md) | Host-authored chat and its history, pings, proximity voice over the same connection |
 
 And the two maps:
 

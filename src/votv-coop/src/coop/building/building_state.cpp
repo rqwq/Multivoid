@@ -25,19 +25,19 @@ namespace W  = coop::save_record_wire;
 namespace SR = ue_wrap::save_record;
 namespace N  = coop::net;
 
-// The walls and posters, the laid pieces, then the nails: the last kNailCount names are the nail classes.
+// The walls, posters and rugs, the other laid pieces, then the nails: the last seven names are kNailClasses.
 constexpr const wchar_t* kFamily[] = {L"customWall_C",     L"customWall_unfinished_C", L"customWall_wetConcrete_C",
                                       L"customWall_rad_C", L"poster_C",                L"poster_c_C",
-                                      L"poster_treehouse_C", L"rug_C",                 L"rug_c_C",
+                                      L"poster_treehouse_C", kRugClasses[0],           kRugClasses[1],
                                       L"sticker_C",        L"xmaslight_C",             L"faucet_C",
-                                      L"candle_C",         L"nail_C",                  L"nail_ax_C",
-                                      L"nail_ax_super_C",  L"nail_ball_C",             L"nail_long_C",
-                                      L"nail_super_C",     L"nail_pin_C"};
+                                      L"candle_C",         kNailClasses[0],            kNailClasses[1],
+                                      kNailClasses[2],     kNailClasses[3],            kNailClasses[4],
+                                      kNailClasses[5],     kNailClasses[6]};
 static_assert(sizeof(kFamily) / sizeof(kFamily[0]) == kFamilyCount, "kFamilyCount names the family's classes");
-constexpr size_t kNailCount = 7;
 constexpr float kMaxScale = 100.f;  // a sanity bound on a record's scale components, no measurement behind it
 constexpr size_t kKeyBytes = 31;    // a WireKey's data
 constexpr size_t kClassBytes = 63;  // a WireClassName's data
+constexpr size_t kRugTextMax = 255;  // a Windows file name's own limit, in UTF-16 units
 constexpr std::chrono::seconds kSweepEvery{1};
 constexpr std::chrono::seconds kAssemblyTtl{10};
 
@@ -139,6 +139,24 @@ bool LaidRecordInBounds(const SR::SaveRecord& r, const char*& why) {
     return true;
 }
 
+// A rug's record is exactly what its getData writes: ints[0] {type, skin}, strings an empty group (its base writes none) and
+// {name, the picture's file name}, and no other group. A name or a file name longer than a Windows file name, or with a
+// control character, names nothing; any other text is taken, so a picture's name never keeps a rug from a client.
+bool RugRecordInBounds(const SR::SaveRecord& r, const char*& why) {
+    if (r.ints.size() != 1 || r.ints[0].size() != 2) return Bad(why, "a rug record whose ints are not one group of two");
+    if (r.strings.size() != 2 || !r.strings[0].empty() || r.strings[1].size() != 2)
+        return Bad(why, "a rug record whose strings are not an empty group and a group of two");
+    for (const std::wstring& s : r.strings[1]) {
+        if (s.size() > kRugTextMax) return Bad(why, "a rug name longer than a file name");
+        for (wchar_t c : s)
+            if (c < 0x20) return Bad(why, "a rug name with a control character");
+    }
+    if (!r.bools.empty() || !r.floats.empty() || !r.vectors.empty() || !r.rotators.empty() || !r.classes.empty() ||
+        !r.transforms.empty() || !r.bytes.empty() || !r.names.empty() || !r.nested.empty() || r.nestedCarried)
+        return Bad(why, "a rug record with a group its getData never writes");
+    return true;
+}
+
 bool InBounds(const SR::SaveRecord& r, const std::wstring& cls, const char*& why) {
     if (!IsFamilyName(r.className)) return Bad(why, "a record of a class outside the family");
     if (!cls.empty() && !SameClassName(r.className, cls.c_str())) return Bad(why, "a record whose class is not the op's");
@@ -158,6 +176,7 @@ bool InBounds(const SR::SaveRecord& r, const std::wstring& cls, const char*& why
     if (IsHealthWallName(r.className) && !r.floats.empty() && !r.floats[0].empty() && r.floats[0][0] < 0.f)
         return Bad(why, "a wall record with negative health");
     if (!r.signals.empty()) return Bad(why, "a record with signal rows");
+    if (IsRugName(r.className)) return RugRecordInBounds(r, why);
     if (!LaidRecordInBounds(r, why)) return false;
     return !IsNailName(r.className) || NailRecordInBounds(r, why);
 }
@@ -229,9 +248,15 @@ bool IsFamilyName(const std::wstring& name) {
 
 const wchar_t* FamilyName(size_t index) { return index < kFamilyCount ? kFamily[index] : nullptr; }
 
+bool IsRugName(const std::wstring& name) {
+    for (const wchar_t* cls : kRugClasses)
+        if (SameClassName(name, cls)) return true;
+    return false;
+}
+
 bool IsNailName(const std::wstring& name) {
-    for (size_t i = kFamilyCount - kNailCount; i < kFamilyCount; ++i)
-        if (SameClassName(name, kFamily[i])) return true;
+    for (const wchar_t* cls : kNailClasses)
+        if (SameClassName(name, cls)) return true;
     return false;
 }
 
@@ -242,8 +267,9 @@ bool NailEndKeyCarriable(const std::wstring& key) {
 bool NailBroken(const SR::SaveRecord& rec) { return !rec.bools.empty() && !rec.bools[0].empty() && rec.bools[0][0] != 0; }
 
 bool IsHealthWallName(const std::wstring& name) {
-    return SameClassName(name, L"customWall_C") || SameClassName(name, L"customWall_wetConcrete_C") ||
-           SameClassName(name, L"customWall_rad_C");
+    for (const wchar_t* cls : kHealthWallClasses)
+        if (SameClassName(name, cls)) return true;
+    return false;
 }
 
 bool EncodeBirth(uint32_t eid, bool damaged, const std::wstring& key, const std::wstring& cls, const SR::SaveRecord& rec,

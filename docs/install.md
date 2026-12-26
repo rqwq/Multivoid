@@ -26,10 +26,10 @@
 > deal, but it is far from finished and some game systems are untouched
 > entirely.
 >
-> If something breaks, a report genuinely helps: press F1, open Report a bug,
+> If something breaks, a report genuinely helps: open Settings > Multiplayer: Help > Report a bug,
 > describe what you were doing and press Save report. It writes a zip file in
 > the `multivoid_reports` folder beside the game's executable; open it to see
-> what is inside, then attach it to your message. Other players' addresses,
+> what is inside, then attach it to a GitHub issue. Other players' addresses,
 > player ids and your Windows user folder are replaced by placeholders. Testers
 > who send good reports get credited, permanently.
 
@@ -42,7 +42,7 @@ uninstall.
 ## What you need
 
 - **Voices of the Void 0.9.0n** (each mod build targets one game version; the
-  release page and the in-game Multiplayer entry both show the pair).
+  release page and the main menu both show the pair).
 - A mod manager -- [r2modman](https://thunderstore.io/c/voices-of-the-void/) or
   the Thunderstore Mod Manager. Every route below except the last one uses it,
   and it installs the loader for you.
@@ -109,12 +109,12 @@ and no listing, and it is shorter than what follows.
    inside your game install -- so that the file
    `...\Mods\Multivoid\dlls\main.dll` exists.
    That folder holds `dlls\main.dll.sig`, the release signature: without it the game reports
-   the build as unofficial.
+   the build as unsigned.
 3. If the zip has a `pak\` folder (the player-model skins), copy its **contents**
    into `WindowsNoEditor\VotV\Content\Paks\LogicMods\multivoid`
    (create the folder if it does not exist). Without this step other players'
    scientist models fall back to the stock body on your screen.
-4. Start the game. The main menu now has a **Multiplayer** entry showing the
+4. Start the game. The main menu now has a **Join a game** entry and shows the
    Multivoid version -- that is how you know the mod loaded.
 
 ## Linux (Steam Proton)
@@ -128,9 +128,10 @@ WINEDLLOVERRIDES="dwmapi.dll,main.dll,UE4SS=n,b" %command%
 ```
 
 The names do not change between Multivoid builds, so this line survives updates. Players
-reported it working in [#4](https://github.com/VOTV-MP/Multivoid/issues/4). The overlay draws
-on DirectX 11, DirectX 12 and Vulkan; if the chat, the name tags or the F1 menu are still
-missing, start the game on DirectX 11 (add `-dx11` after `%command%`) and tell us in an issue.
+reported it working in [#4](https://github.com/VOTV-MP/Multivoid/issues/4). The mod's screens
+are the game's own widgets, so they draw on whatever the game renders with, DirectX 11,
+DirectX 12 or Vulkan `[?]`; if the chat, the name tags or another part of the mod's screen are
+missing, tell us in an issue.
 
 ## Upgrading from an old (pre-mod-folder) install
 
@@ -145,14 +146,22 @@ from the folder that contains `VotV-Win64-Shipping.exe`, then install normally.
   version.
 - Manual: overwrite the `Mods\Multivoid` folder with the new zip's `mod\`
   contents.
+- **An update or a reinstall through a mod manager empties the mod's folder**, and what the mod
+  keeps for you is in it. To keep your player, your settings, your bans and your guests'
+  inventories, copy the files named under [Your files](#your-files) out before and back after,
+  with the game closed `[?]`.
+- Coming from build 397: those files are in
+  `%LOCALAPPDATA%\VotV\Saved\SaveGames\multivoid`. Update first; then, with the game closed, copy
+  what that folder holds into the mod's folder, replacing any file of the same name.
 - Host and joiners must run the **same build** — the game refuses a mismatched
   join with a popup telling you which side is older.
 
 ## Playing
 
-- **Host**: Multiplayer menu → host. Your world and save are the session's
-  single source of truth.
-- **Join**: pick a lobby in the server browser, or connect directly by IP.
+- **Host**: in the main menu choose Start game, pick a save, then **Host this game
+  (multiplayer)**. Your world and save are the session's single source of truth.
+- **Join**: in the main menu choose **Join a game**, then a server of the list, **Join by code**,
+  or **Join by IP** with the host's address (an Open port game; see the README's Play section).
 
 ## Uninstall
 
@@ -160,36 +169,72 @@ from the folder that contains `VotV-Win64-Shipping.exe`, then install normally.
 - Manual: delete the `Mods\Multivoid` folder. The game boots completely stock
   without it (UE4SS may remain; it does nothing on its own).
 
-The `Mods\Multivoid` folder also holds everything the mod keeps for itself: your settings
-(`multivoid.ini` and `multivoid.ini.example`), your hosted server's folder `multivoid_servers`, the
-players' saved inventories in `coop_players`, `multivoid-players.txt` and `multivoid_thanks.txt`.
-Deleting it removes them with the mod (under a mod manager, the same folder inside the manager's
-profile).
+Uninstalling takes what the mod keeps for you with it, since all of it is in the `Mods\Multivoid`
+folder (under a mod manager, the same folder inside the manager's profile): copy out what you want
+to keep first (see [Your files](#your-files)).
 
 For a full clean sweep, also delete the mod's diagnostics next to the
 executable unless noted (all optional — they only store logs and reports):
 `multivoid.log`, `multivoid.prev.log`, `multivoid-loaded.txt`, `multivoid-compat-report.txt`, the
 folder `multivoid_reports` (your saved bug reports), the folder `multivoid_locale` if you made
 one (your translations), the skin-pak folder
-`VotV\Content\Paks\LogicMods\multivoid` if you created one, and, from builds before this
-one, the files `multivoid.ini`, `multivoid.ini.example`, `multivoid-players.txt`,
+`VotV\Content\Paks\LogicMods\multivoid` if you created one, and, from early builds that kept
+them there, the files `multivoid.ini`, `multivoid.ini.example`, `multivoid-players.txt`,
 `multivoid_thanks.txt`, `multivoid-banlist.txt` and the folders `multivoid_servers` and
 `coop_players` (this build does not read them; the log names each once), and a folder
-`%LOCALAPPDATA%\Multivoid` (this build does not read it). Your identity is a separate
-file in the mod's own folder, `Mods\Multivoid\multivoid_identity.key` (under a mod manager, the
-same folder inside the manager's profile), which only your Windows account can
-read (another account on the same PC that cannot read it keeps its own key beside it
-(if it may write that folder; otherwise each launch runs on a temporary identity and the
-log says so), as `multivoid_identity_<a code for that account>.key`). The file also records
-the PC it was made on: a copy placed on another PC, or in a game folder copied there, is set
-aside there (renamed `multivoid_identity.key.foreign-<time>`) and that PC makes a new identity,
-so an identity cannot be shared by copying files. If another program is holding that
-file when the game starts, that launch runs on a temporary identity and the log says so;
-nothing is written over the file and your inventory is back the next launch. Leave it unless
-you want a new identity: deleting it (and a `multivoid_identity_<code>.key` of yours beside
-it, if any) orphans the inventory hosts stored for you, and so does deleting the
-`Mods\Multivoid` folder, which holds it. A `multivoid_identity.key` left beside the executable
-by an earlier build is read no more (the log names it once); you can delete it.
+`%LOCALAPPDATA%\Multivoid` (this build does not read it). Build 397 left a folder
+`%LOCALAPPDATA%\VotV\Saved\SaveGames\multivoid`, which this build does not read either.
+
+## Your files
+
+What the mod keeps for you is in one place, the `Mods\Multivoid` folder (under a mod manager, the
+same folder inside the manager's profile):
+
+- `multivoid.ini`, your settings, with `multivoid.ini.example` beside it;
+- `multivoid_identity.key`, your [player key](#your-player-key);
+- `multivoid_servers`, your hosted servers, each with its bans, mutes, rights and action log;
+- `coop_players`, what the players you hosted carried, one folder per save;
+- `multivoid-players.txt`, the players you have seen, and `content_servers.txt`, your answers about
+  what servers offer to download;
+- downloaded custom content (`content`), skin pictures (`skin_thumbs`) and `multivoid_thanks.txt`.
+
+Outside it are the logs and reports beside the game's executable and, among the game's saves, the
+backups a host takes (`coop_backup`) and the transfer saves whose names begin with `zcoop_`.
+
+- **Do not send the `Mods\Multivoid` folder to anyone**: it holds your lobby password, the
+  addresses of players, your bans and your key. To share a world, send the one `.sav` file.
+- A `multivoid.ini` you paste in or replace is in force: nickname, port, lobby password and the
+  rest.
+- A server folder carries the mark of the PC its rights were made on, the file `home`. Rights under
+  another PC's mark are not in force: the next start renames the `permissions` folder to
+  `permissions.foreign-<time>`, the log says so, and the server starts with no rights given. A folder
+  with no mark, such as one an earlier version made, is taken as yours. If a mark cannot be compared
+  with this PC, no right is in force until you delete `home` and use `/mv reload`. Bans and mutes stay
+  in force `[?]`.
+
+## Your player key
+
+Your identity is one key file, `Mods\Multivoid\multivoid_identity.key` (under a mod manager, the
+same folder inside the manager's profile), which only your Windows account can read. Each mod folder
+has its own key, so two installs, or two mod manager profiles, are two players `[?]`.
+
+**To get a new identity, close the game and delete the key file**: the next start makes a new key,
+and hosts no longer give you your inventory back `[?]`.
+
+- The file is sealed to the Windows install that made it. A copy sent or carried to another PC gives
+  nobody your identity: it is set aside there (renamed `multivoid_identity.key.foreign-<time>`) and
+  that PC makes a new one. Reinstalling Windows, a new PC or a new Wine prefix does the same. Proton
+  9.0 gives each new prefix its own machine id, so this holds between Proton installs too (a prefix
+  made by an older Proton was not checked) `[?]`. The seal does not stop a program already running on
+  this PC as you.
+- A second Windows account that shares the mod folder and cannot read the key keeps its own beside
+  it, as `multivoid_identity_<a code for that account>.key`; where it may not write that folder, each
+  launch runs on a temporary identity and the log says so `[?]`.
+- A file that is not a readable key is set aside and a new one made. If the file cannot be opened
+  when the game starts (another program holds it), that run uses a temporary identity, the menu says
+  so, and nothing is written over the file. The menu also says when a new key could not be saved.
+- A `multivoid_identity.key` left beside the executable by an early build is read no more (the log
+  names it once); you can delete it.
 
 ## Troubleshooting
 
@@ -201,11 +246,13 @@ by an earlier build is read no more (the log names it once); you can delete it.
   restart the game.
 - **Version-mismatch popup when joining** — host and client run different
   builds. Whoever is older updates (see [Updating](#updating)).
-- **No Multiplayer entry in the main menu** — the mod did not load. Manager
+- **No Join a game entry in the main menu** — the mod did not load. Manager
   lane: make sure you launched through the manager. Manual lane: check that
   `...\Mods\Multivoid\dlls\main.dll` exists and that UE4SS is installed next to
   `VotV-Win64-Shipping.exe`.
 - **Modded game refuses to start under the manager** — a leftover
   `xinput1_3.dll` next to the game's executable makes the manager's loader
   abort. Delete it (see [Upgrading](#upgrading-from-an-old-pre-mod-folder-install)).
-- Still stuck? Ask in the [Discord](https://discord.gg/bA6tGBvGMN).
+- **Slow, or something breaks, with other mods installed** — Multivoid is not tested with other mods. When you host or
+  join, the game names them in a popup, once for each set of mods and versions; try without them first.
+- Still stuck? Open a [GitHub issue](https://github.com/VOTV-MP/Multivoid/issues/new) with the zip from Settings > Multiplayer: Help > Report a bug.

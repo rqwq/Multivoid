@@ -34,6 +34,10 @@ bool EnsureResolved();
 // so the object scan hub's one judgement per class holds. Game thread.
 bool IsAtv(void* obj);
 
+// True iff `obj` is the witch broom: its class or an ancestor is car1_witch_C, an ATV_C subclass with no rear deck. Read
+// by name from the object's own class chain, so it needs no loaded-class lookup. Game thread.
+bool IsWitchBroom(void* obj);
+
 // Every live ATV in the lineage (ATV_C and each subclass with an instance, the witch car included), one call per
 // actor with its object-array slot. Skips the class default objects and the objects a load has not handed to the
 // game thread yet or the engine is destroying; the caller still asks its own world and key questions. Walks the
@@ -142,15 +146,6 @@ bool WriteTrap(void* atv, bool v);
 // that does not dispatch. Game thread.
 bool ReadTpLocation(void* atv, FVector& out);
 
-// The game's OWN rig-consistent teleport: ATV_C::teleportVehicle(NewLocation, NewRotation) --
-// K2_SetActorLocation(bTeleport=true) + K2_SetActorRotation(bTeleportPhysics=true), and THEN it
-// re-places frontWheel_R onto ax_FR1, frontWheel_L onto ax_FL1 and backWheelRoot onto `back`
-// [V, disasm ATV.teleportVehicle @0..393]. This is the WARP primitive and the only transform the
-// sync layer ever writes: a bare SetActorLocation moves the ROOT only
-// (engine_attach.cpp:74-82) and leaves the constrained wheel bodies behind -- which is exactly
-// why the game ships two teleport forms. False on unresolved/null. Game thread.
-bool TeleportRig(void* atv, const FVector& loc, const FRotator& rot);
-
 // The step at which SpawnMirror failed. SpawnMirror reports it and logs nothing for it: the caller
 // (coop) says it once per key, since a replay asks again.
 enum class SpawnFail : uint8_t {
@@ -176,8 +171,7 @@ const char* SpawnFailText(SpawnFail why);
 // uses this when the host announces an ATV (AtvSpawn) that this peer does not hold.
 // `className` is validated to descend from ATV_C (trust boundary -- a peer could send any string).
 // Returns the spawned actor, or nullptr on resolve/spawn failure; nullptr WITHOUT spawning anything
-// when `key` is empty, the class has no key property, or the key does not convert to a name (the
-// string library not yet resolved included: ask fname_utils::Resolved() first to tell "not yet"). The
+// when `key` is empty, the class has no key property, or the key does not convert to a name. The
 // key is read back after the finish, exactly (the index and the prune file key case-sensitively): a
 // mirror born under another key is destroyed and nullptr returned. `why` (optional) names the failed
 // step; `bornKey` (optional) receives the key the read-back found on a KeyMismatch. Game thread only.

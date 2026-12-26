@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""data_paths_gate -- the mod's own data is built from its own folder, never from the exe's.
+"""data_paths_gate -- the mod's own data is never built from the exe's folder.
 
-Everything the mod keeps for itself (the ini, the server profile, the player profiles, the seen list,
-the thanks cache, the identity key) lives in `ue_wrap::paths::ModDataDir()`, so a copied game folder
-carries none of it and a manager's reinstall starts clean. `ue_wrap::paths::ExeDir()` is the game
-exe's folder: it stays the home of the logs, the reports, the dumps and what a player authors (a
-translator's `.po` files). A data builder written against `ExeDir()` again would put a file back
+What the mod keeps for itself is built from `ue_wrap::paths::ModDataDir()`, the mod's folder, so a copied
+game folder carries none of it: the settings, bans, rights, seen players, download answers, the player key
+(sealed to the PC), the players' stored inventories, downloaded content, skin pictures and the thanks cache.
+`ue_wrap::paths::ExeDir()` is the game exe's folder: it stays the home of the logs, the reports, the
+dumps and what a player authors (a translator's `.po` files). A data builder written against `ExeDir()` again would put a file back
 beside the exe, where a copy of the game folder carries it and a reinstall misses it. This gate holds,
 over `src/votv-coop/src` (comments and string literals set aside):
 
@@ -42,10 +42,9 @@ EXE_DIR_FILES = {
     "harness/screenshot.cpp": "coop-screenshots, a dev diagnostic",
     "coop/dev/dependency_dump.cpp": "the dev dump",
     "coop/dev/rehost_rejoin.cpp": "the rejoin trigger, a rig signal",
-    "coop/dev/f1_tour_drill.cpp": "the F1 tour's page trigger, a rig signal",
     "l10n/l10n.cpp": "multivoid_locale, a translator's own files, read only",
     "coop/player/skin_registry.cpp": "Content/Paks/LogicMods, the game's pak tree, read only",
-    "harness/mod_environment.cpp": "Mods/mods.txt and LogicMods, a census of other mods, read only",
+    "coop/mod_environment/mod_environment.cpp": "Mods/mods.txt and LogicMods, a census of other mods, read only",
     "ue_wrap/core/game_build.cpp": "the game's main pak, read only",
 }
 
@@ -54,7 +53,7 @@ EXE_PATH_FILES = {
     "ue_wrap/core/paths.cpp": "ExeDir itself",
     "loader/cppmod_entry.cpp": "the scan for an older mod DLL beside the exe",
     "harness/sdk_check.cpp": "the compatibility report's exe line",
-    "ue_wrap/core/reflection.cpp": "LogGameVersion, the exe's file version",
+    "ue_wrap/core/reflection_health.cpp": "LogGameVersion, the exe's file version",
 }
 
 EXE_DIR_CALL = re.compile(r"\bExeDir\s*\(")

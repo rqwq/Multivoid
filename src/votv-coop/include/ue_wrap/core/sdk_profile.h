@@ -53,6 +53,11 @@ inline constexpr const char* kSigFMemoryRealloc =
     "48 8B 0D ?? ?? ?? ?? 48 8B FA 48 85 C9 75 0C";
 inline constexpr size_t kGMallocLeaDispOff = 24;
 inline constexpr size_t kGMallocLeaEndOff  = 28;
+// UWorld::Tick(ELevelTick, float), by a stretch of its body with no wildcard, since UE4SS may detour its entry: the
+// entry is FunctionStart(match) and begins 48 8B C4, or with a jump another mod laid there. Found once in 0.9.0n and
+// once in 0.10.
+inline constexpr const char* kSigWorldTickBody =
+    "44 8B 40 10 48 8B 50 08 48 8B 59 20 48 89 5D A0 48 8D 73 48 48 85 DB 74";
 inline constexpr size_t kFMallocFreeVtOff    = 0x30;  // FMalloc::Free    vtable byte offset (UE4.27)
 inline constexpr size_t kFMallocReallocVtOff = 0x20;  // FMalloc::Realloc vtable byte offset (UE4.27)
 // EngineAlloc goes through FMalloc::Realloc(nullptr, size, align), the slot the signature is
@@ -86,39 +91,15 @@ inline constexpr size_t  kActor_BegunPlayByte = 0x5C;  // EActorBeginPlayState i
 inline constexpr uint8_t kActor_BegunPlayMask = 0xC0;
 inline constexpr uint8_t kActor_HasBegunPlay  = 0x80;  // HasBegunPlay (2) in those bits
 
-// FD3D11Viewport::PresentChecked(int32 SyncInterval): the overlay's draw seam, the once-per-frame
+// FD3D11Viewport::PresentChecked(int32 SyncInterval): the DirectX 11 present, the once-per-frame
 // choke point both Present paths funnel through (it reads the swapchain at this+0x70 and calls
 // IDXGISwapChain::Present at vtbl[8]). Hooked here, upstream of the DXGI vtable RTSS and OBS
-// hook, so RTSS cannot unlink it and OBS's capture sees our pixels. IDA sub_1416F4BA0; the /GS
-// displacement wildcarded.
+// hook, so RTSS cannot unlink it. IDA sub_1416F4BA0; the /GS displacement wildcarded.
 inline constexpr const char* kSigD3D11ViewportPresentChecked =
     "48 89 5C 24 18 55 56 57 48 81 EC B0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 "
     "C4 48 89 84 24 A0 00 00 00 33 F6 89 54 24 30 48 8B D9 40 B5 01 48 8B 89";
-// FD3D11Viewport::SwapChain (IDXGISwapChain*); validated by QueryInterface before use.
-inline constexpr size_t kD3D11Viewport_SwapChain = 0x70;
 
-// FD3D11Viewport::Resize(uint32,uint32,bool,EPixelFormat): the engine's own resize bracket. Its
-// ResizeBuffers call fails fatally while our render target view is outstanding, and an inline
-// hook on IDXGISwapChain::ResizeBuffers is one RTSS unlinks, so the release bracket hangs off the
-// engine side. Unique from 26 bytes after masking the /GS displacement at +14; 32 shipped. IDA
-// sub_141703750.
-inline constexpr const char* kSigD3D11ViewportResize =
-    "4C 8B DC 57 48 81 EC C0 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 "
-    "C4 48 89 84 24 80 00 00 00 49 89 5B";
-
-// FD3D12Viewport::ResizeInternal(): the DX12 resize bracket (the backend AddRefs up to 8 back
-// buffers behind one release). It takes only `this`: `mov edx,3` clobbers the second-argument
-// register and the extent is read from [rbx+0x90]; the four-argument Resize is its single caller
-// (image+0x1777110). A detour declares one parameter. Unique from 20 bytes with no wildcards; 32
-// shipped. IDA sub_14177E8B0.
-inline constexpr const char* kSigD3D12ViewportResizeInternal =
-    "48 8B C4 55 57 48 8D 68 A1 48 81 EC 98 00 00 00 48 89 58 20 "
-    "BA 03 00 00 00 48 89 70 E8 48 8B D9";
-
-// FD3D12Viewport::SwapChain (IDXGISwapChain*), the DX12 twin; the same runtime validation.
-inline constexpr size_t kD3D12Viewport_SwapChain = 0x60;
-
-// FD3D12Viewport::PresentInternal(int32 SyncInterval): the DX12 draw seam (109 bytes, one caller
+// FD3D12Viewport::PresentInternal(int32 SyncInterval): the DirectX 12 present (109 bytes, one caller
 // past the NeedsNativePresent() gate; reads the swapchain at viewport+0x60 and tail-jumps to
 // Present at vtbl[8]). Unique from 18 bytes with no wildcards; 32 shipped. IDA sub_14177E0E0.
 inline constexpr const char* kSigD3D12ViewportPresentInternal =
@@ -126,49 +107,15 @@ inline constexpr const char* kSigD3D12ViewportPresentInternal =
     "8B F9 85 D2 75 10 38 59 54 75 0B 38";
 
 // FVulkanViewport::Present (VulkanViewport.cpp, bool Present(Context, CmdBuffer, Queue, PresentQueue,
-// bLockToVsync)): the Vulkan renderer's once-per-frame engine seam, the one function that holds the
-// viewport (this) from which every handle the overlay's Vulkan half needs is read. Found by a stretch of
-// its body, not its prologue, since the prologue carries the frame size; the entry is
-// FunctionStart(match).
+// bLockToVsync)): the Vulkan renderer's once-per-frame engine seam. Found by a stretch of its body,
+// not its prologue, since the prologue carries the frame size; the entry is FunctionStart(match).
 inline constexpr const char* kSigVulkanViewportPresentBody =
     "0F B6 84 24 ?? ?? ?? ?? 45 32 ED 86 81 ?? ?? 00 00 45 33 FF 4C 89 4C 24 ?? 4D 8B F1 49 8B E8";
-
-// The EPixelFormat table the swapchain constructor reads (GPixelFormats, RHIDefinitions.h
-// FPixelFormatInfo): a rip-relative lea of the table, then the per-format Supported byte at +0x20 and the
-// PlatformFormat at +0x1C. The lea is at match + 3: its rel32 sits at match + 6 and the next instruction
-// at match + 10, so table = match + 10 + rel32.
-inline constexpr const char* kSigVulkanPixelFormatTable =
-    "4C 63 D8 48 8D 0D ?? ?? ?? ?? 45 32 C0 4B 8D 04 9B 38 5C C1 20 0F 84 ?? ?? ?? ?? 44 8B 54 C1 1C";
-inline constexpr size_t kVulkanPixelFormatTableRelOff  = 6;
-inline constexpr size_t kVulkanPixelFormatTableNextOff = 10;
-inline constexpr size_t kGPixelFormats_Stride         = 0x28;  // sizeof(FPixelFormatInfo)
-inline constexpr size_t kGPixelFormats_PlatformFormat = 0x1C;  // int32, the VkFormat the RHI fills in at init
-
-// Layouts of the Vulkan RHI's objects at the Present seam (UE 4.27 VulkanViewport.h:110-127,
-// VulkanDevice.h, VulkanSwapChain.h, VulkanQueue.h; read from the cook's code). FVulkanViewport:
-inline constexpr size_t kVkViewport_Device        = 0x18;   // FVulkanDevice* (FDeviceChild)
-inline constexpr size_t kVkViewport_PixelFormat   = 0x18C;  // int32 EPixelFormat, written back by the swapchain constructor
-inline constexpr size_t kVkViewport_SwapChain     = 0x198;  // FVulkanSwapChain*
-inline constexpr size_t kVkViewport_WindowHandle  = 0x1A0;  // HWND
-// FVulkanDevice, FVulkanDynamicRHI, FVulkanQueue:
-inline constexpr size_t kVkDevice_VkDevice        = 0x8;     // VkDevice
-inline constexpr size_t kVkDevice_PhysicalDevice  = 0x958;   // VkPhysicalDevice
-inline constexpr size_t kVkDevice_Rhi             = 0x1D50;  // FVulkanDynamicRHI*
-inline constexpr size_t kVkDevice_PresentQueue    = 0x17F0;  // FVulkanQueue*
-inline constexpr size_t kVkRhi_Instance           = 0x20;    // VkInstance
-inline constexpr size_t kVkQueue_Queue            = 0x0;     // VkQueue
-inline constexpr size_t kVkQueue_FamilyIndex      = 0x8;     // uint32
-inline constexpr size_t kVkQueue_QueueIndex       = 0xC;     // uint32
-// FVulkanSwapChain:
-inline constexpr size_t kVkSwapChain_VkSwapchain  = 0x8;     // VkSwapchainKHR
-inline constexpr size_t kVkSwapChain_Surface      = 0x18;    // VkSurfaceKHR
-inline constexpr size_t kVkSwapChain_InternalW    = 0x30;    // uint32, min(requested, image extent)
-inline constexpr size_t kVkSwapChain_InternalH    = 0x34;    // uint32
-inline constexpr size_t kVkSwapChain_ImageCount   = 0x78;    // TArray Num of the per-image fences = the real image count
 
 // ---- struct offsets (stable within UE4.27; re-check on an engine bump) ----
 namespace off {
 inline constexpr size_t UObject_ObjectFlags = 0x08;   // int32 EObjectFlags -- RF_BeginDestroyed 1<<15 / RF_FinishDestroyed 1<<16 name the destruction STAGE
+inline constexpr int32_t RF_ClassDefaultObject = 0x10;  // the EObjectFlags bit of a class's default object
 inline constexpr size_t UObject_InternalIndex = 0x0C;  // int32 -- slot in GUObjectArray (O(1) liveness check)
 inline constexpr size_t UObject_ClassPrivate = 0x10;
 inline constexpr size_t UObject_NamePrivate = 0x18;
@@ -199,6 +146,7 @@ inline constexpr size_t UTextBlock_ShadowColorAndOpacity = 0x0270;  // FLinearCo
 inline constexpr size_t UTextLayoutWidget_Justification = 0x010B;  // TEnumAsByte<ETextJustify> (1=Center)
 inline constexpr size_t FSlateFontInfo_Size = 0x48;            // within UTextBlock_Font
 inline constexpr size_t FSlateFontInfo_OutlineSettings = 0x10; // FFontOutlineSettings (size 0x20) within FSlateFontInfo. SlateCore.hpp:313
+inline constexpr size_t FSlateFontInfo_TypefaceFontName = 0x40; // FName within FSlateFontInfo. SlateCore.hpp:314
 inline constexpr size_t FFontOutlineSettings_OutlineSize  = 0x00; // int32 within FFontOutlineSettings. SlateCore.hpp:161
 inline constexpr size_t FFontOutlineSettings_OutlineColor = 0x10; // FLinearColor within FFontOutlineSettings. SlateCore.hpp:165
 inline constexpr size_t FSlateColor_ColorUseRule = 0x10;       // within UTextBlock_ColorAndOpacity (0=UseColor_Specified)
@@ -223,7 +171,11 @@ inline constexpr size_t UButtonSlot_VAlign  = 0x0049;         // TEnumAsByte<EVe
 inline constexpr size_t UButton_WidgetStyle = 0x0128;          // FButtonStyle (size 0x278). UMG.hpp:287
 inline constexpr size_t UButton_ColorAndOpacity = 0x03A0;      // FLinearColor. UMG.hpp:288
 inline constexpr size_t UButton_BackgroundColor = 0x03B0;      // FLinearColor. UMG.hpp:289
+inline constexpr size_t UButton_IsFocusable = 0x03C3;          // bool, no setter function. UMG.hpp:293
 inline constexpr size_t FButtonStyle_Size = 0x278;             // clone size for the button-style copy (matches NEW GAME)
+// The two FMargins between the four brushes (ending at 0x228) and the first FSlateSound (0x248), 0x10 each; from the layout.
+inline constexpr size_t FButtonStyle_NormalPadding  = 0x228;
+inline constexpr size_t FButtonStyle_PressedPadding = 0x238;
 // FButtonStyle's two FSlateSound members are { UObject* ResourceObject @0x00 } plus an
 // unreflected TSharedPtr cache @0x08 (0x10 bytes) that a raw memcpy would alias without AddRef;
 // the clone keeps ResourceObject and zeroes only the cache, which Slate rebuilds lazily.
@@ -319,19 +271,13 @@ inline constexpr size_t   UFunction_FunctionFlags = 0xB0;   // uint32 EFunctionF
 inline constexpr uint32_t FUNC_Native             = 0x400;
 inline constexpr size_t   UStruct_Script          = 0x60;   // uint8*, TArray<uint8> Script's data, its count after it
 inline constexpr size_t   UStruct_ScriptNum       = 0x68;   // int32, TArray<uint8> Script's count
+// UStruct::ScriptAndPropertyObjectReferences, a TArray<UObject*>: the objects a struct's bytecode and property
+// defaults name, kept for the collector (RE-UE4SS MemberVariableLayout_4_27_Template.ini [UStruct]).
+inline constexpr size_t   UStruct_ScriptObjectRefs = 0x90;
 
-// The UWorld spawn-refusal window (ue_wrap/spawn_gate). UWorld::SpawnActor (0x142C12D20) returns
-// null silently on `[world+10Ch] & 2` (bIsRunningConstructionScript; the K2 deferred spawn
-// never sets bAllowDuringConstructionScript) and on `[world+10Dh] & 20h` (bIsTearingDown). The
-// 10C bit's one writer is AActor::ExecuteConstruction (0x1428c5fe4), bracketing every BP actor's
-// SCS+UCS construction, so it is set for most of a save load's frame. UObject_GetWorld_VtblOff
-// is the virtual GetWorldFromContextObject dispatches through (`call [vtbl+160h]`), the
-// world-resolution path every GameplayStatics spawn takes.
-inline constexpr size_t UWorld_FlagsA = 0x10C;                 // byte holding bIsRunningConstructionScript
-inline constexpr uint8_t UWorld_bIsRunningConstructionScript = 0x02;  // bit within FlagsA
-inline constexpr size_t UWorld_FlagsB = 0x10D;                 // byte holding bIsTearingDown
-inline constexpr uint8_t UWorld_bIsTearingDown = 0x20;         // bit within FlagsB
-inline constexpr size_t UObject_GetWorld_VtblOff = 0x160;      // UObject::GetWorld vtable byte offset
+// UObject::GetWorld, the virtual GetWorldFromContextObject dispatches through (`call [vtbl+160h]`), by
+// which the game instance names the game's world (ue_wrap/core/world_tick).
+inline constexpr size_t UObject_GetWorld_VtblOff = 0x160;      // vtable byte offset
 
 // FField::ClassPrivate (an FFieldClass*, its Name first) and Owner (FFieldVariant: the pointer, then a
 // bool saying it is a UObject), and the type object a typed property carries first after FProperty
@@ -365,6 +311,10 @@ inline constexpr size_t UStruct_SuperStruct = 0x40;
 // UStruct Children and UField Next); function_lookup_parity checks it.
 inline constexpr size_t UStruct_Children = 0x48;
 inline constexpr size_t UField_Next = 0x28;
+// UClass::ClassDefaultObject, the class's default object, as RE-UE4SS's member layout gives it
+// (reference/RE-UE4SS/assets/MemberVarLayoutTemplates/MemberVariableLayout_4_27_Template.ini:834,
+// MIT); class_index_parity checks it against the objects named Default__*.
+inline constexpr size_t UClass_ClassDefaultObject = 0x118;
 
 // The APawn / AActor fields that make a spawned pawn act as a local player, zeroed in the
 // deferred-spawn window so a remote pawn never auto-possesses or takes input (Engine.hpp: APawn

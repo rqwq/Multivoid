@@ -51,7 +51,7 @@ UE_FACT_FN(kRowTouch, "dingus_sync", L"prop_dingus_C", L"touch", Declared);
 constexpr int kTagTouch = 0x44475331;  // 'DGS1'
 
 std::atomic<N::Session*> g_session{nullptr};
-bool g_installed = false, g_watched = false, g_settled = false, g_taken = false, g_subscribed = false;
+bool g_installed = false, g_subscribed = false;
 bool g_subscribeSaid = false;  // the full-table error, said once a session
 bool g_catchUp = false;        // the four classes were just found: one pass over the live copies
 
@@ -86,7 +86,7 @@ bool RedIs(Red r) { return RedOf() == r; }
 
 const dev::Observer* g_observer = nullptr;
 
-// The births the host's callback saw, any thread, drained on the game thread.
+// The births the host's callback saw, drained at the tick.
 constexpr size_t kBornCap = 16;
 struct Born {
     void* actor;
@@ -160,7 +160,7 @@ void OnTouchPost(const sg::Call& c) {
 
 // ---- the host's births ---------------------------------------------------------------------------------------------------
 
-// MarkPropElement's callback, any thread: a dingus is recognised by its class pointer alone and queued with its element id.
+// MarkPropElement's callback: a dingus is recognised by its class pointer alone and queued with its element id.
 // Anything else costs a pointer compare.
 void OnExpressed(void* actor, EL::ElementId eid) {
     if (!D::IsDingus(actor)) return;
@@ -243,17 +243,6 @@ void DrainBorn(bool catchUp) {
         g_seedSaid = true;
         UE_LOGI("dingus_sync: the first drain read %d dingus copies, %d found", pass.read, pass.found);
     }
-}
-
-// ---- the watch's settle --------------------------------------------------------------------------------------------------
-
-void SettleWatch() {
-    if (!g_watched || g_settled) return;
-    sg::ResolvePendingNames();
-    if (g_taken && !sg::NameWatchSettled(kRowTouch, kTagTouch)) return;
-    g_settled = true;
-    if (g_taken && sg::NameWatchLive(kRowTouch, kTagTouch)) UE_LOGI("dingus_sync: the watch on prop_dingus_C's touch is live");
-    else UE_LOGE("dingus_sync: the watch on prop_dingus_C's touch is dead -- a dingus found on this machine is not shared");
 }
 
 }  // namespace
@@ -344,9 +333,10 @@ void Install(N::Session* session) {
     if (!g_installed) {
         g_installed = true;
         if (D::RefreshClasses()) g_catchUp = true;  // the table is asked here once, ahead of the subscription; Tick asks it each frame
-        g_taken = sg::WatchName(kRowTouch, kTagTouch, nullptr, &OnTouchPost);
-        g_watched = true;
-        if (!g_taken) UE_LOGE("dingus_sync: the watch on prop_dingus_C's touch was refused");
+        if (sg::WatchName(kRowTouch, kTagTouch, nullptr, &OnTouchPost))
+            UE_LOGI("dingus_sync: the watch on prop_dingus_C's touch is registered");
+        else
+            UE_LOGE("dingus_sync: the watch on prop_dingus_C's touch was refused -- a dingus found on this machine is not shared");
         ue_wrap::world_identity::AddWorldChangeListener(&OnWorldChange);
     }
     if (!g_subscribed && session && session->role() == N::Role::Host) {
@@ -360,7 +350,6 @@ void Install(N::Session* session) {
 
 void Tick() {
     if (D::RefreshClasses()) g_catchUp = true;
-    SettleWatch();
     const bool catchUp = g_catchUp && (detail::IsHost() || detail::IsClient());
     if (catchUp) g_catchUp = false;
     if (!catchUp && g_bornPending.load(std::memory_order_acquire) == 0 && !g_bornOverflow.load(std::memory_order_acquire)) return;

@@ -16,11 +16,15 @@ namespace coop::net { class Session; }
 
 namespace coop::coast_grab {
 
-// Registers the watch, retried until the gate takes it; then, on a client, reads this player's look-at each tick. Game
-// thread.
+// Takes the grab prelude watch once. Game thread.
+void Install();
+// Says once whether the watch is live; on a client, reads this player's look-at each tick. Game thread.
 void Tick(const coop::net::Session& session);
 
 void OnDisconnect();
+
+// Whether `actor` is an end of a nail here. Game thread.
+bool IsNailEnd(void* actor);
 
 // CLIENT: whether a look at `actor` would take it from the host's coast now: a coasting copy all but still. Game thread.
 bool LookWouldTake(void* actor);

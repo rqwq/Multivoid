@@ -11,8 +11,8 @@
 // every machine, so the hand item is part of the player's EXPRESSION like skin and nick colour.
 // The owner polls mainPlayer.holding_actor (Aprop_C only -- the trash clump/pile carry keeps its
 // own lane) and broadcasts a small reliable HandItem{class, name, item} on change; every peer keeps a
-// display-only mirror. Nothing goes per-tick on the wire, switch latency is one reliable
-// message, and late join replays per-slot state. All functions game-thread only.
+// display-only mirror, held as the game holds its item (out of the world save, attached to the body).
+// Nothing goes per-tick on the wire, and late join replays per-slot state. Game-thread only.
 
 #pragma once
 
@@ -47,19 +47,40 @@ void TickOwner(coop::net::Session& session, void* local, void* holdingProp);
 // thread only.
 void AnnounceHeldNow(coop::net::Session& session, void* local, void* holdingProp);
 
-// Receiver side, per tick (same site): lazily spawn/replace/destroy the display mirrors, so a
-// state arriving before the puppet exists (join) or a puppet respawn are absorbed without event
-// ordering. A mirror has physics and collision off and its spawn echo suppressed, and it is
-// RE-COMMANDED every tick onto the puppet's head anchor and synced view basis with the
-// owner-measured view-relative transform. It is never attached to a component: the native arms
-// chain (socket weapon_R, camera-anchored through the arms_lag spring arm) is hidden and does
-// not tick on a puppet, so the look has to be reproduced rather than inherited.
+// Receiver side, per tick (same site): lazily spawn/replace/destroy the display mirrors and take
+// the newest hand pose off the wire, so a state arriving before the puppet exists (join) or a puppet
+// respawn are absorbed without event ordering. A mirror has its spawn echo suppressed, is held
+// (HoldCopy), is placed at its birth and then by PlaceMirrors onto the puppet's eye and
+// synced view basis with the owner-measured view-relative transform: the native arms chain (socket weapon_R, camera-anchored through the arms_lag spring
+// arm) is hidden and does not tick on a puppet, so the look has to be reproduced rather than
+// inherited from the attach. A mirror that destroyed itself is not built again until the item or
+// the puppet changes.
 void TickMirrors();
 
-// The one definition of a display mirror: physics simulation off and collision off, so the mirror never falls nor
-// collides. The mirror's spawn calls it, and any write into a mirror that can turn physics back on (a record's loadData,
-// which runs the item's init) calls it after the write. Game thread only.
-void MakeDisplay(void* mirror);
+// Puts every live, wanted mirror whose puppet is up on that puppet's view hold, from the hand pose
+// last taken: nothing is built, taken down or read off the wire. Called after the puppets have
+// moved (puppet_drive), so the item does not trail the body. Game thread only.
+void PlaceMirrors();
+
+// The one definition of a display: physics simulation off and collision off, so the copy never falls nor collides, and a
+// container's copy takes no slot in this peer's save (container_inventory::SkipInit), so the item arrays of the peers do not
+// part by one for each container a player holds. False when one of them did not take. Game thread only.
+bool MakeDisplay(void* mirror);
+
+// A hand mirror held as the game holds its item (mainPlayer.updateHold): a display, its ignoreSave on so no world save
+// lists it, attached to `puppet`'s root (a null puppet attaches nothing). A class may ask for its attach parent a frame
+// after its begin play and destroy itself without one, so the mirror's spawn calls it in the same call, and any write
+// into a mirror that can turn physics back on, and so detach it (a record's loadData, which runs the item's init), calls
+// it after the write. A step that fails is said once per mirror. Game thread only.
+void HoldCopy(void* copy, void* puppet);
+
+// The mirrors this peer built for `slot`'s hand, and how many of them destroyed themselves, since the process started.
+// Read by the copy drill. Game thread only.
+struct CopyTally {
+    uint32_t built = 0;
+    uint32_t destroyedThemselves = 0;
+};
+CopyTally CopiesFor(uint8_t slot);
 
 // event_feed router entry. Parses (each string within the cap the sender writes to, with no control
 // character), forgery-guards, and on the host applies a changed state (kept and re-sent) at the lane's
@@ -102,6 +123,13 @@ bool IsHandAxisActor(void* actor);
 // player's hand item that this peer performs on that player's behalf -- the host running a
 // client's broom stroke -- runs on it. Game thread only.
 void* MirrorActorForSlot(uint8_t slot);
+
+// The peer slot whose hand mirror `actor` is, or -1: none, and for this peer's own hand. Game thread only.
+int SlotOfHandActor(void* actor);
+
+// MirrorActorForSlot, with the mirror of what the hand holds now built in this call where the tick had not come to it yet, and
+// placed in it: a verb asked in the same moment as the hold. Null where none can be built. Game thread only.
+void* MirrorActorNow(uint8_t slot);
 
 // Whether `slot`'s hand holds an item of the class named `cls`, as its owner last announced. A host
 // asks it of a client's intent that only a held item can author (a keycard's swipe). Game thread

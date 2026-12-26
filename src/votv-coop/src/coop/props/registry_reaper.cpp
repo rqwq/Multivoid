@@ -144,12 +144,12 @@ bool Tick(coop::net::Session& session) {
             UE_LOGW("net: gameplay->MENU while a session is live (VOTV quit-to-menu?) -- "
                     "ending the session + stopping the layer churn (RAM-balloon guard)");
             coop::prop_element_tracker::SetInPurgeEpisode(false);  // left gameplay
-            // FleeAfterNativeMenuTravel ends the session -- the stop, then the full coop teardown:
+            // FleeAfterGameTravel ends the session -- the stop, then the full coop teardown:
             // skipping the disconnect fan-out left stale weather, time and sky caches and pending
             // applies armed. The menu transition is already in flight here, and a second dispatch
             // loaded the menu twice, so the flee does not travel. The world is already gone on this
             // route; the decision's route ends the session while it is still live.
-            coop::net_pump::FleeAfterNativeMenuTravel(session, "left gameplay to the menu (native quit)");
+            coop::net_pump::FleeAfterGameTravel(session, "left gameplay to the menu (native quit)");
             return true;
         }
         // Positive Other here too: a gate that ends something may not fire on Unknown. Inside an
@@ -250,7 +250,7 @@ bool Tick(coop::net::Session& session) {
                 UE_LOGI("net_pump: post-purge tracked-key drain evicted %zu dead element-less keyed entr(ies)", keyDrained);
             const size_t added = coop::prop_element_tracker::ReSeedKnownKeyedProps();
             UE_LOGI("net_pump: world-change re-seed added %zu live keyed prop(s) (snapshot-completeness)", added);
-            coop::building_enrol::EnrolLivePieces();  // the new world's walls, nails and posters (the host's; a no-op elsewhere)
+            coop::building_enrol::EnrolLivePieces();  // the new world's walls, nails, posters and rugs (the host's; a no-op elsewhere)
             // A GC-churned save native re-creates unbound at its save position (its family cursor
             // was already consumed), so it is re-bound by position right here, on the
             // purge-surviving key the host shipped, rather than 30 s later at the divergence sweep,
@@ -277,7 +277,7 @@ bool Tick(coop::net::Session& session) {
             // branches, so a mass travel's first scan takes the episode path.
             const size_t added = coop::prop_element_tracker::ReSeedKnownKeyedProps();
             UE_LOGI("net_pump: world changed without a mass purge -- re-seeded (%zu new keyed)", added);
-            coop::building_enrol::EnrolLivePieces();  // the new world's walls, nails and posters (the host's; a no-op elsewhere)
+            coop::building_enrol::EnrolLivePieces();  // the new world's walls, nails, posters and rugs (the host's; a no-op elsewhere)
             if (added > 0) retriggerReadySlots();
             maybeReAnnounce();  // only if the UWorld actually swapped; the owner compares
         }

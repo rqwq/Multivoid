@@ -8,11 +8,15 @@
 
 #include "ue_wrap/actors/wisp.h"
 
+#include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/call.h"
+#include "ue_wrap/core/component_calls.h"  // SetFloatParameter (the particle's opacity)
 #include "ue_wrap/engine/engine.h"       // SetAnimTickAlways (force-mesh-tick)
-#include "ue_wrap/core/fname_utils.h"  // StringToFName (the 'fatality' montage section)
+#include "ue_wrap/engine/engine_mainplayer.h"  // SetLightIntensity
+#include "ue_wrap/core/fname_utils.h"  // StringToFName (the montage section, the wisp classes)
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/reflection_props.h"  // InstanceOffset, BoolOffset
 #include "ue_wrap/core/sdk_profile.h"
 #include "ue_wrap/core/trace.h"       // LineBlockedStatDyn (the canReach parity trace)
 #include "ue_wrap/core/types.h"       // FVector (InGrabRange distance)
@@ -37,7 +41,8 @@ int32_t g_killedOff     = -1;       // killed        (0x0618, bool)
 int32_t g_playerDmgOff  = -1;       // playerDamaged (0x0635, bool)
 int32_t g_harmlessOff   = -1;       // harmless      (0x0658, bool)
 int32_t g_targetOff     = -1;       // Target        (0x0610, APawn*)
-void*   g_releaseFn     = nullptr;  // releasePlayer() -- the grab-cancel verb
+void*   g_moveFn        = nullptr;  // moveToTarg() -- the walk to Target
+void*   g_walkFn        = nullptr;  // Walk() -- to Target, or to a random point with none
 
 // Documented Alpha 0.9.0-n fallbacks (CXXHeaderDump/killerwisp.hpp).
 constexpr int32_t kTryGrabFallback   = 0x05D8;
@@ -92,11 +97,9 @@ bool ResolveFromClass(void* cls) {
     const int32_t harmlessOff  = ResolveOff(cls, L"harmless",      kHarmlessFallback);
     const int32_t targetOff    = ResolveOff(cls, L"Target",        kTargetFallback);
 
-    // releasePlayer() -- the grab-cancel verb (RE: entry ubergraph @13289). Tolerated
-    // null here (the host neutralization can fall back to destroying the BP wisp), but
-    // logged so a rename surfaces.
-    void* releaseFn = R::FindFunction(cls, L"releasePlayer");
-    if (!releaseFn) UE_LOGW("wisp: releasePlayer UFunction not found -- grab-cancel verb unavailable");
+    void* moveFn = R::FindFunction(cls, L"moveToTarg");
+    void* walkFn = R::FindFunction(cls, L"Walk");
+    if (!moveFn || !walkFn) UE_LOGW("wisp: moveToTarg=%p or Walk=%p not found -- a picked target is not walked to", moveFn, walkFn);
 
     g_wispCls      = cls;
     g_tryGrabOff   = tryGrabOff;
@@ -105,11 +108,12 @@ bool ResolveFromClass(void* cls) {
     g_playerDmgOff = playerDmgOff;
     g_harmlessOff  = harmlessOff;
     g_targetOff    = targetOff;
-    g_releaseFn    = releaseFn;
+    g_moveFn       = moveFn;
+    g_walkFn       = walkFn;
     g_resolved.store(true, std::memory_order_release);
     UE_LOGI("wisp: resolved killerwisp_C (grab@0x%X killed@0x%X playerDamaged@0x%X Target@0x%X "
-            "releasePlayer=%p)", static_cast<unsigned>(grabOff), static_cast<unsigned>(killedOff),
-            static_cast<unsigned>(playerDmgOff), static_cast<unsigned>(targetOff), releaseFn);
+            "moveToTarg=%p)", static_cast<unsigned>(grabOff), static_cast<unsigned>(killedOff),
+            static_cast<unsigned>(playerDmgOff), static_cast<unsigned>(targetOff), moveFn);
     return true;
 }
 }  // namespace
@@ -316,27 +320,24 @@ bool ReleaseGrabOnLocalPlayer(void* localPlayer) {
     return true;
 }
 
-bool CallReleasePlayer(void* wisp) {
-    if (!wisp || !EnsureResolved() || !IsKillerWisp(wisp)) return false;
-    if (!g_releaseFn) {
-        UE_LOGW("wisp: CallReleasePlayer -- releasePlayer UFunction unresolved");
-        return false;
-    }
-    ue_wrap::ParamFrame f(g_releaseFn);  // zero-arg verb
-    if (!f.valid()) {
-        UE_LOGE("wisp: CallReleasePlayer -- ParamFrame(releasePlayer) invalid");
-        return false;
-    }
-    return ue_wrap::Call(wisp, f);
+namespace {
+bool CallVerb(void* wisp, void* fn) {
+    if (!wisp || !fn || !IsKillerWisp(wisp)) return false;
+    ue_wrap::ParamFrame f(fn);  // zero-arg verbs
+    return f.valid() && ue_wrap::Call(wisp, f);
 }
+}  // namespace
+
+bool MoveToTarget(void* wisp) { return EnsureResolved() && CallVerb(wisp, g_moveFn); }
+bool Walk(void* wisp) { return EnsureResolved() && CallVerb(wisp, g_walkFn); }
 
 // ---- tear-mirror substrate -----------------------------------------------------------
 
 namespace {
 // The killerWispAnim1 montage asset (the `fatality` section lives in it). Resolved once via
-// FindObject by leaf name; cached. UAnimMontage objects are cooked assets, present once the
-// wisp class loads. null until resolvable.
-void* g_fatalityMontage = nullptr;
+// FindObject by leaf name; held by its slot, so one the collector took is found again. UAnimMontage
+// objects are cooked assets, present once the wisp class loads. Empty until resolvable.
+ue_wrap::CachedObjRef g_fatalityMontage;
 void* g_montagePlayFn   = nullptr;  // UAnimInstance::Montage_Play
 void* g_montageJumpFn   = nullptr;  // UAnimInstance::Montage_JumpToSection
 
@@ -362,94 +363,145 @@ bool ForceMeshTick(void* wisp) {
     return ue_wrap::engine::SetAnimTickAlways(mesh);
 }
 
-// ---- plain wisp_C landing drive ---------------------------------------------------------
+// ---- the swarm wisps' landing drive ------------------------------------------------------
 
 namespace {
-// Resolved once from the live wisp_C class (loads with the map -- trigger_wispSwarm_2 imports
-// it). Separate from the killerwisp statics above: DIFFERENT class, different members.
-// Tri-state: 0 unresolved (retry), 1 resolved, -1 PERMANENTLY dead (class resolved but a member
-// didn't -- name drift on a future game build). The caller retries PER FRAME per unlanded wisp
-// mirror, so a member miss must latch dead rather than re-run the FindClass full walk each frame.
-std::atomic<int> g_plainState{0};
-void*   g_plainWispCls  = nullptr;  // wisp_C UClass (exact -- colored wisp_o/b/g are SIBLINGS)
-int32_t g_landedByte    = -1;       // `landed` FBoolProperty byte offset
-uint8_t g_landedMask    = 0;        //          ... and bit mask
-void*   g_dirFn         = nullptr;  // dir(bool Condition) -- Play/Reverse the fade timeline
+// The swarm wisp and its eight coloured siblings are separate classes, none a subclass of another, so each
+// resolves its own members, from the actor in hand (no GUObjectArray walk). The caller retries per frame, and
+// a missing member stays a cheap miss for as long as its class lives.
+struct Lander {
+    const wchar_t* cls;
+    bool           onLanded;  // the class's own OnLanded shows its mesh and starts its particle (wisp_b)
+    R::FName       name{};    // minted on first use
+    R::BoolOffset  landed{L"landed"};
+    bool           missSaid = false;
+};
+Lander g_landers[] = {
+    {P::name::NpcClass_Wisp, false},    {P::name::NpcClass_WispW, false},   {P::name::NpcClass_WispBl, false},
+    {P::name::NpcClass_WispO, false},   {P::name::NpcClass_WispP, false},   {P::name::NpcClass_WispG, false},
+    {P::name::NpcClass_WispBlu, false}, {P::name::NpcClass_WispRed, false}, {P::name::NpcClass_WispB, true},
+};
 
-// `candidateCls` = the CALLER'S actor's class (ClassOf -- O(1)); resolution never walks
-// GUObjectArray, because a FindClass here cost two full walks on the first landing frame. The
-// candidate is name-verified before being trusted as wisp_C.
-bool EnsurePlainWispResolved(void* candidateCls) {
-    const int st = g_plainState.load(std::memory_order_acquire);
-    if (st == 1) return true;
-    if (st == -1) return false;  // permanently dead this process (logged once below)
-    if (!candidateCls || !R::NameEquals(R::NameOf(candidateCls), P::name::NpcClass_Wisp))
-        return false;  // not a wisp_C caller -- no resolution material (state stays 0)
-    int32_t landedByte = -1; uint8_t landedMask = 0;
-    void* dirFn = nullptr;
-    if (!R::FindBoolProperty(candidateCls, L"landed", landedByte, landedMask) ||
-        !(dirFn = R::FindFunction(candidateCls, L"dir"))) {
-        // The class exists but a member doesn't: name drift. Retrying cannot heal it at
-        // runtime -- latch DEAD so the per-frame caller stops paying for the attempt.
-        g_plainState.store(-1, std::memory_order_release);
-        UE_LOGW("wisp: wisp_C resolved but landed/dir member missing (name drift?) -- landing "
-                "drive PERMANENTLY unavailable this process (mirrors stay faded-out)");
-        return false;
+// The row of exactly `cls`; null for any other class. Two FName integers per row, never a rendered name.
+Lander* LanderOf(void* cls) {
+    static bool sNamed = false;
+    if (!sNamed) {
+        sNamed = true;
+        for (Lander& l : g_landers) l.name = fname_utils::StringToFName(l.cls);
     }
-    g_plainWispCls = candidateCls;
-    g_landedByte   = landedByte;
-    g_landedMask   = landedMask;
-    g_dirFn        = dirFn;
-    g_plainState.store(1, std::memory_order_release);
-    UE_LOGI("wisp: resolved wisp_C landing drive (landed@0x%X mask=%02X dir=%p)",
-            static_cast<unsigned>(landedByte), landedMask, dirFn);
-    return true;
+    const R::FName& name = R::NameOf(cls);
+    for (Lander& l : g_landers)
+        if (l.name.ComparisonIndex == name.ComparisonIndex && l.name.Number == name.Number) return &l;
+    return nullptr;
 }
 }  // namespace
 
 bool DriveWispLanding(void* wispActor) {
     if (!wispActor || !R::IsLive(wispActor)) return false;
-    void* cls = R::ClassOf(wispActor);
-    if (!cls || !EnsurePlainWispResolved(cls)) return false;
-    // Exact-class gate (safety net; the caller arms per-mirror by class already). The colored
-    // wisp_o/b/g siblings are never mirrored -- and are DIFFERENT classes, not subclasses.
-    if (cls != g_plainWispCls) return false;
-    // Replay the native landing edge exactly as the BP's own tick would (ubergraph [96]-[98]):
-    // landed := true (a plain BP bool the BP writes inline via EX_LetBool -- no setter exists,
-    // so the masked byte write IS the game's own mechanism), then dir(true) -> fade-in timeline
-    // forward + PointLight ramp, dispatched through the normal UFunction path.
-    uint8_t* b = reinterpret_cast<uint8_t*>(wispActor) + g_landedByte;
-    *b |= g_landedMask;
-    ue_wrap::ParamFrame f(g_dirFn);
+    void* const cls = R::ClassOf(wispActor);
+    Lander* const lander = cls ? LanderOf(cls) : nullptr;
+    if (!lander) return false;
+    int32_t landedByte = -1;
+    uint8_t landedMask = 0;
+    void* const dirFn = R::FindDispatchFunctionCached(cls, L"dir");
+    void* const onLandedFn = lander->onLanded ? R::FindDispatchFunctionCached(cls, L"OnLanded") : nullptr;
+    if (!lander->landed.Of(wispActor, landedByte, landedMask) || !dirFn || (lander->onLanded && !onLandedFn)) {
+        if (!lander->missSaid) {
+            lander->missSaid = true;
+            UE_LOGW("wisp: %ls lacks a member of its landing (landed, dir or OnLanded) -- its mirrors never land",
+                    lander->cls);
+        }
+        return false;
+    }
+    if (onLandedFn) {
+        ue_wrap::ParamFrame shown(onLandedFn);  // the hit stays zeroed: the graph does not read it
+        if (!shown.valid() || !ue_wrap::Call(wispActor, shown)) return false;
+    }
+    // Replay the native landing edge exactly as the class's own tick would: landed := true (a plain BP bool the
+    // graph writes inline -- no setter exists, so the masked byte write is the game's own mechanism), then
+    // dir(true) -> the fade timeline forward, dispatched through the normal UFunction path.
+    *(reinterpret_cast<uint8_t*>(wispActor) + landedByte) |= landedMask;
+    ue_wrap::ParamFrame f(dirFn);
     if (!f.valid()) return false;
     f.Set<uint8_t>(L"Condition", 1);
     return ue_wrap::Call(wispActor, f);
+}
+
+bool DarkenUnlandedWisp(void* wispActor) {
+    if (!wispActor || !R::IsLive(wispActor)) return false;
+    static R::InstanceOffset sLight(L"PointLight");
+    static R::InstanceOffset sEffect(L"eff_wisp");
+    const int32_t lightOff = sLight.Of(wispActor);
+    const int32_t effectOff = sEffect.Of(wispActor);
+    if (lightOff < 0 || effectOff < 0) return false;
+    auto* const base = static_cast<uint8_t*>(wispActor);
+    void* const light = *reinterpret_cast<void**>(base + lightOff);
+    void* const effect = *reinterpret_cast<void**>(base + effectOff);
+    const bool dimmed = ue_wrap::engine::SetLightIntensity(light, 0.f);
+    const bool clear = effect && R::IsLive(effect) && ue_wrap::component_calls::SetFloatParameter(effect, L"opac", 0.f);
+    return dimmed && clear;
+}
+
+bool ReadConsume(void* wispActor, bool& consume) {
+    if (!wispActor || !R::IsLive(wispActor)) return false;
+    static R::BoolOffset sConsume{L"consume"};
+    int32_t byte = -1;
+    uint8_t mask = 0;
+    if (!sConsume.Of(wispActor, byte, mask)) return false;
+    consume = (*(reinterpret_cast<const uint8_t*>(wispActor) + byte) & mask) != 0;
+    return true;
+}
+
+bool ReadGlow(void* wispActor, Glow& out) {
+    if (!wispActor || !R::IsLive(wispActor)) return false;
+    static R::BoolOffset sLanded{L"landed"};
+    static R::InstanceOffset sEffect(L"eff_wisp");
+    static R::InstanceOffset sLight(L"PointLight");  // the black wisp declares none
+    static R::InstanceOffset sIntensity(L"Intensity");
+    int32_t byte = -1;
+    uint8_t mask = 0;
+    const int32_t effectOff = sEffect.Of(wispActor);
+    if (effectOff < 0 || !sLanded.Of(wispActor, byte, mask)) return false;
+    auto* const base = static_cast<const uint8_t*>(wispActor);
+    out = Glow{};
+    out.landed = (base[byte] & mask) != 0;
+    void* const effect = *reinterpret_cast<void* const*>(base + effectOff);
+    float opacity = -1.f;
+    if (ue_wrap::component_calls::ReadFloatParameter(effect, L"opac", opacity)) out.opacity = opacity;
+    const int32_t lightOff = sLight.Of(wispActor);
+    void* const light = lightOff >= 0 ? *reinterpret_cast<void* const*>(base + lightOff) : nullptr;
+    if (light && R::IsLive(light)) {
+        const int32_t at = sIntensity.Of(light);
+        if (at >= 0) out.light = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(light) + at);
+    }
+    return true;
 }
 
 bool PlayFatalityMontage(void* wisp) {
     void* anim = BodyAnimInstance(wisp);
     if (!anim) { UE_LOGW("wisp: PlayFatalityMontage -- no live body AnimInstance"); return false; }
     // Resolve the montage asset + the two AnimInstance UFunctions once.
-    if (!g_fatalityMontage)
-        g_fatalityMontage = R::FindObject(L"killerWispAnim1_Skeleton_Montage", L"AnimMontage");
-    if (!g_fatalityMontage)
-        g_fatalityMontage = R::FindObject(L"killerWispAnim1_Skeleton_Montage", nullptr);  // class-agnostic retry
+    if (!g_fatalityMontage.Alive())
+        g_fatalityMontage.Set(R::FindObject(L"killerWispAnim1_Skeleton_Montage", L"AnimMontage"));
+    if (!g_fatalityMontage.Alive())
+        g_fatalityMontage.Set(R::FindObject(L"killerWispAnim1_Skeleton_Montage", nullptr));  // class-agnostic retry
+    void* const montage = g_fatalityMontage.Get();
     if (!g_montagePlayFn || !g_montageJumpFn) {
         if (void* aiCls = R::FindClass(L"AnimInstance")) {
             if (!g_montagePlayFn) g_montagePlayFn = R::FindFunction(aiCls, L"Montage_Play");
             if (!g_montageJumpFn) g_montageJumpFn = R::FindFunction(aiCls, L"Montage_JumpToSection");
         }
     }
-    if (!g_fatalityMontage || !g_montagePlayFn) {
+    if (!montage || !g_montagePlayFn) {
         UE_LOGW("wisp: PlayFatalityMontage -- montage asset=%p or Montage_Play=%p unresolved "
-                "(tear degrades to force-tick + gibs)", g_fatalityMontage, g_montagePlayFn);
+                "(tear degrades to force-tick + gibs)", montage, g_montagePlayFn);
         return false;
     }
     // Montage_Play(MontageToPlay, InPlayRate=1.0, ...) -- the rest defaults (zero-init).
     {
         ue_wrap::ParamFrame f(g_montagePlayFn);
         if (!f.valid()) return false;
-        f.Set<void*>(L"MontageToPlay", g_fatalityMontage);
+        f.Set<void*>(L"MontageToPlay", montage);
         f.Set<float>(L"InPlayRate", 1.0f);
         if (!ue_wrap::Call(anim, f)) { UE_LOGW("wisp: Montage_Play call failed"); return false; }
     }
@@ -460,7 +512,7 @@ bool PlayFatalityMontage(void* wisp) {
         ue_wrap::ParamFrame f(g_montageJumpFn);
         if (f.valid()) {
             f.SetRaw(L"SectionName", &section, sizeof(section));
-            f.Set<void*>(L"Montage", g_fatalityMontage);
+            f.Set<void*>(L"Montage", montage);
             ue_wrap::Call(anim, f);
         }
     }

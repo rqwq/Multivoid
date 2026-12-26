@@ -90,6 +90,7 @@ FAMILY_FILES = [
     "src/coop/dispatch/event_dispatch_economy.cpp",
     "src/coop/dispatch/event_dispatch_entity.cpp",
     "src/coop/dispatch/event_dispatch_intent.cpp",
+    "src/coop/dispatch/event_dispatch_device_intent.cpp",
     "src/coop/dispatch/event_dispatch_prop_drive.cpp",
     "src/coop/dispatch/event_dispatch_prop_device.cpp",
     "src/coop/dispatch/event_dispatch_food.cpp",
@@ -109,6 +110,7 @@ FAMILY_FILES = [
     "src/coop/dispatch/event_dispatch_fork_props.cpp",   # Ghezra/Multivoid's prop kinds
     "src/coop/dispatch/event_dispatch_fork_world.cpp",   # Ghezra/Multivoid's world kinds
     "src/coop/dispatch/event_dispatch_bury.cpp",
+    "src/coop/dispatch/event_dispatch_wisp.cpp",
 ]
 # event_feed's own top-level switch: the handful of specials that are disjoint from every
 # family (Join / Balance / Teleport / Wisp / Snapshot / the handshake kinds).

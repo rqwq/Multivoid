@@ -1,10 +1,8 @@
 #include "coop/player/nick_color.h"
 
-#include "coop/comms/chat_feed.h"
 #include "coop/player/players_registry.h"
 #include "coop/session/player_handshake.h"
 #include "coop/config/config.h"
-#include "l10n/l10n.h"
 #include "ue_wrap/core/log.h"
 
 #include <array>
@@ -54,9 +52,9 @@ uint32_t PackedFromIniText(const std::string& text) {
     return packed;
 }
 
-// The `nick_color` row changed (a pane's SetValue, a ResetValue, a review keep-line): re-resolve
-// it, apply it locally and announce it to the session (host: broadcast; client: to host for
-// rebroadcast). Game thread -- the config notifier runs every subscriber there.
+// The `nick_color` row changed (a pane's SetValue, a ResetValue): re-resolve it, apply it locally
+// and announce it to the session (host: broadcast; client: to host for rebroadcast). Game thread
+// -- the config notifier runs every subscriber there.
 void OnNickColorRowChanged() {
     const uint32_t packed =
         PackedFromIniText(coop::config::ResolveString(::coop::config_registry::rows::nick_color));
@@ -68,11 +66,6 @@ void OnNickColorRowChanged() {
             IsCustom(packed) ? "CUSTOM" : "DEFAULT");
     if (coop::net::Session* s = g_session.load(std::memory_order_acquire))
         coop::player_handshake::AnnounceLocalNickColor(*s, packed);
-    // Transient: this player's own UI confirmation, not the lobby's record.
-    coop::chat_feed::Push(
-        std::string(IsCustom(packed) ? l10n::T("Nickname color applied: other players see it")
-                                     : l10n::T("Nickname color: reset to default")),
-        coop::chat_feed::Keep::Transient);
 }
 
 }  // namespace
@@ -112,7 +105,7 @@ uint32_t PackedForSlot(int slot) {
     const uint32_t stored = g_bySlot[slot].load(std::memory_order_relaxed);
     if (stored != 0) return stored;
     // Our own slot never receives its color over the wire (we ARE the origin) --
-    // fall through to the local pref so our own chat lines / scoreboard row
+    // fall through to the local pref so our own chat lines / Players page row
     // agree with what every other peer renders for us.
     if (slot == g_localSlot.load(std::memory_order_relaxed))
         return g_local.load(std::memory_order_relaxed);

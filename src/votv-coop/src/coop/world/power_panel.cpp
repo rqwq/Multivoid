@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <vector>
 
 namespace coop::power_panel {
@@ -43,8 +44,11 @@ static_assert(sizeof(PowerPanelPayload::ack) / sizeof(uint16_t) == coop::net::kM
 constexpr uint8_t kMaskBits = 0x1F;
 constexpr uint8_t kCalcBit = 0x08;       // press_calc: the virus lockout's end switches the servers with it
 constexpr uint8_t kFlagPage = 0x01;      // a press: the laptop's breaker page pressed it
+constexpr uint8_t kFlagPageStart = 0x02; // a press intent: the page button was clicked (reach checked before Delay)
 constexpr uint8_t kFlagDisabled = 0x01;  // the canonical: the panel is disabled
 constexpr uint8_t kNoSlot = 0xFF;
+constexpr uint64_t kPageAuthTtlMs = 35000;  // covers ui_breakerComp_C's max 25 s Delay plus network/frame slack
+constexpr int32_t kEntryPageClick = 1264;   // ui_breakerComp_C's ubergraph: its button's click, before the Delay
 // A lever is pressed within the look-at trace and the breaker page at its terminal: twice the default armLength,
 // the door and keypad lanes' reach, which coop/element/intent_authority pads with the target's bounds and the
 // puppet's lag.
@@ -68,6 +72,7 @@ ue_wrap::CachedObjRef g_pageFn;
 // What the panel's breakers were as each press body began, so the seam can tell what the press flipped.
 uint8_t g_leverSnap = 0;
 uint8_t g_pageSnap = 0;
+sg::EntryReader g_pageEntry;
 
 // CLIENT: my presses the host has not taken, oldest first; the last canonical, its acknowledgements already
 // taken; one that came before the panel.
@@ -79,6 +84,9 @@ bool g_haveCanonical = false;
 PowerPanelPayload g_parked{};
 bool g_haveParked = false;
 uint64_t g_refusedBlackouts = 0, g_refusedLockouts = 0, g_pressesSent = 0, g_canonicalsApplied = 0;
+// The terminal each breaker's last page click was made on, until that breaker's page press is sent. Empty: none
+// kept (an id of kInvalidId is the laptop itself).
+std::optional<uint32_t> g_clickTerminal[5];
 
 // HOST: the last press seq taken from each slot, what the last broadcast said, the presses that wait, each
 // sender's rate, and the joiners owed their canonical.
@@ -91,14 +99,24 @@ uint8_t g_leverBits = 0;          // the next canonical's lever clicks
 uint8_t g_leverSlot = kNoSlot;    // and whose lever made them
 uint8_t g_takingFor = 0;          // the slot whose press the host's lever is running, 0 for its own
 struct Waiting { PowerPanelPayload p; uint64_t arrivedMs; };
+struct PageAuth { uint32_t terminal = EL::kInvalidId; uint64_t untilMs = 0; };
 std::deque<Waiting> g_waiting[coop::net::kMaxPeers];
+PageAuth g_pageAuth[coop::net::kMaxPeers][5]{};
 coop::net::IntentBucket g_rate[coop::net::kMaxPeers];
 coop::players::SlotMask g_owed;
+coop::players::SlotMask g_saidClickRate;  // the slots whose click dropped for the rate has been said
 uint64_t g_pressesTaken = 0, g_pressesRefused = 0;
 
 // [dev] grid_drill=red: a client applies the canonical raw, as the old mirror did, with no apply behind it.
 bool RedApply() {
     static const bool red = coop::config::ResolveString(::coop::config_registry::rows::grid_drill) == "red";
+    return red;
+}
+
+// [dev] power_page_red=noclick: a client does not tell the host of its click on the breaker page.
+bool NoClickRed() {
+    static const bool red =
+        coop::config::ResolveString(::coop::config_registry::rows::power_page_red) == "noclick";
     return red;
 }
 
@@ -162,6 +180,44 @@ EL::IntentSubject ReachOf(coop::net::Session* s, const PowerPanelPayload& p, uin
     return subject;
 }
 
+// Whether the slot holds a click-time permission for each of these breakers, given on this terminal.
+bool HasPageAuth(uint8_t slot, uint8_t bits, uint32_t terminal) {
+    if (slot == 0 || slot >= coop::net::kMaxPeers || !bits || (bits & ~kMaskBits)) return false;
+    const uint64_t now = NowMs();
+    for (int b = 0; b < 5; ++b) {
+        if (!(bits & (1u << b))) continue;
+        const PageAuth& a = g_pageAuth[slot][b];
+        if (a.untilMs < now || a.terminal != terminal) return false;
+    }
+    return true;
+}
+
+// A page press spends its breakers' permissions as it is judged, taken or refused, whether it needed them or not, so
+// none is left for a second press from anywhere.
+void SpendPageAuth(uint8_t slot, uint8_t bits) {
+    for (int b = 0; b < 5; ++b)
+        if (bits & (1u << b)) g_pageAuth[slot][b] = PageAuth{};
+}
+
+void HostTakePageStart(coop::net::Session* s, const PowerPanelPayload& p, uint8_t sender) {
+    const uint8_t bits = static_cast<uint8_t>(p.bits & kMaskBits);
+    if (!bits || (bits & (bits - 1)) != 0 || p.terminal == coop::net::kPowerPanelTerminalUnnamed) return;
+    void* panel = PC::EnsureResolved() ? PC::Panel() : nullptr;
+    if (!panel) return;
+    const EL::IntentSubject reach = ReachOf(s, p, sender, panel);
+    if (!reach) {
+        UE_LOGW("power_panel: host refused slot %u's page click token 0x%02X -- %s (%.0f uu, allowed %.0f)",
+                sender, bits, EL::OutcomeName(reach.outcome), reach.distUU, reach.reachUU);
+        return;
+    }
+    for (int b = 0; b < 5; ++b) {
+        if (bits & (1u << b)) {
+            g_pageAuth[sender][b] = PageAuth{p.terminal, NowMs() + kPageAuthTtlMs};
+            UE_LOGI("power_panel: host granted click-time reach token for slot %u breaker 0x%02X", sender, bits);
+        }
+    }
+}
+
 enum class Take : uint8_t { Done, Wait };
 
 Take HostTakePress(coop::net::Session* s, const Waiting& w, uint8_t sender) {
@@ -188,11 +244,15 @@ Take HostTakePress(coop::net::Session* s, const Waiting& w, uint8_t sender) {
     bool waterlogged = false;
     PC::ReadWaterlogged(panel, waterlogged);
     const bool unnamed = page && p.terminal == coop::net::kPowerPanelTerminalUnnamed;
-    const char* refusal = !bits                  ? "it flips no breaker"
-                          : unnamed              ? "its portable PC has no identity here yet"
-                          : !reach               ? EL::OutcomeName(reach.outcome)
-                          : (page && waterlogged) ? "the panel is waterlogged"  // the page's own refusal
-                                                  : nullptr;
+    const bool clickToken =
+        page && !unnamed && !reach && reach.outcome != EL::IntentOutcome::NoBody &&
+        HasPageAuth(sender, bits, p.terminal);
+    if (page) SpendPageAuth(sender, bits);
+    const char* refusal = !bits                      ? "it flips no breaker"
+                          : unnamed                  ? "its portable PC has no identity here yet"
+                          : (!reach && !clickToken)  ? EL::OutcomeName(reach.outcome)
+                          : (page && waterlogged)    ? "the panel is waterlogged"  // the page's own refusal
+                                                     : nullptr;
     if (refusal) {
         ++g_pressesRefused;
         UE_LOGW("power_panel: host refused slot %u's %s press 0x%02X (seq %u) -- %s (%.0f uu, allowed %.0f)", sender,
@@ -200,6 +260,9 @@ Take HostTakePress(coop::net::Session* s, const Waiting& w, uint8_t sender) {
         HostBroadcast(s, panel, sender);  // its acknowledgement reverts the presser's prediction
         return Take::Done;
     }
+    if (clickToken)
+        UE_LOGI("power_panel: host honored click-time reach token for slot %u page press 0x%02X (seq %u)",
+                sender, bits, p.seq);
     uint8_t cur = 0, next = 0;
     PC::ReadPress(panel, cur);
     if (page) {
@@ -245,6 +308,15 @@ void HostRefuseQueue(coop::net::Session* s, uint8_t slot, uint16_t newestSeq) {
 // A press from the wire is taken at once when its slot has none waiting and a token to spend.
 void HostOffer(coop::net::Session* s, const PowerPanelPayload& p, uint8_t sender) {
     if (sender == 0 || sender >= coop::net::kMaxPeers) return;
+    if ((p.flags & (kFlagPage | kFlagPageStart)) == (kFlagPage | kFlagPageStart)) {
+        if (TakeToken(sender)) {
+            HostTakePageStart(s, p, sender);
+        } else if (!g_saidClickRate.Has(sender)) {
+            g_saidClickRate.Set(sender);
+            UE_LOGW("power_panel: host dropped slot %u's page click -- past the rate for its presses", sender);
+        }
+        return;
+    }
     auto& q = g_waiting[sender];
     const Waiting w{p, NowMs()};
     if (q.empty() && TakeToken(sender)) {
@@ -342,11 +414,52 @@ sg::Verdict OnLeverPre(const sg::Call& call) {
     return sg::Verdict::Run;
 }
 
+// The terminal the page is worked through, as the wire names it: a portable PC by element id, else the laptop.
+uint32_t TerminalId() {
+    void* term = ue_wrap::laptop::TerminalInUse();
+    if (!term || !ue_wrap::portable_pc::IsPortablePc(term)) return EL::kInvalidId;
+    const EL::ElementId eid = EL::Registry::Get().EidForActor(term);
+    return eid == EL::kInvalidId ? coop::net::kPowerPanelTerminalUnnamed : eid;
+}
+
+void ClientSendPageClickToken(coop::net::Session* s, int bit, uint32_t terminal) {
+    PowerPanelPayload p{};
+    p.op = coop::net::kPowerPanelOpPress;
+    p.bits = static_cast<uint8_t>(1u << bit);
+    p.flags = static_cast<uint8_t>(kFlagPage | kFlagPageStart);
+    p.leverSlot = kNoSlot;
+    p.terminal = terminal;
+    s->SendReliableToSlot(0, coop::net::ReliableKind::PowerControlState, &p, sizeof(p));
+    UE_LOGI("power_panel: local page click started breaker 0x%02X -- reach token sent to host", p.bits);
+}
+
+// A click on the breaker page, read as the graph starts it. The terminal is kept for the press that follows the
+// Delay, when the player may be elsewhere or another computer open, and the host is told now, so that it judges
+// the reach at the click.
+void ClientTakeClick(coop::net::Session* s, void* breaker) {
+    const int bit = PC::PageBreakerBit(breaker);
+    if (bit < 0) {
+        UE_LOGW("power_panel: a page click's breaker does not read -- the host is not told");
+        return;
+    }
+    const uint32_t terminal = TerminalId();
+    // A portable PC the host has not named yet may have its name by the press, which then reads it afresh.
+    if (terminal == coop::net::kPowerPanelTerminalUnnamed) {
+        g_clickTerminal[bit].reset();
+        return;
+    }
+    g_clickTerminal[bit] = terminal;
+    if (!NoClickRed()) ClientSendPageClickToken(s, bit, terminal);
+}
+
 // Every entry of the page's ubergraph, its click and its latent flip after the delay alike, so the snapshot is
-// the breakers as the flip's own entry began.
+// the breakers as the flip's own entry began. A client's click is read here too, by its entry point.
 sg::Verdict OnPagePre(const sg::Call& call) {
     if (!g_pageFn.Is(call.function)) g_pageFn.Set(call.function);
     if (void* panel = PC::Panel()) PC::ReadPress(panel, g_pageSnap);
+    auto* s = Connected();
+    if (s && s->role() == coop::net::Role::Client && call.object && g_pageEntry.Of(call) == kEntryPageClick)
+        ClientTakeClick(s, call.object);
     return sg::Verdict::Run;
 }
 
@@ -383,12 +496,15 @@ sg::Verdict OnSeamPre(const sg::Call& call) {
     p.leverSlot = kNoSlot;
     p.terminal = EL::kInvalidId;
     if (page) {
-        // The page is worked through the laptop or a portable PC; the host measures the presser against it.
-        void* term = ue_wrap::laptop::TerminalInUse();
-        if (term && ue_wrap::portable_pc::IsPortablePc(term)) {
-            const EL::ElementId eid = EL::Registry::Get().EidForActor(term);
-            p.terminal = eid == EL::kInvalidId ? coop::net::kPowerPanelTerminalUnnamed : eid;
+        // The page is worked through the laptop or a portable PC; the host measures the presser against it. It is
+        // the one the click was made on, where one is kept.
+        std::optional<uint32_t> clicked;
+        for (int b = 0; b < 5; ++b) {
+            if (!(delta & (1u << b))) continue;
+            if (!clicked) clicked = g_clickTerminal[b];
+            g_clickTerminal[b].reset();
         }
+        p.terminal = clicked ? *clicked : TerminalId();
     }
     p.seq = ++g_seq;
     g_pending.push_back({p.seq, delta});
@@ -458,11 +574,10 @@ void Tick() {
         if (PC::EnsureResolved() && g_haveParked && PC::Panel()) ClientTakeCanonical(g_parked);
     }
     if (g_settled || !g_registered) return;
-    sg::ResolvePendingNames();
     int live = 0, settled = 0;
     for (const WatchDef& w : kWatches) {
         if (sg::NameWatchLive(*w.row, w.tag)) ++live;
-        if (sg::NameWatchSettled(*w.row, w.tag)) ++settled;
+        ++settled;
     }
     if (live == kWatchCount) {
         g_settled = true;
@@ -497,7 +612,9 @@ void QueueConnectBroadcastForSlot(int slot) {
 void OnPeerLeft(uint8_t slot) {
     if (slot == 0 || slot >= coop::net::kMaxPeers) return;
     g_waiting[slot].clear();
+    for (auto& a : g_pageAuth[slot]) a = PageAuth{};
     g_rate[slot].Reset();
+    g_saidClickRate.Clear(slot);
     g_owed.Clear(slot);
 }
 
@@ -540,8 +657,11 @@ void OnDisconnect() {
     g_pageFn.Reset();
     for (int slot = 0; slot < coop::net::kMaxPeers; ++slot) {
         g_waiting[slot].clear();
+        for (auto& a : g_pageAuth[slot]) a = PageAuth{};
         g_rate[slot].Reset();
     }
+    for (auto& t : g_clickTerminal) t.reset();
+    g_saidClickRate.ClearAll();
     g_owed.ClearAll();
     g_pressesSent = g_canonicalsApplied = g_refusedBlackouts = g_refusedLockouts = 0;
     g_pressesTaken = g_pressesRefused = 0;

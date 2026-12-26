@@ -14,6 +14,10 @@ namespace coop::dev::drill_hand {
 // SeedStaged) as it would have counted the take of an item a player picked up.
 bool TakeIntoHandNow(const wchar_t* item, const wchar_t* cls, const float* fuel = nullptr, const wchar_t* key = nullptr);
 
+// The hand takes a list_props row whose name holds `needle` (lower case), each such row tried until the hand holds an
+// item of class `cls`: for an item whose row name is not known here. False when none did. Game thread only.
+bool TakeRowMatching(const wchar_t* needle, const wchar_t* cls);
+
 // The held-subclass arms' items (explosion_drill=request_rocket_rapid, flood_drill=mend_tape, atv_gate_drill=tape_repair): each
 // has nothing of its own beside its parent, so the constants are the hand-write row and the class, and for the rapid launcher
 // the asset path its leg resolves by. The rapid launcher is a prop_funGun_rpg_C, the duct tape a prop_toolbox_C.
@@ -27,5 +31,9 @@ inline constexpr const wchar_t* kTapeCls = L"prop_ducttape_C";
 // yes|no`. The arms put a subclass in a client's hand and stage nothing for the host (item classes are hard imports of
 // the game's list_props, loaded at boot on every peer); a "no" here is the finding. Game thread only.
 void SayListedOnHost(const wchar_t* cls);
+
+// The fire key's press as the input system delivers it: the player's own handler throws what it holds (traceThrow,
+// throwShit, thrown, dropGrabObject). False when the handler did not run. Game thread only.
+bool PressFire(void* player);
 
 }  // namespace coop::dev::drill_hand

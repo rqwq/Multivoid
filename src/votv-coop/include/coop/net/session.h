@@ -11,11 +11,13 @@
 #include "coop/net/end_reason.h"           // the code a close carries to the peer
 #include "coop/net/link_kind.h"            // how a player's traffic reaches the session
 #include "coop/net/link_state.h"           // ConnState, LinkStage, HostClose
+#include "coop/net/lobby_access.h"         // the password a running host asks
 #include "coop/net/net_hooks.h"            // the game-side calls the host program sets
 #include "coop/net/net_stats.h"            // session traffic accounting (the one counter owner)
 #include "coop/net/origin_context.h"       // which occupancy a relayed stream packet belongs to
 #include "coop/net/outbound_streams.h"     // what this peer sends on its streams
 #include "coop/net/protocol.h"
+#include "coop/net/radio_relay.h"          // what the host does to radio it relays: the jam's count and drops
 #include "coop/net/receive_budget.h"       // the receive edge's bound on each client's messages
 #include "coop/net/refusal_tally.h"        // the receive edge's refusals, folded
 #include "coop/net/remote_streams.h"       // what a receiver keeps of each stream, by owner
@@ -71,7 +73,7 @@ public:
     // Returns once the session is stopped: a second caller, on any thread, waits for the first stop
     // to finish rather than returning while it still lingers. Start and Stop share one lock, which no
     // holder keeps while it waits on another thread that would need it.
-    void Stop();
+    void Stop(EndReason hostCode = EndReason::HostStopped);  // the code a host's peers read
     // How many times Stop has stopped a running session, counted as the stop begins, so an end in
     // flight is visible to every thread before its teardown runs (coop/session/net_pump's
     // TearDownSession latches on it). Thread-safe.
@@ -267,11 +269,7 @@ public:
     // Drain every queued voice frame in one call (one lock per tick); the count written. Game
     // thread.
     int DrainVoiceFrames(VoiceFrameMsg* out, int maxCount);
-    // HOST: while the radios are jammed (an event runs), a radio frame a client sends is dropped where it arrives:
-    // neither stored nor relayed. Any thread.
-    void SetVoiceRadioJammed(bool jammed) { voiceRadioJammed_.store(jammed, std::memory_order_relaxed); }
-    // HOST: the radio frames dropped so far for a jam. Any thread.
-    uint32_t VoiceRadioDropped() const { return voiceRadioDropped_.load(std::memory_order_relaxed); }
+    RadioRelay& RadioRelayState() { return radioRelay_; }   // what the host does to radio it relays, HOST; any thread
 
     bool SendPropRelease(const PropReleasePayload& payload);
     bool SendPropSpawn(const PropSpawnPayload& payload);
@@ -409,7 +407,7 @@ public:
 private:
     // Topology dispatch from Start(), each branching on the role; false on any failure
     // (session_start.cpp).
-    bool StartLanDirect();  // rung 0/1: CreateListenSocketIP / ConnectByIPAddress
+    bool StartLanDirect(Refusal* why);  // rung 0/1: CreateListenSocketIP / ConnectByIPAddress; `why` may be null
     bool StartP2P(bool relayOnly);  // rungs 1-3: signaling + CreateListenSocketP2P / Connect
 
     void NetThread();
@@ -504,7 +502,7 @@ private:
     // Host relay of an unreliable datagram from `originSlot` to every other client: the header's
     // senderEpoch rewritten to the host's (the receiver's epoch latch is per connection) and
     // senderSlot to `originSlot`; seq and body kept. Net thread, from HandleMessage.
-    void RelayUnreliableToOtherClients(int originSlot, const void* data, int len);
+    void RelayUnreliableToOtherClients(int originSlot, const void* data, int len, uint64_t skipMask = 0);
 
     // The same relay on the reliable channel and the kind's lane. The caller has checked the kind
     // is client-relayable; handshake and host-authoritative kinds never relay. Net thread.
@@ -515,9 +513,10 @@ private:
     // destructor calls it directly, because at process exit no Start or Stop runs concurrently (the
     // slot is cleared first) and blocking there on a mutex a dying thread may hold would hang the
     // DLL unload. The caller guarantees exclusive access to running_, either way.
-    void DoStop_();
+    void DoStop_(EndReason hostCode = EndReason::HostStopped);
 
     Config cfg_;
+    LobbyAccess access_;  // the host's live password, seeded from cfg_ by Start
     std::thread thread_;
     std::atomic<bool> running_{false};
     // Start's and Stop's lock (Stop above), and the count of the stops of a running session.
@@ -603,10 +602,9 @@ public:
     const std::string& AdvertisedHostIdentity() const { return cfg_.hostIdentity; }
     // Was the destination named by the local player? (Config::selfAddressed; one consumer.)
     bool DestinationIsSelfAddressed() const { return cfg_.selfAddressed; }
-
-    // The configured lobby password, read by peer_admission on the net thread in both roles; cfg_
-    // is written once by Start and never mutated, which makes the unsynchronised read correct.
+    // The password a client proves with, from the config it started with. A host asks the live value, Access().
     const std::string& LobbyPassword() const { return cfg_.lobbyPassword; }
+    LobbyAccess& Access() { return access_; }
 
     // Client: the host admitted us (AssignPeerSlot arrived), so finish the link: the lanes, the
     // send-buffer mirror, the ready flag. Not at the Connected edge, so an unproved link never asks
@@ -733,8 +731,7 @@ private:
     };
     std::mutex voiceInboxMutex_;
     VoiceSlotRing voiceRings_[kMaxPeers];
-    std::atomic<bool> voiceRadioJammed_{false};
-    std::atomic<uint32_t> voiceRadioDropped_{0};
+    RadioRelay radioRelay_;
 
     struct BulkHub;  // the bulk transfer's worker, receiver and sender across Start and Stop (session_bulk.h)
     std::unique_ptr<BulkHub> bulk_;

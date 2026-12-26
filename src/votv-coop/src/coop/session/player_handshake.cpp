@@ -2,7 +2,7 @@
 // element id, nickname, skin, display prefs, nick colour, game target, build claim and game build), how
 // the receiver writes it into the roster ledger, the host's roster relay, the connect and joined lines,
 // and the slot assignment. See coop/session/player_handshake.h.
-// The Join's chain: [u32 eid][nick][skin][flags][colour][game][build claim: sha256 32, u8 flags][game build].
+// The Join's chain: [u32 eid][nick][skin record][flags][colour][game][build claim: sha256 32, u8 flags][game build].
 // Its encoder and the version gate's walker are coop/net/join_wire.h; this file applies the first fields.
 
 #include "coop/session/player_handshake.h"
@@ -13,16 +13,20 @@
 #include "coop/game_build/game_build.h"    // the Join's game build
 #include "coop/config/config.h"           // persist a host-assigned name
 #include "coop/config/config_registry.h"  // the my-name default
-#include "coop/text/repertoire.h"
+#include "coop/dev/hostile_drill_buildsig.h"  // the build_signature arm's signature after the Join
 #include "coop/text/utf8_codec.h"
 #include "coop/session/session_manager.h"
+#include "coop/moderation/mute.h"
 #include "coop/moderation/seen_players.h"
 
 #include "coop/element/player.h"
 #include "coop/element/registry.h"
+#include "coop/net/announce_facts.h"  // SelfHideRed: the lobby-facts drill's red arm
 #include "coop/net/join_wire.h"
 #include "coop/net/session.h"
+#include "coop/net/skin_record.h"
 #include "coop/player/local_body.h"
+#include "coop/player/skin_shown.h"
 #include "coop/player/nameplate.h"
 #include "coop/player/hand_item.h"  // hand-item mirrors: reset and slot disconnect
 #include "coop/player/nick_color.h"
@@ -35,6 +39,7 @@
 #include "ue_wrap/core/hot_path_guard.h"
 #include "coop/comms/chat_bubbles.h"
 #include "coop/comms/chat_feed.h"
+#include "coop/notice/hint_feed.h"
 #include "l10n/l10n.h"
 #include "ue_wrap/core/log.h"
 
@@ -55,15 +60,16 @@ namespace {
 // ignores an unoccupied slot, so it would re-send every tick forever before the row is born. PerSlotState
 // clears itself when the occupant changes, so a recycled slot's new occupant gets a fresh Join. The
 // person's own fields (nick, guid, skin, joinAnnounced) live on the row and die with it. The CLIENT does
-// NOT use this -- its latch is g_cliJoinSent below, because row 0's birth (from the host's Join) would
+// NOT use this -- its latch is g_cliJoinStage below, because row 0's birth (from the host's Join) would
 // clear a PerSlotState[0] mid-connection.
 coop::roster_ledger::PerSlotState<bool> g_joinSent;
 
-// The client's own Join-sent latch: a plain bool, cleared only at session start (Reset), never at a row
-// transition. A rejoin is a new session, so Reset gives a fresh latch; within a connection the client
-// sends its Join exactly once, regardless of whether its Join or the host's arrives first (the fix for
-// the honest double-Join, field log b134; see MaybeSendJoinToSlot).
-bool g_cliJoinSent = false;
+// The client's own send stage, its signature and then its Join: a plain value, cleared only at session
+// start (Reset), never at a row transition. A rejoin is a new session, so Reset gives a fresh one; within
+// a connection the client sends its Join exactly once, regardless of whether its Join or the host's
+// arrives first (the fix for the honest double-Join, field log b134; see MaybeSendJoinToSlot).
+enum class ClientJoinStage : uint8_t { None, SignatureSent, JoinSent };
+ClientJoinStage g_cliJoinStage = ClientJoinStage::None;
 
 // The connect line already shown for this slot, a one-shot latch outside the row. On the HOST a
 // repeat Join is now refused at the top of HandleJoinMessage (g_joinAnswered below), so the host
@@ -74,7 +80,7 @@ coop::roster_ledger::PerSlotState<bool> g_connectAnnounced;
 // Host: whether this occupancy has already sent a Join. A second Join from the same occupant is refused
 // and the link kept (MTA CPlayerManager.cpp:79-85); the ledger clears it when the occupant changes, so a
 // rejoin is answered again. Latched on ARRIVAL, as MTA (the socket already holds a player): nothing
-// retries a Join (the client sends exactly one per connection, g_cliJoinSent), so latching early refuses
+// retries a Join (the client sends exactly one per connection, g_cliJoinStage), so latching early refuses
 // no honest resend.
 coop::roster_ledger::PerSlotState<bool> g_joinAnswered;
 // The once-per-occupancy refusal line, a second latch so a flood of repeat Joins prints one line.
@@ -83,17 +89,29 @@ coop::roster_ledger::PerSlotState<bool> g_joinRefuseLineSaid;
 // Host: the Joins from each slot's occupant that passed the version gate and were answered.
 coop::roster_ledger::PerSlotState<uint32_t> g_joinsAnswered;
 
+// The skin record's two lines, each said once for a slot's occupant: a content the judge found false, and a backup
+// number this build does not know.
+coop::roster_ledger::PerSlotState<bool> g_falseSkinSaid;
+coop::roster_ledger::PerSlotState<bool> g_unknownBackupSaid;
+
 }  // namespace
 
-// Stores the skin and applies it now if the slot's puppet is already spawned (a mid-session
-// SkinChange, or a Join that raced the first pose). External linkage: HandleSkinChange lives in
-// player_handshake_prefs.cpp.
-void StoreSkinForSlot(int slot, std::string name) {
+// Stores the skin record; the ledger tells coop/player/skin_shown, which decides what is shown and puts it on the
+// slot's puppet. External linkage: HandleSkinChange lives in player_handshake_prefs.cpp.
+void StoreSkinForSlot(int slot, coop::net::SkinRecord record) {
     if (slot < 0 || slot >= net::kMaxPeers) return;
-    if (coop::roster_ledger::Get(slot).skin == name) return;
-    coop::roster_ledger::SetSkin(slot, std::move(name));
-    if (RemotePlayer* p = coop::players::Registry::Get().Puppet(static_cast<uint8_t>(slot)))
-        p->ApplySkin(coop::roster_ledger::Get(slot).skin);
+    if (record.backup != 0 && !coop::skins::ShippedName(record.backup) && !g_unknownBackupSaid[slot]) {
+        g_unknownBackupSaid[slot] = true;
+        UE_LOGI("player_handshake: slot %d names shipped skin %u, which this build does not know -- shown as '%s'",
+                slot, static_cast<unsigned>(record.backup), coop::skins::kNativeSkinName);
+    }
+    coop::roster_ledger::SetRecord(slot, record);  // itself change-gated
+}
+
+void NoteFalseSkin(int slot) {
+    if (slot < 0 || slot >= net::kMaxPeers || g_falseSkinSaid[slot]) return;
+    g_falseSkinSaid[slot] = true;
+    UE_LOGW("handshake: slot %d sent a skin record with a value no pak skin has -- ignored", slot);
 }
 
 void TickSkinConverge() {
@@ -104,39 +122,21 @@ void TickSkinConverge() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
     if (now - sLastMs < 2000) return;
     sLastMs = now;
-    auto& reg = coop::players::Registry::Get();
-    for (int slot = 0; slot < net::kMaxPeers; ++slot) {
-        RemotePlayer* p = reg.Puppet(static_cast<uint8_t>(slot));
-        if (!p) continue;
-        const std::string& skin = coop::roster_ledger::Get(slot).skin;
-        if (!skin.empty()) p->ApplySkin(skin);  // early-out when already applied
-    }
-}
-
-// One [u8 len][ASCII] field; returns the bytes consumed (0 if malformed or absent), and writes
-// `out` only for a well-formed non-empty name that validates as a skin. Logs nothing: a caller
-// says an invalid name at the rate its own message comes.
-size_t ParseSkinField(const uint8_t* p, size_t remaining, std::string* out) {
-    if (remaining < 1) return 0;
-    const int len = p[0];
-    if (1 + len > static_cast<int>(remaining)) return 0;
-    if (len > 0) {
-        std::string name(reinterpret_cast<const char*>(p + 1), static_cast<size_t>(len));
-        // The name becomes a LoadObject package path component.
-        if (coop::skins::IsValidSkinName(name)) *out = std::move(name);
-    }
-    return 1 + static_cast<size_t>(len);
+    coop::skin_shown::Converge();
 }
 
 namespace {
 
-// The display-prefs flags byte (after the skin field in Join and PlayerJoined): the bit layout is
-// the wire contract, extended with new bits, never re-ordered.
-constexpr uint8_t kPrefNameplateVisible = 0x01;
+// The display-prefs flags byte (after the skin record in Join and RosterRow): its bits are
+// coop::player_prefs_wire's. Bit 1 rides the Join alone: the host's roster rows never carry it (PrefsFlagsForSlot), and
+// only the host reads it (HandleJoinMessage).
+using coop::player_prefs_wire::kPrefHideName;
+using coop::player_prefs_wire::kPrefNameplateVisible;
 
 uint8_t BuildLocalPrefsFlags() {
     uint8_t f = 0;
     if (coop::nameplate::LocalVisible()) f |= kPrefNameplateVisible;
+    if (!coop::config::ResolveFlag(::coop::config_registry::rows::net_show_my_name)) f |= kPrefHideName;
     return f;
 }
 
@@ -180,17 +180,14 @@ const std::string& GuidForSlot(int slot) {
     return coop::roster_ledger::Get(slot).guid;  // GT-asserted inside the ledger
 }
 
-const std::string& SkinForSlot(int slot) {
-    return coop::roster_ledger::Get(slot).skin;  // GT-asserted inside the ledger
-}
-
 void Reset() {
     // The per-slot identity state is the ledger's; clearing a row fires the transition that drives
     // every registered teardown. The load-bearing clear is ClearAll at session stop.
     coop::roster_ledger::Reset();
     coop::hand_item::Reset();  // destroy the hand-item display mirrors and states
-    ClearPrefRefusals();
-    g_cliJoinSent = false;     // a new session (a rejoin included) re-sends the client's one Join
+    ResetPrefs();
+    ResetSignatureState();     // no signature held from the session before
+    g_cliJoinStage = ClientJoinStage::None;  // a new session (a rejoin included) re-sends the client's one Join
 }
 
 void BuildJoinPayload(uint32_t selfEid, std::vector<uint8_t>& joinPayload) {
@@ -203,9 +200,9 @@ void BuildJoinPayload(uint32_t selfEid, std::vector<uint8_t>& joinPayload) {
     f.nick = coop::text::ToUtf8(RequestedNickname());
     // No guid on the wire: the host keyed a peer's inventory file by a guid the peer named itself, which the receive
     // boundary could only check the shape of. The host derives it from the public key the peer proved at admission
-    // (Session::ProvedGuidForSlot); with no reader left the field cannot come back. The skin is the at-join announce
-    // of local_body's choice.
-    f.skin = coop::local_body::LocalSkinName();
+    // (Session::ProvedGuidForSlot); with no reader left the field cannot come back. The skin record is the at-join
+    // announce of local_body's pick and backup.
+    f.skin = coop::local_body::LocalSkinRecord();
     // The prefs flags (bit 0 = nameplate visible), so a late joiner agrees with a peer that hid its plate before
     // they arrived; then the nick colour.
     f.prefsFlags = BuildLocalPrefsFlags();
@@ -218,14 +215,9 @@ void BuildJoinPayload(uint32_t selfEid, std::vector<uint8_t>& joinPayload) {
     // version). The receiver checks it by byte equality at the top of HandleJoinMessage, the wire-level gate that
     // also covers direct connect and env boot, where no browser pre-flight ran.
     f.game = coop::version::kGameTarget;
-    // The build claim: the hash and whether this build verified its own release signature, read when the payload is
-    // built. A host judges it at the Join seam (player_handshake_version.cpp); a client reads nothing of the host's.
-    // build_claim_foreign flips the hash's first byte so a host reads this peer as another build (the build-trust
-    // drill's arm).
-    std::memcpy(f.buildSha, coop::build_trust::Self().sha256, sizeof(f.buildSha));
-    if (coop::config::ResolveFlag(coop::config_registry::rows::build_claim_foreign))
-        f.buildSha[0] ^= 0xFF;
-    f.buildFlags = coop::build_trust::SelfIsOfficial() ? 1 : 0;
+    // The build claim's hash; a signed build's signature goes ahead of the Join (MaybeSendJoinToSlot). A host judges
+    // the claim at the Join seam (player_handshake_version.cpp); a client reads nothing of the host's.
+    std::memcpy(f.buildSha, coop::build_trust::Claim().sha256, sizeof(f.buildSha));
     // The game build this peer runs, the key coop/game_build compares. The receiver checks it after the game target:
     // a 0.9.0n player and a 0.10.0 player with one Multivoid share a target and a build number, and only this tells
     // them apart.
@@ -240,15 +232,14 @@ void MaybeSendJoinToSlot(net::Session& session, int slot,
     // before the pump sends any Join.
     UE_ASSERT_GAME_THREAD("g_localNick/g_joinSent (MaybeSendJoinToSlot)");
     if (slot < 0 || slot >= net::kMaxPeers) return;
-    // The client's Join-sent latch is a plain connect-edge bool, cleared only at session start (Reset),
+    // The client's Join-sent latch is a plain connect-edge stage, cleared only at session start (Reset),
     // NOT the per-slot ledger state: on a client row 0 is born from the HOST's own Join, which clears a
     // PerSlotState[0] mid-connection, so a client whose Join went out first would re-send a second one
     // (the honest double-Join, field log b134). The HOST keeps the per-slot PerSlotState, so a recycled
     // slot's new occupant gets a fresh Join. A mismatched client still sends its Join either way, so the
     // host's symmetric version gate still closes the wire.
     const bool isClient = (session.role() == net::Role::Client);
-    bool& joinSent = isClient ? g_cliJoinSent : g_joinSent[slot];
-    if (joinSent) return;
+    if (isClient ? g_cliJoinStage == ClientJoinStage::JoinSent : g_joinSent[slot]) return;
     // The first Join waits for our own Player element: sent with senderElementId 0 the receiver
     // installs no mirror, and Registry::Get(senderElementId) would never resolve for the session. A
     // client allocates one pump tick after AssignPeerSlot; the host has its element at pump start.
@@ -259,14 +250,25 @@ void MaybeSendJoinToSlot(net::Session& session, int slot,
     }
     if (!joinPayloadBuilt) {
         BuildJoinPayload(selfEidProbe, joinPayload);
-        UE_LOGI("handshake: Join to slot %d asks for '%ls' (%zu bytes)",
-                slot, RequestedNickname().c_str(), static_cast<size_t>(joinPayload[4]));
+        UE_LOGI("handshake: Join to slot %d asks for '%s' (%zu bytes)",
+                slot, ue_wrap::log::Name(RequestedNickname()).c_str(), static_cast<size_t>(joinPayload[4]));
         joinPayloadBuilt = true;
+    }
+    // The client's signature goes first, on the Join's lane, so the host holds it when the Join arrives. The host
+    // sends none. A refused send is retried next tick at its own stage.
+    if (isClient && g_cliJoinStage == ClientJoinStage::None) {
+        if (!SendBuildSignature(session, slot)) return;
+        g_cliJoinStage = ClientJoinStage::SignatureSent;
     }
     if (session.SendReliableToSlot(slot, net::ReliableKind::Join,
                                    joinPayload.data(),
                                    static_cast<int>(joinPayload.size()))) {
-        joinSent = true;
+        if (isClient) {
+            g_cliJoinStage = ClientJoinStage::JoinSent;
+            coop::dev::hostile_drill::buildsig::SendAfterJoin(session, slot);  // [dev] a no-op unless its arm sent
+        } else {
+            g_joinSent[slot] = true;
+        }
     }
     // A failed send is retried next tick.
 }
@@ -293,6 +295,7 @@ void InstallLedgerSubscribers() {
     // process cannot double-fire every teardown.
     coop::roster_ledger::SubscribeSlotReplaced(&OnSlotReplaced_TearDownPerson);
     InstallRosterPulseSubscriber();  // player_handshake_roster.cpp
+    coop::skin_shown::Install();     // a replaced puppet may still stand: the new row has no record to put on it
 }
 
 
@@ -340,6 +343,7 @@ bool HandleJoinMessage(net::Session& session,
             return true;
         }
         g_joinAnswered[senderSlot] = true;  // latch on arrival (MTA); a later Join from this occupant is refused
+        CloseSignatureOf(session, senderSlot);  // and a signature after the Join comes too late
     }
     // An undersized Join is dropped rather than degraded to no-mirror routing, which would leave
     // the peer without the stale-generation defence for the session; the sender's retry produces a
@@ -385,13 +389,15 @@ bool HandleJoinMessage(net::Session& session,
     }
     // The inventory identity is hex(SHA-256(pubkey)[0..16]) of the key the peer proved at
     // admission, published by the net thread and read here on the game thread. The 32-hex-chars
-    // validation it used to need (the value is a host filesystem path component under the mod's
+    // validation it used to need (the value is a host filesystem path component under
     // coop_players/) is structural now, and no peer can name a row that is not its own. Only the
     // host can answer; a client's store is empty.
     if (session.role() == coop::net::Role::Host) {
         const std::string proved = session.ProvedGuidForSlot(senderSlot);
         if (IsValidGuid(proved)) {
             coop::roster_ledger::SetGuid(senderSlot, proved);
+            // A mute kept from before is on the row before the roster goes out.
+            coop::moderation::mute::ConformSlot(senderSlot);
         } else {
             // Unreachable on the admission path (a seat is spent only after a verified proof); if
             // it fires, the exchange changed shape and this peer's stored inventory would read as a
@@ -400,22 +406,30 @@ bool HandleJoinMessage(net::Session& session,
                     "inventory cannot be found (admission changed shape?)", senderSlot);
         }
     }
-    // The skin follows the nick. Tolerated absent: a malformed field leaves the slot's skin empty
-    // (the native body) until a SkinChange lands.
+    // The skin record follows the nick. A false content counts as nothing said and the walk goes on behind it; a false
+    // layout ends the walk, so the prefs and the colour behind it are not read.
     size_t skinFieldLen = 0;
     if (nickFieldLen > 0 && nickFieldLen < nickRemaining) {
-        std::string skin;
-        skinFieldLen = ParseSkinField(nickStart + nickFieldLen,
-                                      nickRemaining - nickFieldLen, &skin);
-        if (skinFieldLen > 0 && !skin.empty()) {
+        coop::net::SkinRecord skin;
+        const auto verdict = coop::player_prefs_wire::JudgeSkinRecord(
+            nickStart + nickFieldLen, nickRemaining - nickFieldLen, &skin, &skinFieldLen);
+        if (verdict == coop::player_prefs_wire::SkinVerdict::FalseContent)
+            NoteFalseSkin(senderSlot);
+        else if (skin != coop::net::SkinRecord{})
             StoreSkinForSlot(senderSlot, std::move(skin));
-        } else if (skinFieldLen > 1) {
-            UE_LOGW("handshake: peer sent an invalid skin name (%zu bytes) -- ignored", skinFieldLen - 1);
-        }
     }
-    // The prefs flags follow the skin; absent, the defaults (visible) stand.
+    // The prefs flags follow the record; absent, the defaults (visible) stand.
     if (skinFieldLen > 0 && nickFieldLen + skinFieldLen < nickRemaining) {
-        StorePrefsFlagsForSlot(senderSlot, nickStart[nickFieldLen + skinFieldLen]);
+        const uint8_t prefsFlags = nickStart[nickFieldLen + skinFieldLen];
+        if (session.role() == net::Role::Host) {
+            // A client's ask: what is drawn is the host's to decide, before the roster goes out.
+            coop::nameplate::StoreAskedForSlot(senderSlot, (prefsFlags & kPrefNameplateVisible) != 0);
+            ConformPlate(session, senderSlot);
+            // The player's own say over the server list showing their name, for the host's announce (announce_facts).
+            coop::roster_ledger::SetShowName(senderSlot, coop::net::announce_facts::SelfHideRed() || (prefsFlags & kPrefHideName) == 0);
+        } else {
+            StorePrefsFlagsForSlot(senderSlot, prefsFlags);
+        }
         // The nick colour follows the flags byte.
         const size_t colorOff = nickFieldLen + skinFieldLen + 1;
         if (colorOff < nickRemaining)
@@ -479,8 +493,16 @@ bool HandleJoinMessage(net::Session& session,
             session.role() == net::Role::Client
                 ? l10n::Fmt(line, sizeof(line), l10n::T("Connecting to %1$s's game..."), nickUtf8.c_str())
                 : l10n::Fmt(line, sizeof(line), l10n::T("%1$s is connecting to the game..."), nickUtf8.c_str());
-        if (written >= 0) coop::chat_feed::Push(std::string(line), coop::chat_feed::Keep::Transient);
-        UE_LOGI("player_handshake: slot %d connect line shown ('%ls')", senderSlot, nick.c_str());
+        if (written >= 0) {
+            coop::hint_feed::Style st;
+            st.keep = coop::hint_feed::Keep::Transient;
+            coop::hint_feed::Say(std::string(line),
+                                 session.role() == net::Role::Client ? coop::hint_feed::Kind::Notice
+                                                                     : coop::hint_feed::Kind::Connecting,
+                                 st);
+        }
+        UE_LOGI("player_handshake: slot %d connect line shown ('%s')", senderSlot,
+                ue_wrap::log::Name(nick).c_str());
     }
     // On the host this Join came from a client: the two-way roster broadcast (MTA's initial data
     // stream) tells every client about the joiner and the joiner about every client. The eid guard is
@@ -502,8 +524,8 @@ namespace {
 
 // The one door for "<nick> joined the game", latched once per join (cleared on slot disconnect),
 // so the puppet-spawn and world-ready seams can both call it in either order without a repeat and
-// a mid-session respawn stays silent. Pushed immediately: the line's point is to coincide with the
-// body appearing.
+// a mid-session respawn stays silent. Said at once: the line's point is to coincide with the body
+// appearing, give or take the hint feed's one-second window that gathers a burst of joins into one row.
 void AnnounceJoinerOnce(int slot) {
     UE_ASSERT_GAME_THREAD("ledger row joinAnnounced (AnnounceJoinerOnce)");
     if (slot < 1 || slot >= net::kMaxPeers) return;  // slot 0 = host self; never "joins"
@@ -511,8 +533,11 @@ void AnnounceJoinerOnce(int slot) {
     coop::roster_ledger::SetJoinAnnounced(slot, true);
     const std::string nickUtf8 = coop::chat_feed::ToUtf8(NicknameForSlot(static_cast<uint8_t>(slot)));
     char line[256];
-    if (l10n::Fmt(line, sizeof(line), l10n::T("%1$s joined the game"), nickUtf8.c_str()) >= 0)
-        coop::chat_feed::Push(std::string(line), coop::chat_feed::Keep::History);
+    if (l10n::Fmt(line, sizeof(line), l10n::T("%1$s joined the game"), nickUtf8.c_str()) >= 0) {
+        coop::hint_feed::Style st;
+        st.actor = nickUtf8;
+        coop::hint_feed::Say(std::string(line), coop::hint_feed::Kind::Join, st);
+    }
     UE_LOGI("player_handshake: slot %d joined the game (announced at puppet appearance)", slot);
 }
 
@@ -524,12 +549,16 @@ void AnnouncePeerSpawned(net::Role role, int slot) {
     // gates the call on IsSlotWorldReady, so a pre-world menu pose cannot spawn the puppet early;
     // in that order OnClientWorldReady announces instead.
     if (role == net::Role::Client && slot == 0) {
-        // The self-join line, delayed 5 s: our own loading screen still covers the world at the
+        // The self-join line, delayed 5 s: our own join cover still covers the world at the
         // spawn moment. Transient.
         const std::string hostUtf8 = coop::chat_feed::ToUtf8(NicknameForSlot(0));
         char line[256];
-        if (l10n::Fmt(line, sizeof(line), l10n::T("Joined %1$s's game"), hostUtf8.c_str()) >= 0)
-            coop::chat_feed::PushDelayed(std::string(line), 5000, coop::chat_feed::Keep::Transient);
+        if (l10n::Fmt(line, sizeof(line), l10n::T("Joined %1$s's game"), hostUtf8.c_str()) >= 0) {
+            coop::hint_feed::Style st;
+            st.delayMs = 5000;
+            st.keep = coop::hint_feed::Keep::Transient;
+            coop::hint_feed::Say(std::string(line), coop::hint_feed::Kind::Notice, st);
+        }
         return;
     }
     AnnounceJoinerOnce(slot);

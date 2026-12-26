@@ -1,22 +1,22 @@
-// coop/creatures/served_player.h -- a robot the host runs for a client answers its player-0 reads with that
+// coop/creatures/served_player.h -- an actor the host runs for a client answers its player-0 reads with that
 // client's puppet (HOST).
 //
-// The kerfurs' brains run on the host alone and read "the player" as player 0, the host. A lane that knows
-// whom its robot serves -- kerfus_follow: whoever turned it on; kerfur_command: whoever gave the command --
-// records it here with the seams its robot reads through, and those reads answer that player's puppet: the
-// plain kerfur's GetPlayerCharacter(0) and GetPlayerPawn(0), the Omega's GetPlayerPawn(0) and the disc
-// insert's lib.getMainPlayer(), told at the script-body gate by the variable the insert writes; the natives
-// by post-hooks whose source is the calling robot. Each seam is armed only while a record needs it, and a
-// robot is recorded only while all its seams can answer. Which read is which, and which stay the host's:
-// docs/coop-dispatch-visibility.md. A walking mannequin going for a client is served the same way, for its tick's
-// read of the player's ragdoll and its hit: coop/creatures/walker_target records it against its target. This module
-// writes nothing on the puppet: its hand is written only by coop/player/hand_carry, for the span of a get_reports that
-// carries the client's disc. A get_reports with no disc finds the hand empty and gets the game's own refusal hint,
-// which the host routes to that client. Game thread.
+// Such an actor's brain runs on the host alone and reads "the player" as player 0, the host. A lane that knows whom
+// it serves -- kerfus_follow, kerfur_command, walker_target (a walking mannequin's tick and hit) and
+// coop/world/storm_target (the outside church, for the one call of its lightning roll) -- records it here with the
+// seams it reads through, and those reads answer that player's puppet: GetPlayerCharacter(0), GetPlayerPawn(0) and
+// the Omega disc insert's lib.getMainPlayer(), told at the script-body gate by the variable the insert writes; the
+// natives by post-hooks whose source is the calling actor. Each seam is armed only while a record needs it, and an
+// actor is recorded only while all its seams can answer. Which read is which, and which stay the host's:
+// docs/coop-dispatch-visibility.md. This module writes nothing on the puppet: its hand is written only by
+// coop/player/hand_carry, for the span of a get_reports that carries the client's disc. A get_reports with no disc
+// finds the hand empty and gets the game's own refusal hint, which the host routes to that client. Game thread.
 
 #pragma once
 
 #include <cstdint>
+
+#include "ue_wrap/core/types.h"
 
 namespace coop::net { class Session; }
 
@@ -47,10 +47,19 @@ bool SeamsRefused(uint8_t seams);
 // then reads player 0 through all of them. Game thread.
 bool Serve(void* robot, uint8_t slot, uint8_t seams);
 
+// What ServedSlot says of a nearest record.
+constexpr uint8_t kNearestSlot = 0xFF;
+
+// HOST: from now on `robot`'s reads through `seams` answer the player nearest `anchor` at each read: the host's own
+// body (the read left as written) or a posed client puppet. For a fixture that reads "the player" only at its rare
+// moment and measures it from a point of its own (the argy ritual's spawner, from its middle shrimp): nothing is
+// re-picked between reads, and the record names no slot, so it outlives a leaver. False as Serve. Game thread.
+bool ServeNearest(void* robot, const ue_wrap::FVector& anchor, uint8_t seams);
+
 // HOST: `robot`'s reads answer player 0 again. Game thread.
 void Unserve(void* robot);
 
-// The slot a live `robot` serves, or 0 (the host, no record, or a dead robot's).
+// The slot a live `robot` serves, or 0 (the host, no record, or a dead robot's); kNearestSlot for a nearest record.
 uint8_t ServedSlot(void* robot);
 
 // Drop dead robots' records and arm each seam while a record needs it. Every pump tick; nothing to do on a
@@ -59,11 +68,16 @@ void Tick();
 
 // [dev] how many camera reads were answered with a client's body.
 unsigned long long DevCameraAnswers();
+// [dev] how many reads were answered with a client's body, every seam.
+unsigned long long DevAnswers();
 
 // A peer left: every robot it was served goes back to player 0.
 void OnPeerLeft(uint8_t slot);
 
 // Session end: every record goes and every seam is disarmed.
 void OnDisconnect();
+
+// How many player-0 reads were answered with a served client this session, for the drills. Game thread.
+unsigned long long Answered();
 
 }  // namespace coop::served_player

@@ -1,5 +1,5 @@
 // coop/content_policy/server_memory.h -- the servers a client remembers an answer for: which custom content it said yes
-// or no to, under the host's PROVED key (peer_admission), in ModDataDir()/content_servers.txt.
+// or no to, under the host's PROVED key (peer_admission), in content_servers.txt of the mod's folder.
 //
 // The file is the client's own and is never trusted: a line is
 //     gen:<64 lowercase hex>|<kind>=<yes|no>[,<kind>=<yes|no>]...|<nick>|<yyyy-mm-dd>
@@ -31,26 +31,33 @@ inline constexpr size_t kMaxNickChars = 32;
 // A host key as the file names it: "gen:" and 64 lowercase hex digits. False for an empty key, which is no memory.
 bool IsHostKey(const std::string& key);
 
-// Reads the file once (boot, game thread) and runs the pure selftest first, once per process. No data folder, no file
+// Reads the file once (boot, game thread) and runs the selftest first, once per process. No data folder, no file
 // or a file that cannot be read is an empty table, never an error that stops the boot.
 void Load();
 
 // This server's remembered answer for a kind; Unasked when the server or the kind is not in the table.
 Answer Remembered(const std::string& hostKey, Kind kind);
 
-// Remembers the answers that are not Unasked under `hostKey`, merging them into the line the server already has, and
-// rewrites the file whole. `nick` is the host's displayed nick: it is filtered and capped here, so a `|`, a control
-// character or a long nick never reaches the file as it came. False when the key is not a host key (nothing is
-// written) or the file could not be written (the table in memory holds the answer for this run).
-bool Remember(const std::string& hostKey, const std::string& nick, const Answer (&answers)[kKindCount]);
+// Sets what is kept for this server to `answers` (Unasked: nothing is kept for that kind; a server left with no answer
+// loses its line). The file is read again first and rewritten with only this server's line changed, so an answer taken
+// back in another game is never written back. `confirmed`: the player keeps these answers now, so the line takes `nick`
+// and today's date. `nick` is the host's displayed nick: it is filtered and capped here, so a `|`, a control character or
+// a long nick never reaches the file as it came. False when a confirmed answer's key is not a host key, or the file
+// could not be read again or written (the table in memory holds the answers for this run).
+bool Store(const std::string& hostKey, const std::string& nick, const Answer (&answers)[kKindCount], bool confirmed);
 
 // Drops every remembered server and rewrites the file empty. False when the file could not be written.
 bool ForgetAll();
 
 size_t Count();
 
-// The un-gated boot selftest of the pure parts (grammar, caps, merge, nick filter), over crafted lines. Once per
-// process; later calls return the first verdict silently.
+// Dev, for a drill that adds and forgets servers and must leave the player's own: the whole table as the file writes it, and
+// such a text made the table and the file again. False when a line of it was refused or the file could not be written.
+std::string DevText();
+bool DevPutText(const std::string& text);
+
+// The un-gated boot selftest: the pure parts (grammar, caps, merge, nick filter) over crafted lines, and on a
+// scratch folder the read before a write. Once per process; later calls return the first verdict silently.
 bool RunSelftest();
 
 }  // namespace coop::content_policy::server_memory

@@ -4,6 +4,8 @@
 #include "coop/session/subsystems.h"
 #include "coop/shots/rpg_sync.h"
 
+#include "coop/props/child_prop_break.h"
+#include "coop/world/argy_spawner.h"
 #include "coop/world/balance_sync.h"
 #include "coop/props/open_container_sync.h"
 #include "coop/props/doll_sync.h"
@@ -25,9 +27,11 @@
 #include "coop/interactables/sat_console_sync.h"  // the SAT console's shared commands run on the host
 #include "coop/world/daily_task_sync.h"
 #include "coop/interactables/device_occupancy.h"
+#include "coop/content_policy/host_list.h"
+#include "coop/custom_picture/custom_picture.h"
 #include "coop/object_content/content.h"
 #include "coop/world/email_sync.h"
-#include "coop/interactables/laptop_sync.h"  // the stationary PC lane
+#include "coop/interactables/laptop_power.h"  // the base computer's power level
 #include "coop/interactables/laptop_tab.h"  // the tab the PC's user is on
 #include "coop/interactables/portable_pc_lid.h"  // the portable PC's lid lane
 #include "coop/interactables/floppy_slot_sync.h"
@@ -45,6 +49,7 @@
 #include "coop/interactables/atv_sync.h"
 #include "coop/interactables/drone_sync.h"
 #include "coop/world/event_cue_sync.h"
+#include "coop/creatures/creature_show_host.h"  // the shows' hooks go on before the creatures are sent
 #include "coop/creatures/ambient_creature_sync.h"
 #include "coop/creatures/walker_lanes.h"
 #include "coop/world/ambient_fixture_sync.h"
@@ -66,6 +71,8 @@
 #include "coop/world/hexpillar_sync.h"
 #include "coop/world/hole_sync.h"
 #include "coop/world/sirenpost_sync.h"
+#include "coop/world/fridge_knock_sync.h"
+#include "coop/world/screen_visit_sync.h"
 #include "coop/world/skele_chair_sync.h"
 #include "coop/props/craft_sync.h"
 #include "coop/world/wanderer_sync.h"
@@ -85,12 +92,12 @@
 #include "coop/interactables/garbage_bin_sync.h"
 #include "coop/world/spill_sync.h"
 #include "coop/world/plant_sync.h"
+#include "coop/props/child_prop_break.h"
 #include "coop/world/media_device_sync.h"  // every radio again
 #include "coop/props/prop_food_sync.h"  // every world food's condition again
 #include "coop/props/prop_drive_host.h"    // HOST: the props a hook drags, streamed while they move
 #include "coop/interactables/verb_lanes.h"  // the interactable lanes on a device's own verbs, at the script gate
 #include "coop/creatures/kerfus_lanes.h"  // the plain kerfur: its brain on the host, its state and drive, its verbs
-#include "coop/props/trash_pile_sync.h"
 #include "coop/player/item_activate.h"
 #include "coop/net/snapshot_send_scope.h"  // the divergence deletes pass the slot's join gate
 #include "coop/creatures/npc_sync.h"
@@ -99,7 +106,7 @@
 #include "coop/building/building_join.h"  // the pieces lost since a joiner's save was cut
 #include "coop/building/building_snapshot.h"  // and what a joiner is told of them
 #include "coop/world/world_actor_sync.h"  // non-Character event-actor transform mirror (sibling of npc_sync)
-#include "coop/creatures/piramid_sync.h"  // piramid event choreography lane (mirror brain suppression + PyramidGather)
+#include "coop/creatures/piramid_sync.h"  // piramid event choreography lane (mirror brain refused at the gate + PyramidGather)
 #include "coop/player/players_registry.h"
 #include "coop/props/prop_snapshot.h"
 #include "coop/props/prop_nametag.h"  // the tags put on this session, again
@@ -144,6 +151,7 @@
 #include "coop/world/weather_sync.h"
 #include "ue_wrap/core/log.h"
 #include "coop/world/soltomia_sync.h"
+#include "coop/session/fork_subsystems.h"  // Ghezra/Multivoid's lanes at a joiner's world-ready
 
 namespace coop::subsystems {
 
@@ -158,6 +166,7 @@ void ConnectReplayForSlot(int slot) {
     coop::shots::rpg::OnPeerWorldReady(slot);
     UE_LOGI("net: slot %d world-ready -- replaying snapshot + flashlight + weather + peer states", slot);
     coop::rig_ready::Say("peer-world-ready", slot);
+    coop::creature_show_host::Arm();  // before any creature is sent to the joiner: its states go behind its spawn
     // Before the snapshot, explicit per-key destroys for props this joiner's blob had that the
     // host's live world no longer has (grabbed or destroyed during the download and load), so the
     // client drops exactly those rather than the divergence sweep inferring the deletes. Sent inside the
@@ -166,9 +175,9 @@ void ConnectReplayForSlot(int slot) {
     {
         coop::net::SnapshotSendScope scope(slot);  // the removes are the snapshot's, so the join gate passes them
         coop::join_window_baseline::SendDivergenceDeletes(slot);
-        coop::hook_retrieve::SendJoinGone(slot);  // and the anchored hooks it holds that were taken since: its copy goes too
+        coop::hook_retrieve::SendJoinGone(slot);  // and the hooks that ended since its save was cut: its copy goes too
         coop::dingus_sync::SendJoinFound(slot);  // and every dingus found this session: a copy bound later is marked at its bind
-        coop::building_join::SendJoinGone(slot);  // and the walls, nails and posters the same way (read from the world, before the rows below are made)
+        coop::building_join::SendJoinGone(slot);  // and the walls, nails, posters and rugs the same way (read from the world, before the rows below are made)
         coop::prop_nametag::SendJoinTags(slot);  // and every tag put on this session, ahead of the snapshot's props: a copy its save loaded takes it, one the snapshot births waits for it
     }
     // Every dish code, sent here and held by the join gate until the snapshot completes, so a set that goes whole lands
@@ -176,6 +185,7 @@ void ConnectReplayForSlot(int slot) {
     // included; a set not taken whole is retried from the lane's tick and can land after it.
     coop::dish_hashcode_sync::QueueConnectBroadcastForSlot(slot);
     coop::prop_snapshot::TriggerForSlot(slot);
+    coop::child_prop_break::OnPeerWorldReady(static_cast<uint8_t>(slot));  // every bunkhouse door broken in this world
     coop::bucket_sync::OnPeerWorldReady(slot);  // every bucket's water and concrete
     coop::battery_charger_sync::OnPeerWorldReady(slot);  // every battery charger's slots
     coop::car_charger_sync::OnPeerWorldReady(slot);  // the car chargers' clips, the loose ATV batteries
@@ -183,6 +193,8 @@ void ConnectReplayForSlot(int slot) {
     coop::prop_drive_host::OnPeerWorldReady();  // every driven prop's pose again, so the joiner parks the resting ones the delta gate would never send it
     coop::kerfus_lanes::OnPeerWorldReady(slot);  // and every Kerfus's on, charging and energy
     coop::sat_console_sync::OnPeerWorldReady(slot);  // every SAT console's lines and busy flag
+    coop::argy_spawner::OnPeerWorldReady(slot);  // the argy spawners read the player nearest them
+    coop::fork_subsystems::ConnectReplayForSlot(slot);  // Ghezra/Multivoid's lanes
     // Deliver the current position of any save-authoritative chipPile the host moved in this
     // joiner's connect window (the move's convert was dropped pre-world, and chipPiles carry no
     // position in the snapshot). After the snapshot, so the join gate holds it behind the snapshot's spawns; the
@@ -215,6 +227,7 @@ void ConnectReplayForSlot(int slot) {
     coop::arir_tower_ship_sync::SendJoin(slot);                  // and the tower's Ariral ship, while it is up
     coop::cave_rock_sync::SendJoin(slot);                        // and the Antibreather cave's entrance
     coop::sirenpost_sync::SendJoin(slot);                        // and the siren post's place
+    coop::screen_visit_sync::SendJoin(slot);                     // and the main desk's visitors that stand
     coop::skele_chair_sync::SendJoin(slot);                      // and the skeleton in the centre chair
     coop::craft_sync::SendJoin(slot);                            // and every recipe the host's save learned
     coop::wanderer_sync::SendJoin(slot);                         // and the Anomalous wanderers' places
@@ -227,6 +240,8 @@ void ConnectReplayForSlot(int slot) {
     coop::fridge_knock_sync::SendJoin(slot);                     // and the basement fridge, while it is mid-knock
     coop::atv_host_sync::QueueConnectBroadcastForSlot(slot);  // every ATV's host state again
     coop::device_occupancy::QueueConnectBroadcastForSlot(slot);  // live device claims (busy table)
+    coop::custom_picture::OnPeerWorldReady(slot);  // the host's picture table, behind its save
+    coop::content_policy::host_list::Owe(slot);  // then the word that the rows are every file: after the last kind's rows
     coop::object_content::OnPeerWorldReady(slot);  // the boards newer than its save: their revisions, then their pictures, after the claims they gate
     coop::download_arm_sync::QueueConnectResetForSlot(slot);  // a reset since the capture, ahead of the desk's seed: the game's order is reset, catch, arm
     coop::console_state_sync::QueueConnectBroadcastForSlot(slot);  // sky-signal snapshot + desk adopt
@@ -247,7 +262,7 @@ void ConnectReplayForSlot(int slot) {
     coop::signal_sync::QueueConnectBroadcastForSlot(slot);  // the join-window saved-signal seed, both signs
     coop::email_sync::QueueConnectBroadcastForSlot(slot);  // the join-window email seed, both signs
     coop::signal_catch_sync::QueueConnectBroadcastForSlot(slot);  // the in-flight catch replay (the identity half) and the kind-2 state seed
-    coop::laptop_sync::QueueConnectBroadcastForSlot(slot);  // the PC's power (its disc slot is floppy_slot_sync's)
+    coop::laptop_power::QueueConnectBroadcastForSlot(slot);  // the PC's power level, behind the wall power
     coop::laptop_tab::QueueConnectBroadcastForSlot(slot);  // the tab the PC's user is on
     coop::portable_pc_lid::QueueConnectBroadcastForSlot(slot);  // every open portable PC lid
     coop::floppybox_sync::QueueConnectBroadcastForSlot(slot);  // one canonical per live box
@@ -259,9 +274,8 @@ void ConnectReplayForSlot(int slot) {
     coop::comp_sync::QueueConnectBroadcastForSlot(slot);  // the refiner's seed (CompState + CompData)
     coop::voice_chat::ReplayPeerStatesToSlot(slot);  // voice mute/disabled states -> joiner
     coop::window_sync::QueueConnectBroadcastForSlot(slot);  // base-window clean (adopt=1)
-    coop::trash_pile_sync::QueueConnectBroadcastForSlot(slot);  // pile counters (adopt=1) + depleted-key replay
     coop::npc_world_enum::RegisterExistingWorldNpcs(slot);  // pre-existing/level-load NPCs (the save's kerfur) -> the peers already in; the joiner (slot) is skipped, its connect broadcast below sends it and it adopts its twin
-    coop::building_enrol::EnrolLivePieces();  // the level's and the save's walls, nails and posters get rows (after the join's deletes above, which read the world, never rows)
+    coop::building_enrol::EnrolLivePieces();  // the level's and the save's walls, nails, posters and rugs get rows (after the join's deletes above, which read the world, never rows)
     coop::building_snapshot::SendPiecesToSlot(slot);  // and every piece with a row goes to the joiner, then the replay's end: held behind the prop snapshot's spawns
     coop::npc_sync::QueueConnectBroadcastForSlot(slot);  // existing NPCs -> joiner
     coop::kerfur_dress_sync::SendJoin(slot);  // and every Omega's outfit, dressed or not: its copies are told by eid first, and a copy not bound yet holds the word

@@ -3,9 +3,12 @@
 #include "ue_wrap/actors/ambient_creature.h"
 
 #include "ue_wrap/actors/save_record.h"
+#include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/call.h"
-#include "ue_wrap/core/class_reask.h"
+#include "ue_wrap/core/class_ready.h"
 #include "ue_wrap/core/component_calls.h"
+#include "ue_wrap/core/game_thread.h"
+#include "ue_wrap/core/late_class.h"
 #include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
@@ -23,7 +26,6 @@ namespace {
 
 namespace R = ue_wrap::reflection;
 namespace OI = ue_wrap::object_index;
-namespace CR = ue_wrap::class_reask;
 namespace P = ue_wrap::profile;
 
 void KeepLive(void* ctx, void* obj, int32_t) {
@@ -101,10 +103,10 @@ void* WalkerAnim(void* walker) {
     return s_off < 0 ? nullptr : *reinterpret_cast<void**>(static_cast<uint8_t*>(walker) + s_off);
 }
 
-// The native functions and library objects the view test calls: they last the process, and two of the lookups walk the object
-// table, while the test runs once a frame for each copy that hunts this player. A miss is asked again by class_reask::Latch (a
-// class-set move, then each call for its load window). The parameter frames are kept with them: a call sets every input again
-// and the call writes every output, so one frame serves each call and none is allocated per frame.
+// The native functions and library objects the view test calls: two of the lookups walk the object table, while the test runs
+// once a frame for each copy that hunts this player. A class_ready group on the two libraries reads them when both are listed
+// and drops them at an unlisting. The parameter frames are kept with them: a call sets every input again and the call
+// writes every output, so one frame serves each call and none is allocated per frame.
 struct ViewCalls {
     void* sysCdo = nullptr;
     void* libCdo = nullptr;
@@ -114,21 +116,67 @@ struct ViewCalls {
     std::optional<ParamFrame> boundsFrame;
     std::optional<ParamFrame> frustumFrame;
     std::optional<ParamFrame> renderedFrame;  // the mesh class's WasRecentlyRendered; rebuilt if the function moves
-    CR::Latch asked;
-    bool Ready() {
-        if (bounds && frustum && frustumParams.size() >= 4) return true;
-        if (!asked.Due()) return false;
-        if (!sysCdo) sysCdo = R::FindClassDefaultObject(L"KismetSystemLibrary");
-        if (!libCdo) libCdo = R::FindClassDefaultObject(L"bpCodeLib");
-        void* sysCls = sysCdo ? R::FindClass(L"KismetSystemLibrary") : nullptr;
-        void* libCls = libCdo ? R::FindClass(L"bpCodeLib") : nullptr;
-        if (!bounds && sysCls) bounds = R::FindFunction(sysCls, L"GetComponentBounds");
-        if (!frustum && libCls) frustum = R::FindFunction(libCls, L"isBoxInFrustum");
-        if (frustum && frustumParams.empty()) frustumParams = R::FunctionParams(frustum);
-        return bounds && frustum && frustumParams.size() >= 4;
-    }
+    class_ready::Group* group = nullptr;
+    bool Ready();
 };
 ViewCalls g_view;
+
+bool OnViewReady(void* ctx, void* const* classes) {
+    ViewCalls& v = *static_cast<ViewCalls*>(ctx);
+    v.sysCdo = R::FindClassDefaultObject(L"KismetSystemLibrary");
+    v.libCdo = R::FindClassDefaultObject(L"bpCodeLib");
+    v.bounds = R::FindFunction(classes[0], L"GetComponentBounds");
+    v.frustum = R::FindFunction(classes[1], L"isBoxInFrustum");
+    if (v.frustum) v.frustumParams = R::FunctionParams(v.frustum);
+    return v.sysCdo && v.libCdo && v.bounds && v.frustum && v.frustumParams.size() >= 4;
+}
+
+void OnViewGone(void* ctx) {
+    ViewCalls& v = *static_cast<ViewCalls*>(ctx);
+    v.sysCdo = v.libCdo = v.bounds = v.frustum = nullptr;
+    v.frustumParams.clear();
+    v.boundsFrame.reset();
+    v.frustumFrame.reset();
+    v.renderedFrame.reset();
+}
+
+// The first ask makes the group (a ready for libraries listed now runs inside the call); the answer is the group's.
+bool ViewCalls::Ready() {
+    static const wchar_t* const kNames[] = {L"KismetSystemLibrary", L"bpCodeLib"};
+    if (!group) group = class_ready::Watch(kNames, 2, &OnViewReady, &OnViewGone, this);
+    return class_ready::IsReady(group);
+}
+
+// The walker class, held while it is listed: IsWalker's one group.
+std::atomic<void*>  g_walkerCls{nullptr};   // written on the game thread, read by a script-gate callback on any
+class_ready::Group* g_walkerGroup = nullptr;  // game thread only
+
+bool OnWalkerReady(void* /*ctx*/, void* const* classes) {
+    g_walkerCls.store(classes[0], std::memory_order_release);
+    return true;
+}
+
+void OnWalkerGone(void* /*ctx*/) { g_walkerCls.store(nullptr, std::memory_order_release); }
+
+// WalkerGazeController's GameplayStatics function and default object, read when the class is listed.
+struct GazeCall {
+    void* cdo = nullptr;
+    void* fn = nullptr;
+    std::optional<ParamFrame> frame;  // kept: every input is set again and the call writes the return value
+    class_ready::Group* group = nullptr;
+};
+GazeCall g_gaze;
+
+bool OnGazeReady(void* /*ctx*/, void* const* classes) {
+    g_gaze.cdo = R::FindClassDefaultObject(L"GameplayStatics");
+    g_gaze.fn = R::FindFunction(classes[0], L"GetPlayerController");
+    return g_gaze.cdo && g_gaze.fn;
+}
+
+void OnGazeGone(void* /*ctx*/) {
+    g_gaze.cdo = g_gaze.fn = nullptr;
+    g_gaze.frame.reset();
+}
 
 // The frame kept in `slot` for `fn`: built on first use and again if the function changed, null when the function cannot be framed.
 ParamFrame* KeptFrame(std::optional<ParamFrame>& slot, void* fn) {
@@ -256,22 +304,14 @@ bool WalkerInView(void* walker, void* playerController) { return WalkerViewParts
 
 void* WalkerGazeController(void* worldContext) {
     if (!worldContext) return nullptr;
-    static void* s_cdo = nullptr;
-    static void* s_fn = nullptr;
-    static CR::Latch s_asked;  // each ask walks the object table
-    if ((!s_cdo || !s_fn) && s_asked.Due()) {
-        if (!s_cdo) s_cdo = R::FindClassDefaultObject(L"GameplayStatics");
-        if (!s_fn) {
-            if (void* cls = R::FindClass(L"GameplayStatics")) s_fn = R::FindFunction(cls, L"GetPlayerController");
-        }
-    }
-    if (!s_cdo || !s_fn) return nullptr;
-    static std::optional<ParamFrame> s_frame;  // kept: every input is set again and the call writes the return value
-    ParamFrame* f = KeptFrame(s_frame, s_fn);
+    static const wchar_t* const kNames[] = {L"GameplayStatics"};
+    if (!g_gaze.group) g_gaze.group = class_ready::Watch(kNames, 1, &OnGazeReady, &OnGazeGone, nullptr);
+    if (!class_ready::IsReady(g_gaze.group)) return nullptr;
+    ParamFrame* f = KeptFrame(g_gaze.frame, g_gaze.fn);
     if (!f) return nullptr;
     f->Set<void*>(L"WorldContextObject", worldContext);
     f->Set<int32_t>(L"PlayerIndex", 0);
-    return Call(s_cdo, *f) ? f->Get<void*>(L"ReturnValue") : nullptr;
+    return Call(g_gaze.cdo, *f) ? f->Get<void*>(L"ReturnValue") : nullptr;
 }
 
 bool ReadWalkerLooking(void* walker) {
@@ -282,24 +322,20 @@ bool ReadWalkerLooking(void* walker) {
 void* WalkerClass() { return OI::ClassByName(L"prop_wMannequin_C"); }
 
 bool IsWalker(void* actor) {
-    // The class is held with the listing it was found under (a class unloaded and loaded again, even at the same address, answers
-    // a new id), and asked for again by class_reask::Latch while it is null: per call one listing compare and a climb of at most 8
-    // SuperStruct hops, not a name hash.
-    static void*       s_cls = nullptr;
-    static uint64_t    s_listing = 0;
-    static CR::Latch    s_asked;
+    // The class is held while it is listed (a class_ready group: a class unloaded and loaded again, even at the same address,
+    // is a new listing): per call one pointer test and a climb of at most 8 SuperStruct hops, not a name hash.
+    static const wchar_t* const kNames[] = {L"prop_wMannequin_C"};
     if (!actor) return false;
-    if (s_cls && OI::ClassListingId(s_cls) != s_listing) {
-        s_cls = nullptr;
-        s_asked.Reset();
+    // The group is made on the game thread (the class index is its alone): an off-thread ask reads what it set.
+    if (!game_thread::IsDefinitelyOffGameThread() && !g_walkerGroup)
+        g_walkerGroup = class_ready::Watch(kNames, 1, &OnWalkerReady, &OnWalkerGone, nullptr);
+    void* cls = g_walkerCls.load(std::memory_order_acquire);
+    if (!cls) {
+        if (late_class::Counting()) late_class::Note(late_class::Reader::Walker, R::ClassOf(actor), kNames[0], 8);
+        return false;
     }
-    if (!s_cls && s_asked.Due()) {
-        s_cls = WalkerClass();
-        s_listing = s_cls ? OI::ClassListingId(s_cls) : 0;
-    }
-    if (!s_cls) return false;
-    if (g_walkerExactOnly.load(std::memory_order_relaxed)) return R::ClassOf(actor) == s_cls;
-    return R::IsDescendantOfAny(R::ClassOf(actor), &s_cls, 1, 8);   // the wAlien subclasses too
+    if (g_walkerExactOnly.load(std::memory_order_relaxed)) return R::ClassOf(actor) == cls;
+    return R::IsDescendantOfAny(R::ClassOf(actor), &cls, 1, 8);   // the wAlien subclasses too
 }
 
 void ListHoles(std::vector<void*>& out) { Collect(L"susDirtHole_C", out); }
@@ -346,14 +382,15 @@ void DropBranchNest(void* branch) {
 
 bool HoleSpot(const FVector& point, FVector& at, FRotator& rot) {
     void* ctx = engine::GetWorldContext();
-    static void* sGrass = nullptr;
-    if (!sGrass || !R::IsLive(sGrass)) sGrass = R::FindObject(L"grass", L"PhysicalMaterial");
-    if (!ctx || !sGrass) return false;
+    static CachedObjRef sGrass;
+    if (!sGrass.Alive()) sGrass.Set(R::FindObject(L"grass", L"PhysicalMaterial"));
+    void* const grass = sGrass.Get();
+    if (!ctx || !grass) return false;
     const uint8_t kStatic = 0;
     trace::Hit hit;
     if (!trace::LineHitForObjects(ctx, {point.X, point.Y, point.Z + 1000.f}, {point.X, point.Y, point.Z - 1000.f}, &kStatic, 1,
                                   nullptr, 0, &hit) ||
-        !hit.blocked || hit.physMaterial != sGrass)
+        !hit.blocked || hit.physMaterial != grass)
         return false;
     at = hit.point;
     const FVector& n = hit.normal;

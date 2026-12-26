@@ -18,6 +18,8 @@ namespace R = ue_wrap::reflection;
 
 void* g_library = nullptr;
 void* g_clear = nullptr;
+void* g_isActive = nullptr;
+void* g_set = nullptr;
 uint64_t g_nextLogMs = 0;
 
 // Sets up the call on `f`; false when the frame or the name would not take.
@@ -51,6 +53,25 @@ bool Clear(void* object, const wchar_t* function) {
     if (!object || !function || !Resolved()) return false;
     ParamFrame f(g_clear);
     return Prepare(f, object, function) && Call(g_library, f);
+}
+
+bool Set(void* object, const wchar_t* function, float seconds, bool looping) {
+    if (!object || !function || !Resolved()) return false;
+    if (!g_set) g_set = R::FindFunction(R::ClassOf(g_library), L"K2_SetTimer");
+    ParamFrame f(g_set);
+    if (!Prepare(f, object, function)) return false;
+    f.Set<float>(L"Time", seconds);
+    f.Set<bool>(L"bLooping", looping);
+    return Call(g_library, f);
+}
+
+bool IsActive(void* object, const wchar_t* function, bool& active) {
+    if (!object || !function || !Resolved()) return false;
+    if (!g_isActive) g_isActive = R::FindFunction(R::ClassOf(g_library), L"K2_IsTimerActive");
+    ParamFrame f(g_isActive);
+    if (!Prepare(f, object, function) || !Call(g_library, f)) return false;
+    active = f.Get<bool>(L"ReturnValue");
+    return true;
 }
 
 }  // namespace ue_wrap::kismet_timer

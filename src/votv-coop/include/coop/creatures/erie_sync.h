@@ -1,27 +1,35 @@
-// coop/creatures/erie_sync.h -- a client's acts on the living Erie, done by the host's.
+// coop/creatures/erie_sync.h -- the living Erie on the world-actor lane.
 //
-// The living Erie (eriePlushLive_C and its evil and good forms) is the host's: a client's copy is a world-actor mirror
-// whose own spawning bodies are refused (coop/world/spawn_authority), and what the host's spawns crosses through the
-// catch (coop/creatures/npc_world_enum). A client player's own act on its copy goes to the host (EriePlushAsk) and its
-// copy runs nothing: a feed (playerUsedOn: the hand's food travels as a record, built in the puppet's hand for the
-// Erie's own feed, and the answer ends the client's food), a hit (addDamage: the host's bonked) and a cut (slice). The
-// pick-up drags the Erie off as an erieDrag_C, a world actor no client hand carries for the others: a client's is
-// cancelled. CLIENT and HOST.
+// The living Erie (eriePlushLive_C, and its evil and good forms) is the host's: a client's copy is a world-actor mirror.
+// Its births follow the one birth rule (coop/world/shared_births), and its bodies that do more than bear are refused on a
+// client (coop/world/spawn_authority). What a client player's act on its copy does is coop/props/prop_act_erie's.
+// Join: the host enrols what of the family stands (the living Eries, their drags, a chop, a rise) on the world-actor
+// lane once the session's world has settled, and the join snapshot carries it; the game saves all but the chop, so a save
+// load makes them on every machine, and a joiner retires its own save's twins at the snapshot's end.
 
 #pragma once
 
-namespace coop::net {
-class Session;
-struct BlobChunkPayload;
-}  // namespace coop::net
+namespace coop::net { class Session; }
 
 namespace coop::erie_sync {
 
+// Remembers the session.
 void Install(coop::net::Session* session);
+
+// HOST: what of the family stands is enrolled, once a session. Game thread, once a tick.
 void Tick();
-void OnAskChunk(const coop::net::BlobChunkPayload& p, int senderSlot);   // HOST
-void OnAnswerChunk(const coop::net::BlobChunkPayload& p);               // CLIENT
-void OnPeerLeftSlot(int slot);
+
+// CLIENT: the join snapshot ended (event_feed's SnapshotComplete): this joiner's own save-loaded twins are retired.
+void OnJoinSnapshotComplete();
+
 void OnDisconnect();
+
+namespace dev {   // called only from src/coop/dev/ (the Erie drill)
+
+// HOST: the walk is owed again, for an Erie laid after it ran; and whether it has run. Game thread.
+void WalkAgain();
+bool Walked();
+
+}  // namespace dev
 
 }  // namespace coop::erie_sync

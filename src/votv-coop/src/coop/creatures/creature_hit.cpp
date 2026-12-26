@@ -2,7 +2,8 @@
 
 #include "coop/creatures/creature_hit.h"
 
-#include "coop/creatures/arir_feed.h"
+#include "coop/creatures/erie_hunt_sync.h"
+#include "coop/creatures/murderfur_sync.h"
 #include "coop/creatures/npc_mirror_brain.h"
 #include "coop/element/element.h"
 #include "coop/element/registry.h"
@@ -46,6 +47,11 @@ bool IsLaser(void* actor) {
     return cls == L"doohickeyLazer_red_C" || cls == L"doohickeyLazer_C";
 }
 
+bool IsRufus(void* actor) {
+    static const bool off = coop::config::ResolveFlag(coop::config_registry::rows::rufus_hunt_off);
+    return !off && actor && R::ClassNameOf(actor) == L"rufus_C";
+}
+
 bool IsDelivered(void* actor) {
     if (ue_wrap::ambient_creature::IsWalker(actor)) return true;  // a prop, not an Npc, and its copy's timers are off
     if (IsRozitalShot(actor)) return true;
@@ -57,9 +63,10 @@ bool IsDelivered(void* actor) {
     if (actor && R::ClassNameOf(actor) == L"hoelUfoAttack_C") return true;
     // The Killer Birch, a world-actor mirror on a client whose tick is parked (coop/creatures/birch_sync).
     if (actor && R::ClassNameOf(actor) == L"birch_C") return true;
-    // The hunting Ariral (and the lantern prank's under it), whose copy's grab and punch are refused on a client
-    // (coop/creatures/arir_feed); a punch on a client holding food is the host's feed instead.
-    if (coop::arir_feed::IsFollower(actor)) return true;
+    // The angry flesh, whose kill sphere keeps only its target's body and whose copy kills no one (coop/creatures/erie_hunt_sync).
+    if (actor && coop::erie_hunt_sync::Active() && R::ClassNameOf(actor) == coop::erie_hunt_sync::kAngerClass) return true;
+    // The murderfur, a prop whose copy's tick, attack and damage events are refused on a client (coop/world/spawn_authority).
+    if (actor && coop::murderfur_sync::Active() && R::ClassNameOf(actor) == coop::murderfur_sync::kMurderfurClass) return true;
     // A laser: the angry bunny's (doohickeyLazer_red_C) and the dodecahedron's. Its begin play, where it shoots, is refused on
     // a client (coop/world/spawn_authority), and the bunny's own fireLasers with it, so the host's laser is the only hit.
     static const bool laserOff = coop::config::ResolveFlag(coop::config_registry::rows::laser_hit_off);

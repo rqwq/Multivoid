@@ -12,12 +12,20 @@ namespace ue_wrap::engine {
 // APawn::GetController; nullptr if none.
 void* GetController(void* pawn);
 
+// APawn::GetLastMovementInputVector: the movement input the last movement update took, so a held move key reads
+// non-zero even with the body pushing against a wall. False, `out` untouched, when it did not dispatch. Game thread.
+bool TryGetLastMovementInput(void* pawn, FVector& out);
+
 // AController::GetControlRotation: the mouse-look view rotation; (0,0,0) on failure. Game thread.
 FRotator GetControlRotation(void* controller);
 
 // Direct write of AController::ControlRotation, at the sdk_profile.h offset; the engine reads it
 // next tick, and
 void SetControlRotation(void* controller, const FRotator& rot);
+
+// APlayerController::AddYawInput: adds to the frame's look input, which the engine drops while look input is ignored.
+// False when it does not resolve or the dispatch failed. Game thread.
+bool AddYawInput(void* playerController, float val);
 
 // APlayerController::SetViewTargetWithBlend: repoint the view to `newViewTarget` over `blendTime`
 // seconds. Game thread.

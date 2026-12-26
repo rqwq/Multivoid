@@ -9,10 +9,11 @@
 //                                  it joined.
 // Both iterate MirrorManager<Npc> with the same actor-bind + liveness guard and
 // run on the game thread (net_pump::Tick asserts GT). Receiver-side mirror drive
-// is npc_mirror.cpp; host PRE/POST/interceptor + lifecycle stay in npc_sync.cpp.
+// is npc_mirror.cpp; the destroy observer and lifecycle stay in npc_sync.cpp.
 
-#include "coop/creatures/geom_octa_sync.h"  // OnNpcSpawnSent: the Octa's events follow its spawn's send
+#include "coop/creatures/npc_pose_rest.h"    // Due: a creature standing still is not streamed
 #include "coop/creatures/npc_sync.h"
+#include "creature_show_looks.h"  // HiddenOnHost
 
 #include "coop/element/mirror_manager.h"
 #include "coop/element/mirror_managers.h"  // PropMirrors/NpcMirrors/WaMirrors
@@ -95,6 +96,7 @@ void QueueConnectBroadcastForSlot(int peerSlot) {
         // is portable, never its value: the kerfur's key is minted RANDOM per load, so it differs
         // across peers and key-equality adoption cannot work.
         p.savePersisted = ue_wrap::kerfur::HasSaveKey(actor) ? 1 : 0;
+        p.hostHidden = coop::creature_show_looks::HiddenOnHost(actor) ? 1 : 0;
         // Carry the off->active dup RETIRE key for a kerfur that was OFF at the blob instant and
         // the host turned ON in the join window. GetOriginOffEidForEid returns the host EID of the
         // off-prop it replaced (kInvalidId for an always-active kerfur), and the joiner retires its
@@ -105,10 +107,10 @@ void QueueConnectBroadcastForSlot(int peerSlot) {
         p.retireOffEid = (offEid == coop::element::kInvalidId) ? 0u : static_cast<uint32_t>(offEid);
         if (s->SendReliableToSlot(peerSlot, coop::net::ReliableKind::EntitySpawn, &p, sizeof(p))) {
             ++sent;
-            // The third NPC spawn send: a joiner's snapshot carries an Octa that spawned while no peer was ready, and
-            // from here on the Octa's events have a mirror to find. Called on a success only: a slot that failed says
-            // nothing of the spawn the other slots were sent.
-            coop::geom_octa_sync::OnNpcSpawnSent(p.elementId, actor, tn.data(), tn.size(), true, peerSlot);
+            // The third NPC spawn send: a joiner's snapshot carries a creature that spawned while no peer was ready,
+            // and from here on what a lane says of it has a mirror to find. Called on a success only: a slot that
+            // failed says nothing of the spawn the other slots were sent.
+            coop::npc_sync::NotifyHostNpcSpawnSent(p.elementId, actor, tn.data(), tn.size(), true, peerSlot);
         }
     }
     UE_LOGI("npc-sync: connect-snapshot -- sent %d existing NPC(s) to slot %d (%zu Npc Element(s), %d unbound-skipped, "
@@ -167,7 +169,6 @@ void TickPoseStream() {
             continue;
         }
         if (!connected) continue;  // no peers: lifecycle-only pass, no batch to build
-        if (static_cast<int>(batch.size()) >= coop::net::kMaxNpcBatchEntries) { ++truncated; continue; }
         coop::net::EntityPoseSnapshot snap{};
         snap.elementId = static_cast<uint32_t>(el->GetId());
         ue_wrap::FVector loc{};
@@ -221,8 +222,12 @@ void TickPoseStream() {
             if (ue_wrap::engine::GetAttachParentActor(actor, parent) && parent && ue_wrap::atv::IsAtv(parent))
                 snap.stateBits |= coop::net::kEntityPoseBitKerfurOnAtv;
         }
+        // A creature standing still takes no entry; only those due share the datagram.
+        if (!coop::npc_pose_rest::Due(snap)) continue;
+        if (static_cast<int>(batch.size()) >= coop::net::kMaxNpcBatchEntries) { ++truncated; continue; }
         batch.push_back(snap);
     }
+    coop::npc_pose_rest::Trim(total);
     if (!connected) return;  // publish is peer-dependent
     if (truncated > 0) {
         static bool s_warnedTrunc = false;

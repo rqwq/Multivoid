@@ -8,8 +8,8 @@
 
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
-#include "coop/creatures/arir_feed.h"
 #include "coop/creatures/creature_hit.h"
+#include "coop/creatures/wisp_touch.h"  // InReplay: the leak watch learns a wisp's touch run here
 #include "coop/element/element.h"
 #include "coop/element/registry.h"
 #include "coop/interactables/interactable_sync.h"  // the cremator lane's key
@@ -22,13 +22,16 @@
 #include "coop/shots/shot_hosted.h"
 #include "ue_wrap/actors/ambient_creature.h"
 #include "ue_wrap/actors/prop_fire.h"
+#include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/ufunction_hook.h"
+#include "ue_wrap/core/sdk_profile.h"
 #include "ue_wrap/devices/cremator.h"
+#include "ue_wrap/engine/engine.h"
 #include "ue_wrap/core/ufunction_hook.h"
 #include "ue_wrap/facts/function_row.h"
 
@@ -70,15 +73,12 @@ void*    g_impactFns[3] = {};
 bool     g_impactInterceptorsDone = false;
 uint32_t g_canceled = 0;   // rate-latched log counter
 
-// The LOCAL possessed player, published by Tick (game thread) for the interceptor's any-thread
-// compare. The interceptor may not reach the registry: Registry::Local() mutates game-thread-only
-// cache state, and a ProcessEvent interceptor can fire on a parallel-anim worker (game_thread.h's
-// own contract). A published atomic keeps the CANCEL effective on every dispatching thread with one
-// acquire load and no registry access.
+// The LOCAL possessed player, published by Tick for the interceptor's compare: one acquire load and
+// no registry access.
 std::atomic<void*> g_localPawn{nullptr};
 
 // PRE cancel: a physical impact dispatched on a mainPlayer BODY that is NOT the local possessed
-// player (a peer's puppet, or the F1 skin-preview mannequin) must not run the BP body -- it writes
+// player (a peer's puppet, or the skin-picture mannequin) must not run the BP body -- it writes
 // the PER-MACHINE saveSlot.health singleton, so lethal contact resolved against a puppet in the
 // host's world drained the HOST, and killing a player took the server down with them. The victim's
 // own machine computes the same contact on its own possessed player (self==local -> pass-through),
@@ -148,9 +148,9 @@ constexpr int kIgniteTag = 0x49474E54;  // 'IGNT'
 bool g_igniteWatchDone = false;
 std::atomic<uint32_t> g_igniteCanceled{0};
 
-// HOST: a cancelled addDamage or ignite whose caller is a cremator, or an ignite whose caller is a fire's flammable component,
-// is the host's hit on a peer, delivered to that peer's machine as a CrematorHit (defined with the hit verbs below). True when the
-// caller is one of the two.
+// HOST: a cancelled addDamage or ignite whose caller is a cremator, or an ignite whose caller is a fire's flammable component
+// or a parked creature, is the host's hit on a peer, delivered to that peer's machine as a CrematorHit (defined with the hit
+// verbs below). True when the caller is one of the three.
 bool DeliverMachineHit(const sg::Call& c, uint8_t verb);
 
 // HOST: a cancelled ignite whose caller is a flamethrower or a delivered creature is its owner's ignite, at most
@@ -184,7 +184,7 @@ sg::Verdict OnIgnitePre(const sg::Call& c) {
 //     (reference/source-sdk-2013/src/game/server/hl2/npc_BaseZombie.cpp:1267), MTA's player owns its health
 //     on its own client (reference/mtasa-blue/Client/mods/deathmatch/logic/CNetAPI.cpp:1189).
 //   - CLIENT, a call on this machine's own player whose caller is a parked creature's mirror, outside the
-//     delivery's own apply, is counted and said once per class: the brain-off leaked. A tripwire; it runs.
+//     delivery's own apply and a wisp's touch run on the host's word, is counted and said once per class: the brain-off leaked. A tripwire; it runs.
 constexpr int kAddDamageTag = 0x50444144;  // 'PDAD'
 constexpr int kPunchTag     = 0x50445055;  // 'PDPU'
 constexpr int kRagdollTag   = 0x50445247;  // 'PDRG'
@@ -306,9 +306,10 @@ bool FirstUnkeyed(void* cremator) {
     return true;
 }
 
-// HOST: the cremator's hit on a puppet, and a fire's. The machine's ubergraph calls addDamage and ignite on the player it burns
-// (its tick, once a second per collected actor), so the caller of the cancelled call is the cremator; a fire's spread calls
-// ignite on the puppet from the flammable component, which is MTA's server setting an element on fire and telling its owner
+// HOST: the cremator's hit on a puppet, a fire's, and a burning creature's. The machine's ubergraph calls addDamage and ignite
+// on the player it burns (its tick, once a second per collected actor), so the caller of the cancelled call is the cremator; a
+// fire's spread calls ignite on the puppet from the flammable component, and a parked creature's graph calls it on what is near
+// (the burning wisp). Both are MTA's server setting an element on fire and telling its owner
 // (CStaticFunctionDefinitions.cpp:970, CElementRPCs.cpp:861). Its owner's
 // machine applies the hit to its own player (coop/player/cremator_hit): the health is the owner's as in MTA
 // (reference/mtasa-blue/Client/mods/deathmatch/logic/CNetAPI.cpp:1189, applied at CClientGame.cpp:4543), the hit
@@ -330,16 +331,20 @@ bool DeliverMachineHit(const sg::Call& c, uint8_t verb) {
         }
         return false;
     }
-    // A fire lights a puppet by its flammable's own `ignite` on it (the spread), so an ignite whose caller is the component is the
-    // host's fire reaching the body: the same word to the owner, with no cremator's key (its apply never reads one for an ignite).
+    // A fire lights a puppet by its flammable's own `ignite` on it (the spread), and a parked creature by its own call: an ignite
+    // from either is the host's fire reaching the body, the same word to the owner, with no cremator's key (its apply never
+    // reads one for an ignite).
     const bool cremator = ue_wrap::cremator::IsCremator(c.callerObject);
     const bool fire = !cremator && verb == coop::net::kCrematorHitVerbIgnite && ue_wrap::prop::IsFlammableComponent(c.callerObject);
-    if (!cremator && !fire) return false;
+    static const bool s_noFire = coop::config::ResolveEnum(coop::config_registry::rows::wisp_red) == "no_fire";
+    const bool creature = !s_noFire && !cremator && !fire && verb == coop::net::kCrematorHitVerbIgnite &&
+                          coop::creature_hit::IsDelivered(c.callerObject);
+    if (!cremator && !fire && !creature) return false;
     const uint8_t slot = coop::players::Registry::Get().PeerIdOfActor(c.object);
     if (slot == coop::players::kPeerIdHost || slot >= coop::players::kMaxPeers) return true;
     static const bool sOff = coop::config::ResolveFlag(coop::config_registry::rows::cremator_hit_off);
     static const bool sFireOff = coop::config::ResolveFlag(coop::config_registry::rows::fire_player_off);
-    if (fire ? sFireOff : sOff) {
+    if (fire ? sFireOff : cremator && sOff) {
         static bool sOffSaid[2] = {};
         bool& said = sOffSaid[fire ? 1 : 0];
         if (!said) {
@@ -367,7 +372,8 @@ bool DeliverMachineHit(const sg::Call& c, uint8_t verb) {
     if (!coop::cremator_hit::Deliver(*s, slot, key, verb, seconds)) return true;   // Deliver says and counts it
     if (fire) g_fireDelivered.fetch_add(1, std::memory_order_relaxed);
     void* const cls = R::ClassOf(c.callerObject);
-    if (FirstSent(cls, verb)) {
+    // The high bit keeps this kind's verbs apart from PlayerHit's in the seen list: a creature can send both.
+    if (FirstSent(cls, static_cast<uint8_t>(0x80 | verb))) {
         const std::wstring caller = c.callerFunction ? R::ToString(R::NameOf(c.callerFunction)) : L"none";
         UE_LOGI("player_damage: a %ls's hit on a puppet is delivered to its owner (verb=%s slot=%u key='%ls' caller=%ls)",
                 R::ClassNameOf(c.callerObject).c_str(), verb == coop::net::kCrematorHitVerbIgnite ? "ignite" : "damage",
@@ -386,10 +392,83 @@ bool WalkerSparesPuppet(void* caller, uint8_t slot) {
     return rp && rp->IsRagdollDisplayed();
 }
 
+// HOST: a hit's maker can follow its hit, in the same run, with a 2D sound of its own, played as a UI sound on this
+// machine whoever it hit: a walker's timer_damage a break_flesh_3 (pwm 6238, after the punch, unconditional on the hit's
+// branch), the Krampus's stab its stab_cue, the antibreather's punch a slap. A hit on a peer's puppet cancelled here
+// would still sound on the host, so a pre hook on PlaySound2D, armed by the hit's watch below and cleared after that
+// call (or at the next tick), refuses that creature's one call; the victim plays the sound through the hit's cue. A
+// walker's spared puppet hears none, as the game's own test spares a player lying down. Game thread.
+void* g_soundFn = nullptr;
+bool g_soundHooked = false, g_soundRefused = false;
+void* g_hushSource = nullptr;
+uint32_t g_hushed = 0;
+
+sg::Verdict OnSound2DPre(void* /*context*/, void* source, const uint8_t* /*parms*/) {
+    if (!g_hushSource || source != g_hushSource) return sg::Verdict::Run;
+    g_hushSource = nullptr;
+    ue_wrap::ufunction_hook::SetArmed(g_soundFn, &OnSound2DPre, false);
+    if (++g_hushed <= 3)
+        UE_LOGI("player_damage: refused a %ls's hit sound here -- its victim is a peer (#%u)",
+                R::ClassNameOf(source).c_str(), g_hushed);
+    return sg::Verdict::Cancel;
+}
+
+void InstallSound() {
+    if (g_soundHooked || g_soundRefused) return;
+    const ue_wrap::facts::Resolved fn = ue_wrap::facts::Resolve(kRowPlaySound2D);
+    if (!fn) return;
+    g_soundFn = fn.Fn();
+    if (!ue_wrap::ufunction_hook::InstallPreHook(fn, &OnSound2DPre, /*armed=*/false)) {
+        g_soundRefused = true;
+        UE_LOGE("player_damage: no pre hook on PlaySound2D -- a creature's hit on a peer sounds on the host");
+        return;
+    }
+    g_soundHooked = true;
+}
+
+// The creatures whose punch comes with a 2D sound of their own, and the cue the victim plays for it. Matched up the
+// class chain, as a child punches by its parent's graph. The following Ariral's and the gun stealer's play BEFORE the
+// punch, not after it, so their lanes hush it themselves (HushNextSound) as they let the pass run.
+struct CueClass {
+    const wchar_t* name;
+    uint8_t cue;
+    R::FName fname;
+};
+CueClass g_cueClasses[] = {
+    {ue_wrap::profile::name::NpcClass_Krampus, coop::net::kPlayerHitCueStab, {}},
+    {ue_wrap::profile::name::NpcClass_Antibreather, coop::net::kPlayerHitCueSlap, {}},
+    {ue_wrap::profile::name::NpcClass_ArirFollower, coop::net::kPlayerHitCueSlapPlain, {}},
+    {ue_wrap::profile::name::NpcClass_ArirGunStealer, coop::net::kPlayerHitCueSlapPlain, {}},
+};
+bool g_cueNamesResolved = false;
+
+// The cue of the sound `creature`'s punch ends with; none for a creature of no listed class.
+uint8_t CueOfHitter(void* creature) {
+    if (!creature) return coop::net::kPlayerHitCueNone;
+    if (!g_cueNamesResolved) {
+        for (CueClass& c : g_cueClasses) {
+            c.fname = ue_wrap::fname_utils::StringToFName(c.name);
+            if (c.fname.ComparisonIndex == 0 && c.fname.Number == 0) return coop::net::kPlayerHitCueNone;
+        }
+        g_cueNamesResolved = true;
+    }
+    int hops = 0;
+    for (void* cls = R::ClassOf(creature); cls && hops < 16; cls = R::SuperStructOf(cls), ++hops) {
+        const R::FName& n = R::NameOf(cls);
+        for (const CueClass& c : g_cueClasses)
+            if (n.ComparisonIndex == c.fname.ComparisonIndex && n.Number == c.fname.Number) return c.cue;
+    }
+    return coop::net::kPlayerHitCueNone;
+}
+
 // HOST: the cancelled hit's delivery. Game thread (a script-gate watch).
 void DeliverToOwner(const sg::Call& c, bool punch) {
     auto* s = g_session.load(std::memory_order_acquire);
     if (!s || !s->connected() || s->role() != coop::net::Role::Host) return;
+    // A creature's own sound after its punch is the victim's: hushed here first, delivered or not, so the host never
+    // hears a hit on another player (a guest still joining, a creature not enrolled yet).
+    const uint8_t cue = punch ? CueOfHitter(c.callerObject) : coop::net::kPlayerHitCueNone;
+    if (cue != coop::net::kPlayerHitCueNone) HushNextSound(c.callerObject);
     if (!punch && DeliverMachineHit(c, coop::net::kCrematorHitVerbDamage)) return;
     // A shot actor the host made for a judged report (coop/shots/shot_hosted) is a hitter beside the creatures: its own
     // begin play calls addDamage on what it traces, and a puppet it strikes is a peer's body. Its `actor` is itself, which
@@ -407,11 +486,9 @@ void DeliverToOwner(const sg::Call& c, bool punch) {
     }
     const uint8_t slot = coop::players::Registry::Get().PeerIdOfActor(c.object);
     if (slot == coop::players::kPeerIdHost || slot >= coop::players::kMaxPeers) return;
-    // The hunting Ariral punches a body whose hand is empty, and a puppet's always is here: a peer holding a food is
-    // fed instead (coop/creatures/arir_feed).
-    if (punch && coop::arir_feed::IsFollower(c.callerObject) && coop::arir_feed::HostFeed(c.callerObject, slot)) return;
     if (WalkerSparesPuppet(c.callerObject, slot)) return;
     coop::net::PlayerHitPayload p = punch ? BuildPunch(c) : BuildAddDamage(c);
+    p.cue = cue;
     // A laser lives a fraction of a second and crosses as a world actor, so no Npc mirror resolves it on the victim's machine:
     // its hit travels nameless too.
     if (hostedShot || coop::creature_hit::IsLaser(c.callerObject)) p.sourceEid = 0;
@@ -425,50 +502,19 @@ void DeliverToOwner(const sg::Call& c, bool punch) {
     }
 }
 
-// HOST: the walker's timer_damage ends its hit with a 2D break_flesh_3 (pwm 6238, after the punch, unconditional on the hit's
-// branch), the walker's own sound played as a UI sound on this machine whoever it hit. A hit on a peer's puppet cancelled here
-// would still sound on the host, so a pre hook on PlaySound2D, armed by the walker's own hit relay below and cleared after that
-// call (or at the next tick), refuses that walker's one call; the victim plays the sound through kPlayerHitCueWalker. A
-// spared puppet hears none, as the game's own test spares a player lying down. Game thread.
-void* g_soundFn = nullptr;
-bool g_soundHooked = false, g_soundRefused = false;
-void* g_hushWalker = nullptr;
-uint32_t g_hushed = 0;
-
-sg::Verdict OnSound2DPre(void* /*context*/, void* source, const uint8_t* /*parms*/) {
-    if (!g_hushWalker || source != g_hushWalker) return sg::Verdict::Run;
-    g_hushWalker = nullptr;
-    ue_wrap::ufunction_hook::SetArmed(g_soundFn, &OnSound2DPre, false);
-    if (++g_hushed <= 3) UE_LOGI("player_damage: refused the walker's hit sound here -- its victim is a peer (#%u)", g_hushed);
-    return sg::Verdict::Cancel;
-}
-
-void InstallSound() {
-    if (g_soundHooked || g_soundRefused) return;
-    const ue_wrap::facts::Resolved fn = ue_wrap::facts::Resolve(kRowPlaySound2D);
-    if (!fn) return;
-    g_soundFn = fn.Fn();
-    if (!ue_wrap::ufunction_hook::InstallPreHook(fn, &OnSound2DPre, /*armed=*/false)) {
-        g_soundRefused = true;
-        UE_LOGE("player_damage: no pre hook on PlaySound2D -- a walker's hit on a peer sounds on the host");
-        return;
-    }
-    g_soundHooked = true;
-}
-
-void HushWalker(void* walker) {
-    if (!g_soundHooked) return;
-    g_hushWalker = walker;
-    ue_wrap::ufunction_hook::SetArmed(g_soundFn, &OnSound2DPre, true);
-}
-
 // HOST: a walker's hit names the damage verb itself, not addDamage, with no actor to carry. The peer runs its addDamage with
 // no source, as a nameless hit, and the punch that follows is delivered as any other. The walker's hit lands on
 // Array_Get(overlap, 0) (pwm 5655), which may not be its target: the damage goes to whichever puppet the game's own choice hit,
 // and the walker's served record (walker_target) does not decide it. The delivery itself is the one DeliverMachineHit cites
 // above: the hit is made where the walker runs (Source's NPC, ClawAttack through its hull trace, npc_BaseZombie.cpp:1267-1320)
 // and its victim's machine applies it (MTA's owner, CNetAPI.cpp:1189). Game thread (a script-gate watch).
+void DeliverRufusDamage(const sg::Call& c);
+
 void DeliverWalkerDamage(const sg::Call& c) {
+    if (c.callerObject && coop::creature_hit::IsRufus(c.callerObject)) {
+        DeliverRufusDamage(c);
+        return;
+    }
     if (!c.callerObject || !ue_wrap::ambient_creature::IsWalker(c.callerObject)) return;
     // The mannequin drill's red: a walker's hit on a client is cancelled here and sent nowhere, so the drill's hit step must FAIL.
     static const bool s_redNoDelivery = coop::config::ResolveEnum(::coop::config_registry::rows::mannequin_drill) == "no_delivery";
@@ -477,7 +523,7 @@ void DeliverWalkerDamage(const sg::Call& c) {
     if (!s || !s->connected() || s->role() != coop::net::Role::Host) return;
     const uint8_t slot = coop::players::Registry::Get().PeerIdOfActor(c.object);
     if (slot == coop::players::kPeerIdHost || slot >= coop::players::kMaxPeers) return;
-    HushWalker(c.callerObject);
+    HushNextSound(c.callerObject);
     if (WalkerSparesPuppet(c.callerObject, slot)) return;
     static R::ParamOffset sDamage{L"damage"};
     coop::net::PlayerHitPayload p{};
@@ -489,12 +535,38 @@ void DeliverWalkerDamage(const sg::Call& c) {
     UE_LOGI("[HIT] sent the walker's damage %.1f to slot %u", p.damage, static_cast<unsigned>(slot));
 }
 
+// HOST: a Rufus's grab runs the damage verb on the player it holds, getMainPlayer, which the host serves the Rufus's target
+// (coop/creatures/hunt_target). On a peer's puppet that damage is delivered to the peer as a nameless addDamage, as the
+// walker's is; its copy on the peer's machine never grabs (its poll is parked, coop/creatures/npc_mirror_brain_table).
+void DeliverRufusDamage(const sg::Call& c) {
+    auto* s = g_session.load(std::memory_order_acquire);
+    if (!s || !s->connected() || s->role() != coop::net::Role::Host) return;
+    auto& reg = coop::players::Registry::Get();
+    const uint8_t slot = reg.PeerIdOfActor(c.object);
+    if (slot == coop::players::kPeerIdHost || slot >= coop::players::kMaxPeers) return;
+    // The grab hits until its player reads dead (the puppet's `dead`, which nothing else writes): it is written from the
+    // peer's life before each hit, so a peer who died is let go, and one who lives again is not let go at once.
+    const bool alive = reg.SlotAlive(slot);
+    ue_wrap::engine::WriteMainPlayerDead(c.object, !alive);
+    if (!alive) return;
+    static R::ParamOffset sDamage{L"damage"};
+    coop::net::PlayerHitPayload p{};
+    p.verb = coop::net::kPlayerHitVerbAddDamage;
+    p.cue = coop::net::kPlayerHitCueNone;
+    p.damage = ReadFloat(c, sDamage);
+    if (!coop::player_hit::Deliver(slot, p)) return;
+    ++g_delivered;
+    static uint32_t s_sent = 0;
+    if (++s_sent <= 3 || (s_sent % 200) == 0)
+        UE_LOGI("[HIT] sent a Rufus's damage %.1f to slot %u (#%u)", p.damage, static_cast<unsigned>(slot), s_sent);
+}
+
 // CLIENT: a hit on this machine's own player that a parked creature's mirror made. MTA's guard refuses a remote
 // player's duplicate damage event (reference/mtasa-blue/Client/mods/deathmatch/logic/CClientGame.cpp:4345-4377);
 // this only counts. A refusal here would hide a leaked brain-off instead of showing it, and the mark table fails open:
 // a mirror left unmarked would hit here and again through the delivery, and the count is what shows that double.
 void WatchMirrorHit(const sg::Call& c) {
-    if (!c.callerObject || coop::player_hit::InApply()) return;
+    if (!c.callerObject || coop::player_hit::InApply() || coop::wisp_touch::InReplay()) return;
     auto* s = g_session.load(std::memory_order_acquire);
     if (!s || !s->connected() || s->role() != coop::net::Role::Client) return;
     if (!coop::players::Registry::Get().IsLocal(c.object)) return;
@@ -505,24 +577,11 @@ void WatchMirrorHit(const sg::Call& c) {
                 R::ClassNameOf(c.callerObject).c_str());
 }
 
-// CLIENT: the hunting Ariral's copy punches the bodies beside it from its own graph; the host's follower is the one
-// that hits, and its hit on this player arrives as a PlayerHit (coop/creatures/arir_feed).
-bool RefuseFollowerCopyHit(const sg::Call& c) {
-    if (!c.callerObject || coop::player_hit::InApply()) return false;
-    auto* s = g_session.load(std::memory_order_acquire);
-    if (!s || !s->connected() || s->role() != coop::net::Role::Client) return false;
-    if (!coop::players::Registry::Get().IsLocal(c.object) || !coop::arir_feed::IsFollower(c.callerObject)) return false;
-    static uint32_t s_refused = 0;
-    if (++s_refused <= 3) UE_LOGI("player_damage: the hunting Ariral copy's own hit on this player refused -- the host's lands");
-    return true;
-}
-
 sg::Verdict OnHitVerbPre(const sg::Call& c) {
     if (!c.object) return sg::Verdict::Run;
     const bool ragdoll = c.tag == kRagdollTag;
     const bool punch   = c.tag == kPunchTag;
     if (!coop::players::Registry::Get().IsPuppet(c.object)) {
-        if (!ragdoll && RefuseFollowerCopyHit(c)) return sg::Verdict::Cancel;
         if (!ragdoll) WatchMirrorHit(c);
         return sg::Verdict::Run;
     }
@@ -558,21 +617,28 @@ void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
 }
 
+void HushNextSound(void* creature) {
+    if (!g_soundHooked) return;
+    g_hushSource = creature;
+    ue_wrap::ufunction_hook::SetArmed(g_soundFn, &OnSound2DPre, true);
+}
+
 uint32_t RefusedDamage() { return g_verbCanceled.load(std::memory_order_relaxed); }
 uint32_t RefusedIgnites() { return g_igniteCanceled.load(std::memory_order_relaxed); }
 uint32_t RefusedAchievements() { return g_achievementRefused.load(std::memory_order_relaxed); }
 uint32_t DeliveredCount() { return g_delivered.load(std::memory_order_relaxed); }
 uint32_t FireHitsDelivered() { return g_fireDelivered.load(std::memory_order_relaxed); }
 uint32_t MirrorHitCount() { return g_mirrorHits.load(std::memory_order_relaxed); }
+uint32_t HushedSounds() { return g_hushed; }
 
 void Tick() {
-    // Publish the local pawn for the interceptor's any-thread compare (GT here;
+    // Publish the local pawn for the interceptor's compare (GT here;
     // Registry::Local() is GT-only and cached).
     g_localPawn.store(coop::players::Registry::Get().Local(), std::memory_order_release);
     InstallSound();
     // A hit whose sound did not follow in its own call: the hush is for that call alone.
-    if (g_hushWalker) {
-        g_hushWalker = nullptr;
+    if (g_hushSource) {
+        g_hushSource = nullptr;
         ue_wrap::ufunction_hook::SetArmed(g_soundFn, &OnSound2DPre, false);
     }
     // The dmghazard probe's red: no refusal is watched, so a puppet takes damage and fire here, and

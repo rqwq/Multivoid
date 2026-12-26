@@ -5,7 +5,13 @@
 
 #include "coop/props/detector_sync.h"
 #include "ue_wrap/actors/chip_pile.h"
+#include "ue_wrap/actors/item_spawn.h"
+#include "ue_wrap/core/call.h"
+#include "ue_wrap/core/field_io.h"
+#include "ue_wrap/core/reflection_props.h"
+#include "coop/player/remote_player.h"
 #include "ue_wrap/devices/metal_detector.h"
+#include "ue_wrap/engine/engine_mainplayer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,8 +26,7 @@ namespace coop::dev::entity_probe::detail {
 // piles: the nearest to the host, the farthest from it, and one at the middle of the list. Every peer, each 2 s (`[BAGR]`):
 // its live chip piles and filled bags. Read the logs: each peer's piles fall by three and its bags rise by three.
 bool BagRealMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "bagreal";
-    return v;
+    return ArmIs("bagreal");
 }
 
 namespace {
@@ -67,7 +72,7 @@ void BagRealStep(coop::net::Session& session, bool host, uint64_t t) {
     if (s_done >= 3) {
         if (s_done == 3 && t >= s_at + 180000u) {
             s_done = 4;
-            UE_LOGI("[ENTITY] done");
+            ArmDone();
         }
         return;
     }
@@ -90,14 +95,85 @@ void BagRealStep(coop::net::Session& session, bool host, uint64_t t) {
             std::sqrt(piles[pick].first) / 100.f, piles.size(), HostBag(me, pile) ? 1 : 0);
 }
 
+// VOTVCOOP_ENTITY_PROBE=superphys: a super physgun (prop_physgun_s_C) outside Sandbox, where its BeginPlay asks lib_C::End
+// (coop/player/run_end_quit). HOST at t >= 40 s (slot 1 alive): one spawned at it and taken by the game's hold-R path
+// (input_drop, lookAtActor, timeDropTimer); CLIENT at its t >= 60 s: the same. HOST at t >= 100 s, the verdict
+// (`rig: VERDICT superphys`): PASS when no super physgun lives here and neither the host nor slot 1's puppet moved over 2 m
+// since the first take. Red: super_physgun_guard_off=1 (the quit is judged an ending: the holder wakes at the gate).
+bool SuperPhysMode() {
+    return ArmIs("superphys");
+}
+
+namespace {
+bool SetBool(void* obj, const wchar_t* prop, bool v) {
+    int32_t off = -1;
+    uint8_t mask = 0;
+    if (!obj || !R::FindBoolProperty(R::ClassOf(obj), prop, off, mask) || off < 0) return false;
+    uint8_t* const at = static_cast<uint8_t*>(obj) + off;
+    *at = v ? static_cast<uint8_t>(*at | mask) : static_cast<uint8_t>(*at & ~mask);
+    return true;
+}
+bool TakeNew(void* me, const wchar_t* cls) {
+    ue_wrap::FVector at{};
+    if (!me || !E::TryGetActorLocation(me, at)) return false;
+    void* const gun = ue_wrap::item_spawn::Spawn(cls, ue_wrap::FVector{at.X, at.Y, at.Z + 60.f});
+    const bool live = gun && R::IsLive(gun);
+    const bool set = live && SetBool(me, L"hotkeyAction_swapR", true) && SetBool(me, L"input_drop", true) &&
+                     ue_wrap::field_io::WriteObjectProperty(me, L"lookAtActor", gun);
+    ue_wrap::ParamFrame f(R::FindDispatchFunctionCached(R::ClassOf(me), L"timeDropTimer"));
+    const bool ran = set && f.valid() && ue_wrap::Call(me, f);
+    SetBool(me, L"input_drop", false);
+    UE_LOGI("[SUPERPHYS] %ls spawned=%d live=%d taken=%d at (%.0f, %.0f, %.0f)", cls, gun ? 1 : 0, live ? 1 : 0, ran ? 1 : 0,
+            at.X, at.Y, at.Z);
+    return gun != nullptr;
+}
+float Moved(const ue_wrap::FVector& a, void* actor) {
+    ue_wrap::FVector b{};
+    if (!actor || !E::TryGetActorLocation(actor, b)) return 1e9f;
+    return std::sqrt((a.X - b.X) * (a.X - b.X) + (a.Y - b.Y) * (a.Y - b.Y) + (a.Z - b.Z) * (a.Z - b.Z));
+}
+void* PuppetActor() {
+    coop::RemotePlayer* const rp = coop::players::Registry::Get().Puppet(1);
+    return rp ? rp->GetActor() : nullptr;
+}
+}  // namespace
+
+void SuperPhysStep(coop::net::Session& session, bool host, uint64_t t) {
+    (void)session;
+    void* const me = coop::players::Registry::Get().Local();
+    static int s_step = 0;
+    static ue_wrap::FVector s_me{}, s_peer{};
+    if (host && s_step == 0 && t >= 40000u && coop::players::Registry::Get().SlotAlive(1) && E::TryGetActorLocation(me, s_me) &&
+        E::TryGetActorLocation(PuppetActor(), s_peer)) {
+        s_step = 1;
+        TakeNew(me, L"prop_physgun_s_C");
+    }
+    if (!host && s_step == 0 && t >= 60000u) {
+        s_step = 1;
+        TakeNew(me, L"prop_physgun_s_C");
+    }
+    if (!host && s_step == 1 && t >= 70000u) {
+        s_step = 2;
+        UE_LOGI("[SUPERPHYS] client: %zu super physgun(s) live here", LiveOf(L"prop_physgun_s_C").size());
+    }
+    if (host && s_step == 1 && t >= 100000u) {
+        s_step = 2;
+        const size_t live = LiveOf(L"prop_physgun_s_C").size();
+        const float hostMoved = Moved(s_me, me), peerMoved = Moved(s_peer, PuppetActor());
+        const bool pass = live == 0 && hostMoved < 200.f && peerMoved < 200.f;
+        UE_LOGI("rig: VERDICT superphys %s -- %zu super physgun(s) live on the host; the host moved %.0f cm, slot 1 %.0f cm",
+                pass ? "PASS" : "FAIL", live, hostMoved, peerMoved);
+        ArmDone();
+    }
+}
+
 // VOTVCOOP_ENTITY_PROBE=rockthrow: a rock thrower throws at a client in its box (coop/creatures/hunt_target). HOST, once slot 1
 // lives and t >= 45 s: a rockThrower_C spawned at the place and turn the game's eventer gives it, and its box read; 2 s later
 // slot 1 sent into the box (its centre) and the host itself to the KPP gate, 1 km off. Every 5 s (`[ROCK]`): the rocks the world gained, the throws left. HOST, 40 s after the spawn, the verdict: at
 // least one rock thrown. Red: hunt_rock_off (the thrower is served no one). The host's own teleport into the box lands in the
 // slope's geometry and takes it to the backrooms, so no run puts the host there.
 bool RockThrowMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "rockthrow";
-    return v;
+    return ArmIs("rockthrow");
 }
 
 void RockThrowStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -154,7 +230,7 @@ void RockThrowStep(coop::net::Session& session, bool host, uint64_t t) {
     if (s_step == 2 && t >= s_at + 40000u) {
         s_step = 3;
         UE_LOGI("[ROCK] verdict %s -- %zu rock(s) thrown at slot 1 in its box, the host 1 km away", rocks ? "PASS" : "FAIL", rocks);
-        UE_LOGI("[ENTITY] done");
+        ArmDone();
     }
 }
 
@@ -165,8 +241,7 @@ void RockThrowStep(coop::net::Session& session, bool host, uint64_t t) {
 // Slot 1, 45 s after (past the 20 s its world keeps the save's buried items): the verdict -- the host's answers written into its detector, one of them found, and no buried item in
 // its own world. Red: detector_ask_off (its own check, on its own world, finds nothing). HOST, 70 s after the send: done.
 bool DetectMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "detect";
-    return v;
+    return ArmIs("detect");
 }
 
 void DetectStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -199,7 +274,7 @@ void DetectStep(coop::net::Session& session, bool host, uint64_t t) {
                     item ? 1 : 0);
         } else if (s_step == 2 && t >= s_at + 70000u) {
             s_step = 3;
-            UE_LOGI("[ENTITY] done");
+            ArmDone();
         }
         return;
     }

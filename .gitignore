@@ -193,7 +193,6 @@ kerfur skins icons/
 # reading a list that claims coverage.
 *.lnk
 ref_*vps*
-imgui.ini
 # Same list, the "prose only, NOT enforced" half -- enforced now for the same reason.
 docs/QUESTION_FORM_*
 # The agent-spawning playbook, same class as the working notes above.
@@ -214,7 +213,6 @@ docs/security/
 # `!assets/paks/**`, so the global `*.pak` rule above keeps covering every other pak in the tree --
 # the game's own, dev installs. Only this directory's contents are published.
 !assets/paks/*.pak
-!assets/paks/*.png
 !assets/paks/README.md
 
 # SUPPORT.md is the working source the public donation copy is cut from, including the cost
@@ -254,6 +252,8 @@ docs/**
 !docs/credits-reports.md
 !docs/credits-code/
 !docs/credits-code/*.md
+!docs/readme/
+!docs/readme/*.md
 !docs/devs-gauntlet.md
 !docs/feasibility.md
 !docs/install.md
@@ -262,6 +262,7 @@ docs/**
 !docs/release.md
 !docs/re-workflow.md
 !docs/roadmap.md
+!docs/rules.md
 !docs/scope.md
 !docs/status.md
 !docs/votv-ui-style.md
@@ -276,6 +277,8 @@ docs/**
 !docs/events-more.md
 !docs/join.md
 !docs/master-server.md
+!docs/moderation.md
+!docs/motion.md
 !docs/npcs-and-kerfur.md
 !docs/piles.md
 !docs/players.md

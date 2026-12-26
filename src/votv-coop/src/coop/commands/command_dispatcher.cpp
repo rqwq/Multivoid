@@ -1,8 +1,8 @@
 // coop/commands/command_dispatcher.cpp -- Dispatch and the built-in /help.
 //
 // The order of a dispatch: split, find the root (an alias becomes its expansion), walk to the
-// sub-verb (taking the target of each targeted parent on the way), refuse a console-only verb to
-// anyone else, ask the policy about the reached verb's node, parse and resolve the effective
+// sub-verb (taking the target of each targeted parent on the way), ask the policy about the
+// reached verb's node, parse and resolve the effective
 // arguments (the targets first), ask about the selector node when `@a` or `@r` was used,
 // apply the qualifiers (the host as a target, an offline target and whether the host knows its id,
 // an exempt target, who is told),
@@ -14,6 +14,7 @@
 #include "coop/commands/command_line.h"
 #include "coop/permissions/gameplay_nodes.h"
 #include "coop/permissions/grants_core.h"
+#include "coop/permissions/rights_lines.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -118,6 +119,12 @@ bool Passes(const Registry& reg, const Policy& policy, const Caller& caller, std
     return policy.check(caller, node, d != nullptr && d->defaultGranted);
 }
 
+// Whether the caller may run `spec` at all: by its node, or by the second one it names.
+bool MayRun(const Registry& reg, const Policy& policy, const Caller& caller, const CommandSpec& spec) {
+    return Passes(reg, policy, caller, reg.NodeOf(spec)) ||
+           (!spec.alsoNode.empty() && Passes(reg, policy, caller, spec.alsoNode));
+}
+
 DispatchResult Said(std::string line) {
     DispatchResult r;
     r.replies.push_back(std::move(line));
@@ -140,7 +147,7 @@ std::string NickOf(const std::vector<PlayerView>& players, int slot) {
 std::string ShortId(const std::string& id) { return id.substr(0, 8); }
 
 // The qualifier steps over the resolved targets, before the handler: the host as a target, an
-// offline target, an exempt target, then who is told. Returns the refusal line, or empty when the
+// offline target, a moderator target, an exempt target, then who is told. Returns the refusal line, or empty when the
 // handler may run (`ctx.notifySlots` is then filled). The offline, exempt and identity steps judge
 // the one Player / PlayerOrId argument of the effective list (`ctx.args`), when it was given.
 std::string ApplyQualifiers(Context& ctx) {
@@ -180,6 +187,23 @@ std::string ApplyQualifiers(Context& ctx) {
 
         const Qualifier* exempt = FindQualifier(spec, QualKind::Exempt);
         if (exempt != nullptr && !caller.isOperator) {
+            // Nobody but the host acts on a moderator, asked before the exempt step. The caller himself is no
+            // target of this.
+            const auto moderatorRefusal = [&](const std::string& id, const std::string& who) -> std::string {
+                if (id.empty() || policy.guarded == nullptr) return who + "'s identity is not proved yet.";
+                if (policy.guarded(id)) return who + " helps the host run this game: only the host can do that.";
+                return std::string();
+            };
+            for (size_t k = 0; k < t.slots.size(); ++k) {
+                if (t.slots[k] == caller.slot) continue;
+                std::string refusal = moderatorRefusal(t.playerIds[k], NickOf(ctx.players, t.slots[k]));
+                if (!refusal.empty()) return refusal;
+            }
+            if (t.offline) {
+                std::string refusal = moderatorRefusal(t.offlineId, ShortId(t.offlineId));
+                if (!refusal.empty()) return refusal;
+            }
+
             const std::string exemptNode = node + "." + exempt->name;
             for (size_t k = 0; k < t.slots.size(); ++k) {
                 const std::string& id = t.playerIds[k];
@@ -214,8 +238,7 @@ void HelpHandler(Context& ctx) {
     if (!ctx.given[0]) {
         ctx.Reply("Commands you can use:");
         for (const CommandSpec* v : ctx.registry.AllVerbs()) {
-            if (v->consoleOnly && !ctx.caller.isOperator) continue;
-            if (!Passes(ctx.registry, ctx.policy, ctx.caller, ctx.registry.NodeOf(*v))) continue;
+            if (!MayRun(ctx.registry, ctx.policy, ctx.caller, *v)) continue;
             ctx.Reply(ctx.registry.Usage(*v) + " -- " + v->description);
         }
         return;
@@ -233,6 +256,26 @@ void HelpHandler(Context& ctx) {
 
 }  // namespace
 
+bool Holds(const Context& ctx, std::string_view node) {
+    return Passes(ctx.registry, ctx.policy, ctx.caller, node);
+}
+
+std::string NotGiven(std::string_view subject) {
+    const size_t at = kNotGiven.find("%s");
+    std::string out(kNotGiven.substr(0, at));
+    out += subject;
+    out += kNotGiven.substr(at + 2);
+    return out;
+}
+
+bool NotGivenSubject(std::string_view line, std::string_view& subject) {
+    const size_t at = kNotGiven.find("%s");
+    const std::string_view head = kNotGiven.substr(0, at), tail = kNotGiven.substr(at + 2);
+    if (line.size() < head.size() + tail.size() || !line.starts_with(head) || !line.ends_with(tail)) return false;
+    subject = line.substr(head.size(), line.size() - head.size() - tail.size());
+    return true;
+}
+
 DispatchResult Dispatch(const Registry& reg, const Caller& caller, std::string_view line,
                         const std::vector<PlayerView>& players, const Policy& policy) {
     Expanded ex;
@@ -245,12 +288,11 @@ DispatchResult Dispatch(const Registry& reg, const Caller& caller, std::string_v
     const CommandSpec& spec = *walked.spec;
     if (spec.handler == nullptr) return Said("Usage: " + reg.Usage(spec));
 
-    if (spec.consoleOnly && !caller.isOperator)
-        return Said("/" + reg.PathOf(spec) + " is the host's until /tp can name a destination.");
-
     const std::string node = reg.NodeOf(spec);
-    if (!Passes(reg, policy, caller, node))
-        return Said("You do not have permission for /" + reg.PathOf(spec) + " (" + node + ").");
+    if (!MayRun(reg, policy, caller, spec)) {
+        const coop::permissions::rights::Line* right = coop::permissions::rights::OfNode(node);
+        return Said(NotGiven(right ? std::string(right->phrase) : "/" + reg.PathOf(spec)));
+    }
 
     Context ctx{.caller = caller,
                 .spec = spec,
@@ -292,6 +334,8 @@ DispatchResult Dispatch(const Registry& reg, const Caller& caller, std::string_v
                 return false;
             }
             ctx.booleans[i] = value;
+        } else if (a.kind == ArgKind::Duration && a.allowForever && EqualsAsciiNoCase(word, "forever")) {
+            ctx.integers[i] = 0;  // no end: the clock is not asked
         } else if (a.kind == ArgKind::Duration) {
             if (policy.nowSeconds == nullptr) {
                 refusal = "The clock is not available.";
@@ -397,9 +441,13 @@ DispatchResult Dispatch(const Registry& reg, const Caller& caller, std::string_v
 bool RegisterBuiltins(Registry& reg) {
     if (!reg.DeclareNode({kSelectorNode, false, "Use @a and @r in a command's target."}, nullptr))
         return false;
-    // The nodes a machine shows locally (the dev features): declared from the core's table, the
-    // one place that names them.
+    // The nodes a machine shows locally (the dev features, the cheats right): declared from the core's
+    // table, the one place that names them. A Command entry's node is its command's, declared at the
+    // command's registration, so the table never declares it; a SharedNode entry's node is declared once,
+    // by the entry that owns it, and a Gameplay entry's by the gameplay domain below.
     for (const coop::permissions::grants::Entry& entry : coop::permissions::grants::kProjected) {
+        if (entry.origin != coop::permissions::grants::Origin::DevLocal &&
+            entry.origin != coop::permissions::grants::Origin::Right) continue;
         if (!reg.DeclareNode({entry.node, entry.defaultGranted, entry.description}, nullptr))
             return false;
     }

@@ -58,10 +58,13 @@
 //! 5s drain timeout — a slow/stalled destination can never head-of-line block a
 //! sender, and memory per destination is bounded by the channel capacity.
 
-use coop_server::admission::{Pool, Slot, CONNECTS};
-use coop_server::common::{clamp_str, ct_eq, env_int, env_str, identity_shape_ok, log, token_hex};
-use coop_server::lobby::MAX_PLAYERS;
+use coop_server::admission::{Pool, Slot, ACCEPT_RETRY, CONNECTS};
+use coop_server::common::{
+    bind_ip, clamp_str, ct_eq, env_int, env_str, identity_shape_ok, log, port_from, token_hex,
+    SIGNALING_QUERY_PORT_DEFAULT,
+};
 use coop_server::registration::check_registration_proof;
+use coop_server::signaling_query;
 use coop_server::tls;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -107,18 +110,16 @@ const MAX_QUEUED_PER_DEST: usize = 64 * 1024;
 
 static TOKEN: LazyLock<String> = LazyLock::new(|| env_str("COOP_SIGNALING_TOKEN", ""));
 static CLIENTS: LazyLock<Mutex<HashMap<String, Route>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-// Connections that have not proved their key yet: the small pool an anonymous flood can fill,
-// taken at accept. A slot holds at most a 64 KiB TLS handshake buffer and a 513-byte line, and one
-// address MAX_PLAYERS of the 128: a full lobby behind one address (a LAN party) connects within one
-// handshake window, and a share of 4 refused the rest. Filling the pool takes 8 addresses at 16
-// players (it took 32 at 4): the trade for seating a lobby behind one address. 128 x ~72 KiB is
-// ~9 MiB whoever fills it.
-static PENDING: LazyLock<Pool> = LazyLock::new(|| Pool::new("pre-auth", 128, MAX_PLAYERS as u32));
-// Registered peers: one per install while it hosts or joins. A full lobby is MAX_PLAYERS, all of them
-// may share one address behind a LAN's NAT, and a reconnect over a half-open socket is admitted before
-// the stale registration it replaces is gone, so twice that per address (32 at 16 players). 512 x
-// ~143 KiB (MAX_QUEUED_PER_DEST's comment) is ~72 MiB of the unit's 128 MiB.
-static AUTHED: LazyLock<Pool> = LazyLock::new(|| Pool::new("authed", 512, 2 * MAX_PLAYERS as u32));
+// Connections that have not proved their key yet: the small pool an anonymous flood can fill, taken at accept.
+// A slot holds at most a 64 KiB TLS handshake buffer and a 513-byte line, so 128 of them are ~9 MiB. One address
+// takes at most 16, so a LAN party of up to 16 connects within one handshake window (a larger one takes more than
+// one) and filling the pool takes 8 addresses. The seat ceiling of a lobby is higher: this share does not follow it.
+const ADDRESS_SEATS: u32 = 16;
+static PENDING: LazyLock<Pool> = LazyLock::new(|| Pool::new("pre-auth", 128, ADDRESS_SEATS));
+// Registered peers: one per install while it hosts or joins. Twice the pre-auth share per address, since a reconnect
+// over a half-open socket is admitted before the stale registration it replaces is gone. 512 x ~143 KiB
+// (MAX_QUEUED_PER_DEST's comment) is ~72 MiB of the unit's 128 MiB.
+static AUTHED: LazyLock<Pool> = LazyLock::new(|| Pool::new("authed", 512, 2 * ADDRESS_SEATS));
 static CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Bounded, cancel-safe line reader over the connection's read half. On `select!`
@@ -384,7 +385,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
             outbound = rx.recv() => {
                 match outbound {
                     Some(frame) => {
-                        if wh.write_all(&frame.bytes).await.is_err() {
+                        if wh.write_all(&frame.bytes).await.is_err() || wh.flush().await.is_err() { // TLS buffers
                             break;
                         }
                     }
@@ -471,7 +472,11 @@ async fn main() {
     let tls_acceptor = tls::acceptor_from_env();
 
     let port = env_int("COOP_SIGNALING_PORT", 10000) as u16;
-    let addr = format!("0.0.0.0:{port}");
+    let ip = bind_ip().unwrap_or_else(|e| {
+        log(&format!("FATAL: {e}"));
+        std::process::exit(1);
+    });
+    let addr = std::net::SocketAddr::new(ip, port);
     let listener = match TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -481,12 +486,32 @@ async fn main() {
     };
     log(&format!("signaling listening on {addr} (token auth required)"));
 
+    // The query port, 127.0.0.1 only: the master on this box asks whether a key is registered. A relay
+    // that cannot bind it is FATAL like its other listeners: it would start answering nobody.
+    let Some(query_port) = port_from(env_int("COOP_SIGNALING_QUERY_PORT", i64::from(SIGNALING_QUERY_PORT_DEFAULT)))
+    else {
+        log("FATAL: COOP_SIGNALING_QUERY_PORT is not a port (1 to 65535)");
+        std::process::exit(1);
+    };
+    let query_addr = std::net::SocketAddr::from(([127, 0, 0, 1], query_port));
+    match TcpListener::bind(&query_addr).await {
+        Ok(l) => {
+            log(&format!("signaling query listening on {query_addr}"));
+            let registered = |id: &str| CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id);
+            tokio::spawn(signaling_query::serve(l, registered));
+        }
+        Err(e) => {
+            log(&format!("FATAL: bind {query_addr} failed: {e}"));
+            std::process::exit(1);
+        }
+    }
+
     // TLS listener on its OWN port beside the plaintext one (Tier B arc 1) --
     // see the master's equivalent for why parallel ports rather than a flip.
     match tls_acceptor {
         Some(acceptor) => {
             let tls_port = env_int("COOP_SIGNALING_TLS_PORT", 10442) as u16;
-            let tls_addr = format!("0.0.0.0:{tls_port}");
+            let tls_addr = std::net::SocketAddr::new(ip, tls_port);
             match TcpListener::bind(&tls_addr).await {
                 Ok(l) => {
                     log(&format!("signaling TLS listening on {tls_addr}"));
@@ -523,7 +548,10 @@ async fn serve_plain(listener: TcpListener, pool: &'static Pool, budget: Duratio
                 let deadline = Instant::now() + budget;
                 tokio::spawn(handle(stream, ip, "plain", pending, deadline));
             }
-            Err(e) => log(&format!("accept error: {e}")),
+            Err(e) => {
+                log(&format!("accept error: {e}"));
+                tokio::time::sleep(ACCEPT_RETRY).await;
+            }
         }
     }
 }
@@ -557,7 +585,10 @@ async fn serve_tls(
                     }
                 });
             }
-            Err(e) => log(&format!("tls accept error: {e}")),
+            Err(e) => {
+                log(&format!("tls accept error: {e}"));
+                tokio::time::sleep(ACCEPT_RETRY).await;
+            }
         }
     }
 }

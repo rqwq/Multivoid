@@ -7,8 +7,8 @@
 //   Running       the host's run is on
 //   Cooling       the run ended with the player alive; waiting for its flames to go out
 // A trip ends with exactly one line, to the caller and to the told seats. The exits are the target's leave, its death,
-// the cremator's loss, and a bound in fresh poses on every state that waits for the target or the machine; a run that
-// is on is bounded by the machine, and a player who keeps burning by Cooling's own count.
+// the caller's lost right, a target who has become a moderator, the cremator's loss, and a bound in fresh poses on every state that waits for the target or
+// the machine; a run that is on is bounded by the machine, and a player who keeps burning by Cooling's own count.
 
 #include "coop/moderation/cremate.h"
 
@@ -31,7 +31,6 @@
 #include "ue_wrap/devices/cremator.h"
 
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <utility>
@@ -57,7 +56,8 @@ constexpr int   kCoolingPoseBound = 1800;
 
 enum class State : uint8_t { Ordered, Arrived, RunningWait, Running, Cooling };
 enum class Outcome : uint8_t {
-    Cremated, Survived, SurvivedBurning, Left, DidNotLand, DiedBeforeLanding, DiedNotByFire, WouldNotStart, CrematorGone
+    Cremated, Survived, SurvivedBurning, Left, DidNotLand, DiedBeforeLanding, DiedNotByFire, WouldNotStart, CrematorGone,
+    Withdrawn, Guarded
 };
 
 struct Trip {
@@ -70,6 +70,8 @@ struct Trip {
     ReplyFn                   reply = nullptr;
     LogFn                     log = nullptr;
     coop::permissions::Action kickRecord;
+    TripStands                (*stillMay)(const ReplySeat& caller, std::string_view targetId) = nullptr;
+    std::string               targetId;
     ue_wrap::CachedObjRef     cremator;
     ue_wrap::FVector          dest{};
     State                     state = State::Ordered;
@@ -81,9 +83,7 @@ struct Trip {
 
 std::array<Trip, coop::players::kMaxPeers> g_trips;
 int g_active = 0;
-std::atomic<coop::net::Session*> g_session{nullptr};
-bool g_listening = false;
-bool g_watchWarned = false;
+bool g_listenTried = false;
 
 // What the listeners recorded, in arrival order. Two buffers swap at the drain, so a handler that starts or ends a trip
 // never grows the list it walks, and the capacity is kept. A slot event carries the generation of the trip it was
@@ -179,11 +179,6 @@ void OnHostRun(void* cremator, bool active) {
     Record(e);
 }
 
-coop::net::Session* HostedSession() {
-    auto* s = g_session.load(std::memory_order_acquire);
-    return (s && s->running() && s->role() == coop::net::Role::Host) ? s : nullptr;
-}
-
 // The drill's red arm: the verb never listens to the burn volume, so a player it took in is never seen to land.
 bool LandingOff() {
     static const bool sOff = coop::config::ResolveFlag(coop::config_registry::rows::cremate_landing_off);
@@ -210,6 +205,8 @@ std::string LineFor(Outcome o, const std::string& nick) {
         case Outcome::DiedNotByFire: return nick + " died in the cremator, but not by its fire.";
         case Outcome::WouldNotStart: return "The cremator would not start for " + nick + ".";
         case Outcome::CrematorGone: return "The cremator is gone, so " + nick + " was not cremated.";
+        case Outcome::Withdrawn: return nick + " was let go: the player who sent them may no longer do that.";
+        case Outcome::Guarded: return nick + " now helps the host run this game, and stays.";
     }
     return std::string();
 }
@@ -222,16 +219,37 @@ const char* KickFailure(ModResult r) {
     }
 }
 
+// The drill's red arm: nothing is asked again, neither the caller's right nor the target's standing.
+bool RightsOff() {
+    static const bool sOff = coop::config::ResolveFlag(coop::config_registry::rows::cremate_rights_off);
+    return sOff;
+}
+
+// Whether the trip still stands.
+TripStands MayStill(const Trip& t) {
+    if (RightsOff()) return TripStands::Yes;
+    return t.stillMay ? t.stillMay(t.caller, t.targetId) : TripStands::CallerMayNot;
+}
+
 // Ends a trip with its one line: to the caller, then to the told seats; for a cremation, then the kick (the order is the
 // death edge, the line, the kick, so the kick lands well before the game's own revive). The trip is cleared first, so
 // nothing the kick starts finds it. A kick that did not act is said after the cremation line; one that did is written
 // to the action log, as the /kick command's is.
 //
+// A trip that no longer stands gets no kick out of a burn that already ran, and no kick record. The host reads these
+// lines too: it is the caller or among the told seats.
+//
 // The door: a run that never started opens it again, so the player can walk out. A miss never shut it. When the target
 // left, died before landing, or the cremator is gone, the door is left as it is: open or shut is the game's own state
 // then.
 void End(Trip& t, Outcome o) {
-    const std::string line = LineFor(o, t.nick);
+    const TripStands stands = o == Outcome::Cremated ? MayStill(t) : TripStands::Yes;
+    const bool stays = stands != TripStands::Yes;
+    const std::string line =
+        stands == TripStands::CallerMayNot
+            ? t.nick + " was cremated and stays in the game: the player who sent them may no longer do that."
+        : stands == TripStands::TargetGuarded ? LineFor(Outcome::Guarded, t.nick)
+                                              : LineFor(o, t.nick);
     const std::string nick = t.nick;
     const std::string kickWhy = t.kickWhy;
     const ReplySeat caller = t.caller;
@@ -243,14 +261,14 @@ void End(Trip& t, Outcome o) {
     void* const cremator = t.cremator.Get();
     t = Trip{};
     --g_active;
-    UE_LOGI("cremate: #%u (slot %d) -- %s", static_cast<unsigned>(target.playerNo), target.slot, line.c_str());
+    UE_LOGI("cremate: #%u (slot %d) -- %s", static_cast<unsigned>(target.playerNo), target.slot, ue_wrap::log::Text(line).c_str());
     if (o == Outcome::WouldNotStart && cremator) {
         bool opened = false;
         C::OpenDoor(cremator, opened);
     }
     Say(caller, reply, line);
     for (const ReplySeat& seat : told) Say(seat, reply, line);
-    if (o != Outcome::Cremated) return;
+    if (o != Outcome::Cremated || stays) return;
     // MTA's KickPlayer names the responsible party and a reason (CStaticFunctionDefinitions.cpp:11876); ours is the
     // typed end-reason row plus the caller as the detail.
     const ModResult kicked =
@@ -281,8 +299,18 @@ void Landed(Trip& t) {
     }
     void* const cremator = t.cremator.Get();
     bool wasOpen = false, active = false, anim = false;
-    if (!cremator || !C::ShutDoor(cremator, wasOpen) || !C::ReadActive(cremator, active) ||
-        !C::ReadAnim(cremator, anim)) {
+    if (!cremator || !C::ReadActive(cremator, active) || !C::ReadAnim(cremator, anim)) {
+        End(t, Outcome::WouldNotStart);
+        return;
+    }
+    // Before the door is touched: a trip let go here leaves it open, and the target walks out. A machine somebody else
+    // has started burns whoever is in it, so that trip goes on to its end, where the kick asks again.
+    const TripStands stands = !active && !anim ? MayStill(t) : TripStands::Yes;
+    if (stands != TripStands::Yes) {
+        End(t, stands == TripStands::TargetGuarded ? Outcome::Guarded : Outcome::Withdrawn);
+        return;
+    }
+    if (!C::ShutDoor(cremator, wasOpen)) {
         End(t, Outcome::WouldNotStart);
         return;
     }
@@ -389,7 +417,7 @@ void Handle(const Event& e) {
 
 }  // namespace
 
-Result Start(const Order& order, ReplyFn reply, LogFn log) {
+Result Start(const Order& order, ReplyFn reply, LogFn log, Holder* holder) {
     UE_ASSERT_GAME_THREAD("moderation::cremate::Start");
     coop::net::Session* s = HostedSession();
     if (!s) return Result::NoSession;
@@ -401,7 +429,9 @@ Result Start(const Order& order, ReplyFn reply, LogFn log) {
     Trip& t = g_trips[token.slot];
     if (t.active) return Result::Busy;
     const uint8_t slot = static_cast<uint8_t>(token.slot);
-    if (coop::players::Registry::Get().LifeOf(slot) != coop::players::PuppetLife::Alive) return Result::NotAlive;
+    const coop::players::PuppetLife life = coop::players::Registry::Get().LifeOf(slot);
+    if (life == coop::players::PuppetLife::None) return Result::Joining;
+    if (life != coop::players::PuppetLife::Alive) return Result::NotAlive;
     coop::RemotePlayer* puppet = coop::players::Registry::Get().Puppet(slot);
     ue_wrap::FVector from{};
     if (!puppet || !puppet->TryGetLocation(from)) {
@@ -416,8 +446,11 @@ Result Start(const Order& order, ReplyFn reply, LogFn log) {
         return Result::NotSent;
     }
     // A second order would open the door of a machine another player is burning behind.
-    for (const Trip& other : g_trips)
-        if (other.active && other.cremator.Get() == move.actor) return Result::CrematorBusy;
+    for (const Trip& other : g_trips) {
+        if (!other.active || other.cremator.Get() != move.actor) continue;
+        if (holder) *holder = Holder{other.nick, other.state != State::Ordered && other.state != State::Arrived};
+        return Result::CrematorBusy;
+    }
     // Without the burn volume's begin-overlap watch the landing could never be seen: the player would be moved into an
     // open cremator and then reported as not landed.
     if (!coop::cremator_occupancy::WatchLive()) {
@@ -441,12 +474,16 @@ Result Start(const Order& order, ReplyFn reply, LogFn log) {
     t.active = true;
     t.target = token;
     t.nick = order.targetNick;
-    t.kickWhy = order.callerNick + " sent you to the crematorium.";
+    // A friend's trip names its maker as a friend's kick does; the host's keeps the sentence.
+    t.kickWhy = CloseText(order.byGuest ? order.callerNick : std::string(), "",
+                          order.callerNick + " sent you to the crematorium.");
     t.caller = order.caller;
     t.told = order.told;
     t.reply = reply;
     t.log = log;
     t.kickRecord = order.kickRecord;
+    t.stillMay = order.stillMay;
+    t.targetId = order.targetId;
     t.cremator.Set(move.actor);
     t.dest = move.at;
     ++g_active;
@@ -464,23 +501,22 @@ Result Start(const Order& order, ReplyFn reply, LogFn log) {
     return Result::Started;
 }
 
-void Install(coop::net::Session* session) {
+void Install() {
     UE_ASSERT_GAME_THREAD("moderation::cremate::Install");
-    g_session.store(session, std::memory_order_release);
     coop::puppet_events::AddLifeListener(&OnLife);
     coop::puppet_events::AddPoseListener(&OnPose);
     coop::cremator_state::AddHostRunListener(&OnHostRun);
+    if (g_listenTried || LandingOff()) return;
+    g_listenTried = true;
+    // A refusal is final for this game build: one attempt, the outcome said once. The verb reads WatchLive where it acts.
+    if (coop::cremator_occupancy::AddListener(&OnOverlap))
+        UE_LOGI("cremate: the cremator's begin-overlap is watched");
+    else
+        UE_LOGW("cremate: the cremator's begin-overlap watch was refused -- a player the burn volume takes is never seen to land");
 }
 
 void Tick() {
     UE_ASSERT_GAME_THREAD("moderation::cremate::Tick");
-    if (!g_listening && !LandingOff() && HostedSession()) {
-        g_listening = coop::cremator_occupancy::AddListener(&OnOverlap);
-        if (!g_listening && !g_watchWarned) {
-            g_watchWarned = true;
-            UE_LOGW("cremate: the cremator's begin-overlap cannot be watched yet (retried every tick)");
-        }
-    }
     // A cremator that died or left with its world ends its trip whatever state it is in: nothing will report for it.
     if (g_active > 0)
         for (Trip& t : g_trips)

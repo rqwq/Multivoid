@@ -16,8 +16,11 @@
 
 #include "coop/interactables/garbage_sync.h"
 
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
+#include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
@@ -34,7 +37,7 @@ namespace GT = ue_wrap::game_thread;
 
 namespace {
 
-// The session pointer (atomic for the parallel-anim worker dispatch shape).
+// The session pointer.
 std::atomic<coop::net::Session*> g_session_ptr{nullptr};
 
 coop::net::Session* LoadSession() {
@@ -42,23 +45,26 @@ coop::net::Session* LoadSession() {
 }
 
 // Installer state, one-shot per process: set once the open-container half has settled, installed or
-// refused for good. The classes this file hooks are loaded at the main menu and live for the process
-// (coop/dev/class_lifetime_probe measures it), so the pointers below and the registrations hold across
-// a world change.
+// refused for good. The functions hooked are declared on classes loaded at the main menu that live for the
+// process (coop/dev/class_lifetime_probe measures it), so the registrations hold across a world change.
+// prop_garbageContainer_C itself does not: it is unloaded with a world and comes back at another address.
 std::atomic<bool> g_installed{false};
 
-// The garbage-container class, resolved once at install and reused per tick for a
-// pointer-compare class filter. A per-call class-name search allocated a fresh string on
-// every dispatch, on the blueprint dispatch hot path, one heap allocation per frame per open
-// container; a pointer compare allocates nothing. Only the garbage container is the
-// open-container subclass that matters (the garbage bag derives from the prop base and the
-// bin from the container class, neither on the intercepted target). The compare is EXACT, so a
-// future garbage-only subclass of it would not be caught and would need a descendant test here.
-void* g_garbageContainerCls = nullptr;
+// The container bodies cancelled, and the class as the install found it (read by the red garbage_match_pointer alone).
+std::atomic<uint64_t> g_containerCancels{0};
+std::atomic<void*> g_latchedClass{nullptr};
 
-bool IsGarbageInstance(void* self) {
-    if (!g_garbageContainerCls) return false;  // not resolved yet
-    return R::ClassOf(self) == g_garbageContainerCls;
+// Whether `self` is of exactly the class whose name is given: by name, since a class held by pointer from one world matches
+// nothing in the next. The callers keep the engine's own name, which outlives a world, so the compare is two integers: the
+// container body runs at 4 Hz for every open container. EXACT, so a future
+// subclass would not be caught and would need a descendant test here; for the container, the garbage container is the only
+// open-container subclass that matters (the garbage bag derives from the prop base and the bin from the container class,
+// neither on the intercepted target).
+bool IsExactly(void* self, const R::FName& className) {
+    void* const cls = R::ClassOf(self);
+    if (!cls) return false;
+    const R::FName& own = R::NameOf(cls);
+    return own.ComparisonIndex == className.ComparisonIndex && own.Number == className.Number;
 }
 
 // The interceptor: a client and the garbage class returns true (cancel the blueprint body);
@@ -69,12 +75,15 @@ bool OnOpenContainerReceiveTickPre(void* self, void* /*params*/) {
     // so a bare role gate keeps cancelling in solo play after a client session ends. A
     // function-body cancel self-restores once gated on running.
     if (!s || !s->running() || s->role() != coop::net::Role::Client) return false;
-    if (!IsGarbageInstance(self)) return false;
+    static const bool s_byPointer = coop::config::ResolveFlag(coop::config_registry::rows::garbage_match_pointer);
+    static const R::FName s_container = ue_wrap::fname_utils::StringToFName(L"prop_garbageContainer_C");
+    const bool isGarbage = s_byPointer ? R::ClassOf(self) == g_latchedClass.load(std::memory_order_acquire)
+                                       : IsExactly(self, s_container);
+    if (!isGarbage) return false;
     // A throttled cancel log, so the path proves it fires the first few times while a 4 Hz tick
     // (the class's own TickInterval is 0.25 s) over many garbage containers does not drown the
     // log. The same throttle policy as the grab observer's per-tick logs.
-    static std::atomic<uint64_t> sCount{0};
-    const uint64_t n = sCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t n = g_containerCancels.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 3 || (n % 300) == 0) {
         UE_LOGI("garbage_sync[ReceiveTick PRE]: cancelling BP body on client garbage container %p (call #%llu)",
                 self, static_cast<unsigned long long>(n));
@@ -115,9 +124,6 @@ MAKE_SPAWNER_CANCEL(OnArirTrasherTrashPre,
                     "arirTrasher.trash")
 #undef MAKE_SPAWNER_CANCEL
 
-// The trash-bits cleaner's class, resolved at install for the filter below.
-void* g_trashBitsCleanerCls = nullptr;
-
 // The cleaner is NOT a spawner and cannot use the macro above. Its begin-play box-overlaps and
 // DESTROYS actors, so cancelling it on a client is only right where the host's destroy reaches
 // the client some other way -- which is true of the trash bits and of nothing else in the family.
@@ -128,7 +134,8 @@ void* g_trashBitsCleanerCls = nullptr;
 bool OnBaseCleanerTrashBitsBeginPlayPre(void* self, void* /*params*/) {
     auto* s = LoadSession();
     if (!s || !s->running() || s->role() != coop::net::Role::Client) return false;
-    if (!g_trashBitsCleanerCls || R::ClassOf(self) != g_trashBitsCleanerCls) return false;
+    static const R::FName s_trashBits = ue_wrap::fname_utils::StringToFName(L"baseCleaner_trashBits_C");
+    if (!IsExactly(self, s_trashBits)) return false;
     static std::atomic<uint64_t> sCount{0};
     const uint64_t n = sCount.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 3 || (n % 60) == 0) {
@@ -198,9 +205,6 @@ bool InstallSpawnerSuppressors() {
             continue;
         }
         void* const declarer = R::OuterOf(fn.Fn());  // the class the dispatch climb stopped on
-        // The class its callback filters on, captured from the row that owns it -- not a second
-        // lookup, which would be another walk of the object array.
-        if (t.cb == &OnBaseCleanerTrashBitsBeginPlayPre) g_trashBitsCleanerCls = cls;
         if (declarer != cls) {
             // One UFunction for the whole family under `declarer`, so this row's callback must
             // filter on the instance -- logged, because a silent family-wide seam is how a
@@ -239,6 +243,8 @@ void SetSession(coop::net::Session* session) {
     g_session_ptr.store(session, std::memory_order_release);
 }
 
+uint64_t ContainerCancels() { return g_containerCancels.load(std::memory_order_relaxed); }
+
 void Install() {
     // The two halves settle independently, each on the classes the other does not resolve; a class
     // lookup is one index probe, so both run on every call until they have.
@@ -250,8 +256,8 @@ void Install() {
     void* garbageCls = ue_wrap::object_index::ClassByName(L"prop_garbageContainer_C");
     if (!garbageCls) return;
     // Settled from here, as a spawner row is above.
+    g_latchedClass.store(garbageCls, std::memory_order_release);
     g_installed.store(true, std::memory_order_release);
-    g_garbageContainerCls = garbageCls;
     const ue_wrap::facts::Resolved tickFn = ue_wrap::facts::ResolveOn(kRowReceiveTick, garbageCls);
     if (!tickFn) {
         UE_LOGW("garbage_sync: ReceiveTick not found on prop_garbageContainer_C or its supers -- "
@@ -272,7 +278,7 @@ void Install() {
     }
     UE_LOGI("garbage_sync: installed -- ReceiveTick PRE-interceptor (client-side, garbageContainer "
             "UClass=%p, declared on %ls)",
-            g_garbageContainerCls, R::ToString(R::NameOf(declarer)).c_str());
+            garbageCls, R::ToString(R::NameOf(declarer)).c_str());
 }
 
 }  // namespace coop::garbage_sync

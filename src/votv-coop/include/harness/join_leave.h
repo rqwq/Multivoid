@@ -51,12 +51,16 @@ enum class Outcome {
 // One step, from each pass of the play loop. The travel is asked of the game thread every 250 ms until a gameplay
 // world stands with its game mode, which is missing from our object index for a few batches after its world appears
 // and is never asked of a world mid-travel. Then it waits for the menu, the bound counting only while the game thread
-// runs tasks (a level load holds it). A world left by other means before the travel goes on as at the menu. On AtMenu
+// runs frames (a level load runs none). A world left by other means before the travel goes on as at the menu. On AtMenu
 // `out` holds the join's config; every other outcome leaves it alone.
 Outcome Step(coop::net::Config& out);
 
-// Whether a leave or a return is under way: the play loop's host boot and pending start wait for it, and its cancel
+// Whether a leave or a return is under way: the play loop's pending start waits for it, and its cancel
 // drain names it.
 bool Active();
+
+// Whether the player is on the way to the menu: a return is under way, or a join's leave has its travel
+// dispatched. The join's cover is kept only then. TimelineThread.
+bool GoingToMenu();
 
 }  // namespace harness::join_leave

@@ -3,16 +3,15 @@
 #include "ue_wrap/actors/sleep.h"
 
 #include "ue_wrap/core/call.h"
+#include "ue_wrap/core/class_ready.h"
 #include "ue_wrap/engine/engine.h"  // GetWorldContext, TryGetActorLocation
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/types.h"
-#include "ue_wrap/engine/world_identity.h"
 #include "ue_wrap/world/world_singleton.h"
 #include "ue_wrap/core/sdk_profile.h"
 
-#include <chrono>
 #include <vector>
 
 namespace ue_wrap::sleep {
@@ -20,8 +19,6 @@ namespace {
 
 namespace R = ue_wrap::reflection;
 namespace P = ue_wrap::profile;
-
-void* g_gmCls = nullptr;
 
 int32_t g_offIsSleep = -1;     // mainGamemode.isSleep
 int32_t g_offDreamProb = -1;   // mainGamemode.dreamProbability (-1 = the SP sentinel)
@@ -33,79 +30,61 @@ void* g_wakeupFn = nullptr;    // gamemode.wakeup()
 void* g_createDreamFn = nullptr;  // gamemode.createDream(customDream)
 void* g_sleepFn = nullptr;     // gamemode.sleep(bed, dropItem, ignoreRagdoll)
 
-void* g_gsCdo = nullptr;            // GameplayStatics CDO
+void* g_gsCls = nullptr;            // GameplayStatics
+void* g_gsCdo = nullptr;            // its default object: an instance, read on the first ask that finds it listed
 void* g_setDilationFn = nullptr;    // SetGlobalTimeDilation(WorldContextObject, TimeDilation)
 void* g_getDilationFn = nullptr;    // GetGlobalTimeDilation(WorldContextObject) -> float
 
-std::chrono::steady_clock::time_point g_nextResolve{};
-bool g_coreResolved = false;  // isSleep, dreamProbability, bed and the dilation setter: latched once they are
-bool g_allResolved = false;   // the optional members as well: nothing is looked up after this
+class_ready::Group* g_group = nullptr;
 
 bool IsCdo(void* obj) { return R::NameStartsWith(R::NameOf(obj), L"Default__"); }
 
-void OnStaticsInstance(void* ctx, void* obj, int32_t) {
-    void*& found = *static_cast<void**>(ctx);
-    if (!found && IsCdo(obj)) found = obj;
+// mainGamemode_C and GameplayStatics are loaded (class_ready), and again whenever either is listed anew. A member a loaded
+// class lacks does not appear later, so an optional one that is missing stays missing for this listing; the lane's core is the
+// three gamemode members and the dilation setter, and a listing without them is refused.
+bool OnReady(void*, void* const* classes) {
+    void* const gmCls = classes[0];
+    g_gsCls = classes[1];
+    g_offIsSleep = R::FindPropertyOffset(gmCls, L"isSleep");
+    g_offDreamProb = R::FindPropertyOffset(gmCls, L"dreamProbability");
+    g_offBed = R::FindPropertyOffset(gmCls, L"bed");
+    g_offOrigPawn = R::FindPropertyOffset(gmCls, L"origPawn");
+    g_sleepFn = R::FindFunction(gmCls, L"sleep");
+    g_offDreaming = R::FindPropertyOffset(gmCls, L"dreaming");
+    g_offNightmaresOn = R::FindPropertyOffset(gmCls, L"nightmaresEnabled");
+    g_wakeupFn = R::FindFunction(gmCls, L"wakeup");
+    g_createDreamFn = R::FindFunction(gmCls, L"createDream");
+    g_setDilationFn = R::FindFunction(g_gsCls, L"SetGlobalTimeDilation");
+    g_getDilationFn = R::FindFunction(g_gsCls, L"GetGlobalTimeDilation");
+    const bool core = g_offIsSleep >= 0 && g_offDreamProb >= 0 && g_offBed >= 0 && g_setDilationFn;
+    UE_LOGI("sleep: %s (isSleep=0x%X dreamProb=0x%X bed=0x%X origPawn=0x%X sleep=%s dilation set/get=%s/%s)",
+            core ? "resolved" : "INCOMPLETE", g_offIsSleep, g_offDreamProb, g_offBed, g_offOrigPawn,
+            g_sleepFn ? "yes" : "NO", g_setDilationFn ? "yes" : "NO", g_getDilationFn ? "yes" : "NO");
+    return core;
 }
 
-// The GameplayStatics default object: the one listed instance of the class that is named Default__*, through the
-// index and never the object array. Null while the class is not listed yet.
-void* FindStaticsCdo() {
-    void* const cls = object_index::ClassByName(P::name::GameplayStaticsClass);
-    if (!cls) return nullptr;
-    void* found = nullptr;
-    object_index::ForEachInstance(cls, &OnStaticsInstance, &found);
-    return found;
-}
-
-// Before the core resolves the pass retries every 2 s; after it, the optional members (origPawn, the sleep verb,
-// the dilation getter) are asked again every 30 s until they resolve. No lookup here walks the object array: the
-// classes come from the index by name, and the default object from the index's list of its class's instances.
-void ResolvePass() {
-    if (g_allResolved) return;
-    const auto now = std::chrono::steady_clock::now();
-    if (now < g_nextResolve) return;
-    g_nextResolve = now + (g_coreResolved ? std::chrono::seconds(30) : std::chrono::seconds(2));
-
-    if (!g_gmCls) g_gmCls = object_index::ClassByName(L"mainGamemode_C");
-    if (!g_gmCls) return;
-    if (g_offIsSleep < 0) g_offIsSleep = R::FindPropertyOffset(g_gmCls, L"isSleep");
-    if (g_offDreamProb < 0) g_offDreamProb = R::FindPropertyOffset(g_gmCls, L"dreamProbability");
-    if (g_offBed < 0) g_offBed = R::FindPropertyOffset(g_gmCls, L"bed");
-    if (g_offOrigPawn < 0) g_offOrigPawn = R::FindPropertyOffset(g_gmCls, L"origPawn");
-    if (!g_sleepFn) g_sleepFn = R::FindFunction(g_gmCls, L"sleep");
-    if (g_offDreaming < 0) g_offDreaming = R::FindPropertyOffset(g_gmCls, L"dreaming");
-    if (g_offNightmaresOn < 0) g_offNightmaresOn = R::FindPropertyOffset(g_gmCls, L"nightmaresEnabled");
-    if (!g_wakeupFn) g_wakeupFn = R::FindFunction(g_gmCls, L"wakeup");
-    if (!g_createDreamFn) g_createDreamFn = R::FindFunction(g_gmCls, L"createDream");
-
-    if (!g_gsCdo) g_gsCdo = FindStaticsCdo();
-    if (g_gsCdo) {
-        void* gsCls = R::ClassOf(g_gsCdo);
-        if (gsCls && !g_setDilationFn)
-            g_setDilationFn = R::FindFunction(gsCls, L"SetGlobalTimeDilation");
-        if (gsCls && !g_getDilationFn)
-            g_getDilationFn = R::FindFunction(gsCls, L"GetGlobalTimeDilation");
-    }
-    const bool core = g_offIsSleep >= 0 && g_offDreamProb >= 0 && g_offBed >= 0 &&
-                      g_setDilationFn;
-    if (core && !g_coreResolved) {
-        g_coreResolved = true;
-        UE_LOGI("sleep: resolved (isSleep=0x%X dreamProb=0x%X bed=0x%X origPawn=0x%X sleep=%s "
-                "dilation set/get=%s/%s)",
-                g_offIsSleep, g_offDreamProb, g_offBed, g_offOrigPawn,
-                g_sleepFn ? "yes" : "NO", g_setDilationFn ? "yes" : "NO",
-                g_getDilationFn ? "yes" : "NO");
-    }
-    g_allResolved = core && g_offOrigPawn >= 0 && g_sleepFn && g_getDilationFn && g_offDreaming >= 0 &&
-                    g_offNightmaresOn >= 0 && g_wakeupFn && g_createDreamFn;
+// Drops what the two classes gave: the members, the verbs and the default object read off the statics class.
+void OnGone(void*) {
+    g_offIsSleep = g_offDreamProb = g_offBed = g_offOrigPawn = g_offDreaming = g_offNightmaresOn = -1;
+    g_sleepFn = g_wakeupFn = g_createDreamFn = nullptr;
+    g_gsCls = g_gsCdo = g_setDilationFn = g_getDilationFn = nullptr;
 }
 
 }  // namespace
 
 bool EnsureResolved() {
-    ResolvePass();
-    return g_coreResolved;
+    if (!g_group) {
+        static const wchar_t* const kNames[] = {L"mainGamemode_C", P::name::GameplayStaticsClass};
+        g_group = class_ready::Watch(kNames, 2, &OnReady, &OnGone, nullptr);
+    }
+    if (!class_ready::IsReady(g_group)) return false;
+    // A class can be loaded before it has made its default object, so that keeps its own wait: asked again by each call
+    // until the class holds it, and the lane is not resolved while time dilation has no receiver.
+    if (!g_gsCdo) {
+        g_gsCdo = R::DefaultObjectOf(g_gsCls);
+        if (g_gsCdo) UE_LOGI("sleep: the GameplayStatics default object is there (%p) -- time dilation on", g_gsCdo);
+    }
+    return g_gsCdo != nullptr;
 }
 
 bool IsSleeping() {
@@ -139,15 +118,13 @@ bool ReadNightmareChance(float& out) {
     void* bed = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(gm) + g_offBed);
     if (!bed || !R::IsLive(bed)) return true;
     // The bed's own field: a bed subclass is a new class, so the offset is asked of each one met, and a class reborn at
-    // the same address in another world is asked again.
-    static void* s_bedCls = nullptr;
-    static uint32_t s_bedWorld = 0;
+    // the same address in another world is asked again (a new listing). A class the index does not list yet is asked each call.
+    static uint64_t s_bedListing = 0;
     static int32_t s_offBedProb = -1;
     void* cls = R::ClassOf(bed);
-    const uint32_t world = world_identity::Generation();
-    if (cls != s_bedCls || world != s_bedWorld) {
-        s_bedCls = cls;
-        s_bedWorld = world;
+    const uint64_t listing = object_index::ClassListingId(cls);
+    if (listing == 0 || listing != s_bedListing) {
+        s_bedListing = listing;
         s_offBedProb = R::FindPropertyOffset(cls, L"dreamProb");
     }
     if (s_offBedProb >= 0) out = *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(bed) + s_offBedProb);
@@ -235,18 +212,10 @@ void OnBedInstance(void* ctx, void* obj, int32_t) {
 }  // namespace
 
 void* FindBed() {
-    // One-shot walk over the object array; never on a hot path.
-    void* const base = BedBase();
-    if (!base) return nullptr;
-    const int32_t n = R::NumObjects();
-    for (int32_t i = 0; i < n; ++i) {
-        void* obj = R::ObjectAt(i);
-        if (!obj || !R::IsLive(obj)) continue;
-        if (!IsBedClass(R::ClassOf(obj), base)) continue;
-        if (IsCdo(obj)) continue;
-        return obj;
-    }
-    return nullptr;
+    // The bed in the lowest slot; a one-shot, never on a hot path.
+    const std::vector<void*> beds = object_index::InstancesWhere(
+        [](void* cls, void*) { return IsBedClass(cls, BedBase()); });
+    return beds.empty() ? nullptr : beds.front();
 }
 
 void* NearestBed(const FVector& from) {

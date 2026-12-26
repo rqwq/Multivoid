@@ -1,8 +1,6 @@
 // coop/dispatch/event_feed.cpp -- the per-tick reliable-message drain: the per-slot Join edge, then the
-// ReliableKind dispatch switch. The kind-to-handler table lives here; the case bodies for the
-// eleven families (entity, state, signal, intent, container-act, requester-feedback, kerfur-command, economy,
-// prop-drive, world, cremator) live in event_dispatch_<family>.cpp. Session, handshake, snapshot and dev-key cases
-// stay inline.
+// ReliableKind dispatch switch. The kind-to-handler table lives here; the families' case bodies live in
+// event_dispatch_<family>.cpp, a file a family. Session, handshake, snapshot and dev-key cases stay inline.
 
 #include "coop/dispatch/event_feed.h"
 
@@ -12,12 +10,15 @@
 #include "coop/world/balance_sync.h"
 #include "coop/comms/chat_bubbles.h"
 #include "coop/comms/chat_feed.h"
+#include "coop/notice/hint_feed.h"
 #include "coop/comms/chat_sync.h"
 #include "coop/config/config.h"  // ResolveFlag, ReadEnv
 #include "coop/content_policy/offer.h"  // OnJoined: the custom-content window's event
+#include "coop/creatures/erie_sync.h"  // OnJoinSnapshotComplete
 #include "coop/element/registry.h"           // kInvalidId, for the drill
 #include "coop/props/prop_element_tracker.h"  // GetPropElementIdForActor, for the drill
 #include "coop/session/world_load_episode.h"  // NoteReconcileBegin and Complete at the bracket edges
+#include "ue_wrap/core/walk_timer.h"
 #include "ue_wrap/actors/prop.h"             // IsKeyedInteractable, GetInteractableKeyString
 #include "ue_wrap/engine/engine.h"           // DestroyActor (drill)
 #include "ue_wrap/core/reflection.h"         // NumObjects/ObjectAt/IsLive (drill)
@@ -32,15 +33,14 @@
 #include "coop/creatures/npc_adoption.h"
 #include "coop/creatures/kerfur_prop_adoption.h"  // OnSnapshotComplete
 #include "coop/player/hand_item.h"  // the hand-item handler
-#include "coop/interactables/laptop_sync.h"  // PayOwed: a client's laptop power at its pace
 #include "coop/player/sleep_sync.h"          // PayOwed: a client's rest state at its pace
 #include "coop/world/alarm_sync.h"           // PayOwed: a client's alarm request at its pace
 #include "coop/player/player_hit.h"
-#include "coop/creatures/wisp_tear_mirror.h"  // WispGrab and WispTear receivers
 #include "coop/player/local_body.h"     // the host's own skin belongs in its own roster row
 #include "coop/player/nick_color.h"  // ResetSlots() at bringup -- a colour lands before its row
 #include "coop/player/nameplate.h"   // ResetSlots() at bringup -- so does a hidden-plate pref
 #include "coop/session/player_handshake.h"
+#include "coop/session/player_handshake_signature.h"
 #include "coop/session/world_ready_answer.h"  // the host's answer to ClientWorldReady
 #include "coop/session/grants_sync.h"  // HostTick: the local dev grants to a proved slot
 #include "coop/session/server_settings_sync.h"  // HostTick: the snapshot to a ready slot
@@ -54,6 +54,7 @@
 #include "coop/props/snapshot_census.h"  // the completeness census tail on SnapshotComplete
 #include "coop/props/container_contents_sync.h"  // park ageing anchored to the snapshot bracket
 #include "coop/save/save_transfer.h"
+#include "coop/moderation/mute.h"  // HostTick: a mute's end
 #include "coop/moderation/seen_players.h"
 #include "coop/dev/restore_vitals.h"
 #include "coop/session/teleport_client.h"
@@ -61,6 +62,8 @@
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
 
+#include <string>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -86,9 +89,12 @@ void OnSlotReplaced_LeaveLine(int slot, const coop::roster_ledger::Row& outgoing
         const std::string nickUtf8 = outgoing.nick.empty() ? std::string(l10n::T("Remote player"))
                                                            : coop::chat_feed::ToUtf8(outgoing.nick);
         char line[256];
-        if (l10n::Fmt(line, sizeof(line), l10n::T("%1$s left the game"), nickUtf8.c_str()) >= 0)
-            coop::chat_feed::Push(std::string(line),
-                                  coop::chat_feed::Keep::History);  // a departure is part of the lobby's record
+        if (l10n::Fmt(line, sizeof(line), l10n::T("%1$s left the game"), nickUtf8.c_str()) >= 0) {
+            // A departure is part of the lobby's record, so it keeps the chat tier when the line goes to the chat.
+            coop::hint_feed::Style st;
+            st.actor = nickUtf8;
+            coop::hint_feed::Say(std::string(line), coop::hint_feed::Kind::Leave, st);
+        }
     }
     coop::seen_players::OnSlotDisconnected(slot);  // stamp last-seen (host registry)
 }
@@ -124,6 +130,7 @@ void OnSessionStart() {
     coop::player_handshake::Reset();
     coop::seen_players::OnSessionStart();  // clear stale online marks (same discipline)
     coop::chat_feed::Reset();  // drop any prior session's lingering event lines
+    coop::hint_feed::Reset();  // and the hint rows held, delayed or waiting (posted to the game thread from this bringup thread)
     coop::chat_sync::Reset();  // and the chat record: a re-host in one process would otherwise seed the new lobby with the old talk
     coop::chat_bubbles::ResetSlots();  // no prior session's bubbles either
     coop::nick_color::ResetSlots();  // nor a prior peer's nick colour
@@ -139,7 +146,7 @@ void Update(net::Session& session, void* localPlayer) {
     // and be dropped. Row zero is seeded here as a precondition rather than left to the pump;
     // idempotent and role-gated, it also keeps the host's name current.
     coop::roster_ledger::EnsureRowZeroSeeded(session, coop::player_handshake::LocalNickname(),
-                                             coop::local_body::LocalSkinName());
+                                             coop::local_body::LocalSkinRecord());
     coop::roster_ledger::ReconcileFromSession(session);   // host: conform to the generations
     coop::player_handshake::PulseRosterRows(session);     // host: re-assert to clients
     // Host: the newest client display changes that arrived past their budget, applied once it allows. Here, after the
@@ -149,7 +156,6 @@ void Update(net::Session& session, void* localPlayer) {
     coop::chat_sync::Tick();  // the chat receipt's refusal window
     coop::alarm_sync::PayOwed(session);   // a client's world levels owed by their pace
     coop::sleep_sync::PayOwed(session);
-    coop::laptop_sync::PayOwed(session);
 
     // The per-slot Join send. The payload is built on first need: in steady state the vector is
     // never constructed, so the pump tick does not pay the UTF-8 conversion and allocation.
@@ -174,12 +180,29 @@ void Update(net::Session& session, void* localPlayer) {
     coop::server_settings_sync::HostTick(session);
     // The local dev grants follow: each proved client's own bits, and the host's own.
     coop::session::grants_sync::HostTick(session);
+    // A mute whose end has come is dropped, and its player told.
+    coop::moderation::mute::HostTick();
 
     // The drain. The switch handles the inline cases; everything else falls to the default, which
     // chains the family routers (each returns true iff it owns the kind, so the family's own switch
     // is the single membership declaration).
     net::Session::ReliableMessage msg;
     while (session.TryGetReliable(msg)) {
+        // [dev] VOTVCOOP_WALK_SUM=1: each message's dispatch time, summed per kind (`ev:k<n>` in [WALK-SUM]).
+        struct KindTimer {
+            uint16_t kind;
+            std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+            ~KindTimer() {
+                if (!ue_wrap::walk_sum::On() || kind >= net::kReliableKindSpace) return;
+                static std::vector<std::string> names = [] {
+                    std::vector<std::string> v(net::kReliableKindSpace);
+                    for (size_t i = 0; i < v.size(); ++i) v[i] = "ev:k" + std::to_string(i);
+                    return v;
+                }();
+                ue_wrap::walk_sum::Add(names[kind].c_str(), std::chrono::duration_cast<std::chrono::microseconds>(
+                                                                std::chrono::steady_clock::now() - t0).count());
+            }
+        } kindTimer{static_cast<uint16_t>(msg.kind)};
         // The previous message may have bound a prop: its held messages run before this one.
         coop::element::bind_wait::Pump();
         if (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
@@ -188,6 +211,11 @@ void Update(net::Session& session, void* localPlayer) {
         switch (msg.kind) {
         case net::ReliableKind::Join: {
             coop::player_handshake::HandleJoinMessage(session, msg);
+            break;
+        }
+        case net::ReliableKind::BuildSignature: {
+            // The signature a client sends ahead of its Join, held until that Join is judged.
+            coop::player_handshake::HandleBuildSignature(session, msg);
             break;
         }
         case net::ReliableKind::SaveTransferRequest: {
@@ -212,7 +240,7 @@ void Update(net::Session& session, void* localPlayer) {
             // The dev refill of food, sleep and health (coffeePower is deliberately excluded). No
             // payload; idempotent, so an echo is harmless. Host-only origin, or any peer could
             // nullify the survival tension: the host's receive edge refuses a client's copy.
-            ue_wrap::game_thread::Post([] { ::coop::dev::restore_vitals::ApplyLocally(); });
+            ue_wrap::game_thread::Post([] { ::coop::dev::restore_vitals::OnReceived(); });
             break;
         }
         case net::ReliableKind::PlayerHit: {
@@ -220,33 +248,6 @@ void Update(net::Session& session, void* localPlayer) {
             // owner to apply to its own player. Host-only origin (only the host runs creatures); not in
             // the relay whitelist. The bounds, the target id check and the apply live in player_hit.
             coop::player_hit::OnReceived(msg.payload, msg.payloadLen);
-            break;
-        }
-        case net::ReliableKind::WispGrab: {
-            // The host's killer wisp grabbed this peer's puppet; the host neutralised its own death
-            // and tells the owner to ragdoll-die after a fixed delay. Host-only origin;
-            // wisp_tear_mirror verifies the addressed element id. Not relayed.
-            if (msg.payloadLen < sizeof(net::WispGrabPayload)) {
-                UE_LOGW("event_feed: WispGrab payload too short (%zu < %zu)",
-                        static_cast<size_t>(msg.payloadLen), sizeof(net::WispGrabPayload));
-                break;
-            }
-            net::WispGrabPayload p{};
-            std::memcpy(&p, msg.payload, sizeof(p));
-            ue_wrap::game_thread::Post([p] { coop::wisp_tear_mirror::OnWispGrab(p); });
-            break;
-        }
-        case net::ReliableKind::WispTear: {
-            // The fatality tear on the local wisp mirror, then the deferred hold of the victim's
-            // puppet. Host-only origin; the wisp is resolved by element id; not relayed.
-            if (msg.payloadLen < sizeof(net::WispTearPayload)) {
-                UE_LOGW("event_feed: WispTear payload too short (%zu < %zu)",
-                        static_cast<size_t>(msg.payloadLen), sizeof(net::WispTearPayload));
-                break;
-            }
-            net::WispTearPayload p{};
-            std::memcpy(&p, msg.payload, sizeof(p));
-            ue_wrap::game_thread::Post([p] { coop::wisp_tear_mirror::OnWispTear(p); });
             break;
         }
         case net::ReliableKind::UpgradeLevels: {
@@ -275,7 +276,8 @@ void Update(net::Session& session, void* localPlayer) {
             break;
         }
         case net::ReliableKind::TeleportClient: {
-            // The host's teleport-to-me dev action: its pose, applied to the client's local player.
+            // A host-ordered teleport (/tp, /tphere, the /cremate trip, Bring all): its pose,
+            // applied to the client's local player.
             if (msg.payloadLen < sizeof(net::TeleportClientPayload)) {
                 UE_LOGW("event_feed: TeleportClient payload too short (%zu < %zu)",
                         static_cast<size_t>(msg.payloadLen), sizeof(net::TeleportClientPayload));
@@ -284,29 +286,15 @@ void Update(net::Session& session, void* localPlayer) {
             // Host-only: the host's receive edge refuses a client's copy (client_authorship.h).
             net::TeleportClientPayload p{};
             std::memcpy(&p, msg.payload, sizeof(p));
-            // NaN and Inf rejected before the engine call: K2_TeleportTo with a NaN location
-            // asserts inside FSweepData::ClampSweepParameters.
-            const float vals[6] = {p.locX, p.locY, p.locZ, p.rotPitch, p.rotYaw, p.rotRoll};
-            bool finite = true;
-            for (float v : vals) { if (!std::isfinite(v)) { finite = false; break; } }
-            if (!finite) {
-                UE_LOGW("event_feed: TeleportClient payload non-finite -- dropping");
-                break;
-            }
-            // The magnitude bound: an extreme finite coordinate still asserts inside the teleport
-            // math, so the location is held to kMaxCoord like every other world-position payload.
-            // Rotations are angles, normalised inside K2_TeleportTo.
-            if (std::fabs(p.locX) > net::kMaxCoord ||
-                std::fabs(p.locY) > net::kMaxCoord ||
-                std::fabs(p.locZ) > net::kMaxCoord) {
-                UE_LOGW("event_feed: TeleportClient location out of bounds (%.1f,%.1f,%.1f) -- dropping",
-                        p.locX, p.locY, p.locZ);
-                break;
-            }
             ::coop::teleport_client::ApplyArgs args{
                 p.locX, p.locY, p.locZ,
                 p.rotPitch, p.rotYaw, p.rotRoll,
             };
+            if (const char* why = ::coop::teleport_client::PoseRefusal(args)) {
+                UE_LOGW("event_feed: TeleportClient pose %s (%.1f,%.1f,%.1f) -- dropping", why, p.locX, p.locY,
+                        p.locZ);
+                break;
+            }
             ue_wrap::game_thread::Post([args] { ::coop::teleport_client::ApplyHostOrder(args); });
             break;
         }
@@ -325,8 +313,8 @@ void Update(net::Session& session, void* localPlayer) {
             break;
         }
         case net::ReliableKind::SnapshotBegin: {
-            // The host opened the connect snapshot: the client's loading screen becomes a
-            // determinate "Receiving world X/N" bar. Host-only: a client must not spoof another's
+            // The host opened the connect snapshot: the client's join cover gets a
+            // determinate "X of N objects" bar. Host-only: a client must not spoof another's
             // loading UI.
             if (msg.payloadLen < sizeof(net::SnapshotBeginPayload)) {
                 UE_LOGW("event_feed: SnapshotBegin payload too short (%zu < %zu)",
@@ -395,7 +383,7 @@ void Update(net::Session& session, void* localPlayer) {
         }
         case net::ReliableKind::SnapshotComplete: {
             // The host finished the world snapshot (the last Default-lane message after every
-            // PropSpawn): the loading screen lifts.
+            // PropSpawn): the join's cover lifts.
             if (msg.payloadLen < sizeof(net::SnapshotEndPayload)) {
                 UE_LOGW("event_feed: SnapshotComplete payload too short (%zu < %zu)",
                         static_cast<size_t>(msg.payloadLen), sizeof(net::SnapshotEndPayload));
@@ -410,6 +398,7 @@ void Update(net::Session& session, void* localPlayer) {
             }
             coop::join_progress::Complete();
             coop::content_policy::offer::OnJoined();  // the join cover is up no more: the custom-content window may open
+            coop::erie_sync::OnJoinSnapshotComplete();  // this joiner's own save-loaded living Eries give way to the host's mirrors
             // Every spawn that waited for the bracket's end is matched nearest first and bound here: before the
             // parks re-stamp, the lift and the claim sweep, so a twin it adopts is claimed and never revealed late.
             coop::props::bracket_position_wait::DrainAtComplete(localPlayer);
@@ -469,6 +458,11 @@ void Update(net::Session& session, void* localPlayer) {
             coop::player_handshake::HandleNickColorChange(session, msg);
             break;
         }
+        case net::ReliableKind::NickChange: {
+            // A client's mid-session rename; the host arbitrates it and the roster row carries the answer.
+            coop::player_handshake::HandleNickChange(session, msg);
+            break;
+        }
         case net::ReliableKind::HandItem: {
             // The hotbar hand-item display state; the host re-sends a change at the lane's pace
             // (PayOwed pays what is owed) and TickMirrors applies.
@@ -484,12 +478,14 @@ void Update(net::Session& session, void* localPlayer) {
             if (HandleStateEvent(session, msg, localPlayer)) break;
             if (HandleSignalEvent(session, msg)) break;
             if (HandleIntentEvent(session, msg)) break;
+            if (HandleDeviceIntentEvent(session, msg)) break;
             if (HandleContainerActEvent(session, msg)) break;
             if (HandleCrematorEvent(session, msg)) break;
             if (HandleCargoLiftEvent(session, msg)) break;
             if (HandleRequesterFeedbackEvent(session, msg)) break;
             if (HandleCheatEvent(session, msg)) break;
             if (HandleAtvPartEvent(session, msg)) break;
+            if (HandleWispEvent(session, msg)) break;
             if (HandleKerfurCommandEvent(session, msg)) break;
             if (HandleShotsEvent(session, msg)) break;
             if (HandleBuryEvent(session, msg)) break;

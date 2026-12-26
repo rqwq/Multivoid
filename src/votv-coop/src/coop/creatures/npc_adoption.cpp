@@ -7,8 +7,11 @@
 #include "coop/element/npc.h"
 #include "coop/element/registry.h"
 #include "coop/element/identity_create.h"   // the single NPC mirror create funnel (Inc A)
+#include "coop/element/mirror_defer.h"      // SetHostHidden
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
+#include "coop/creatures/creature_class.h"
+#include "coop/creatures/creature_show_copy.h"  // OnMirrorBound
 #include "coop/creatures/kerfur_dress_sync.h"  // OnMirrorBound: an Omega's outfit the host said before the bind
 #include "coop/creatures/npc_mirror.h"
 #include "coop/creatures/npc_mirror_brain.h"  // PrepareBirth / SetUpPresentation: a parked family's twin has its brain off
@@ -19,12 +22,12 @@
 #include "coop/props/join_membership_sweep.h"  // anti-smear: claim+sweep
 #include "coop/dev/atv_riders_join_hold.h"  // the ATV riders drill holds a rejoined watcher's binds
 #include "coop/dev/kerfur_census.h"  // DIAGNOSTIC: re-arm the kerfur census on world-ready / session-end
+#include "coop/dev/show_red.h"       // [dev] the creature shows' drill's red arm
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/core/hot_path_guard.h"  // UE_ASSERT_GAME_THREAD -- the no-mutex contract tripwire
-#include "ue_wrap/actors/kerfur.h"
+#include "npc_mirror_families.h"  // src-local: ParkMirror, the install's park by the class's row
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
-#include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/reflection.h"
 
 #include <algorithm>
@@ -47,6 +50,7 @@ struct Pending {
     void*        actorClass;    // client-resolved UClass (stable -- classes are not GC'd)
     float        locX, locY, locZ;     // host pose at announce (multi-twin disambiguation)
     float        rotPitch, rotYaw, rotRoll;
+    bool         hostHidden;           // the host's copy is hidden: the twin is when bound
     std::chrono::steady_clock::time_point armedAt;
     // Scans this entry survived. A join-path twin is materialized BEFORE the EntitySpawn arrives,
     // so an adoption should bind on poll #1; the bind and fresh-spawn logs carry this count, which
@@ -58,6 +62,7 @@ std::vector<Pending> g_pending;
 std::chrono::steady_clock::time_point g_lastScan{};
 bool g_snapshotDelivered = false;
 bool g_ghostSwept        = false;
+std::unordered_set<uint32_t> g_boundTwins;  // this world's eids bound to the client's own save twin
 
 constexpr int kPollIntervalMs = 200;    // 5 Hz scan WHILE pending; zero cost otherwise
 // LAST-RESORT backstop only. The primary gate is HasLoadTailQuiesced() -- the prop+NPC load-tail
@@ -79,13 +84,15 @@ inline long long MsSince(std::chrono::steady_clock::time_point t) {
 // is the client's own FULLY-INITIALIZED save-kerfur, so a later K2_DestroyActor cascades its cam
 // child exactly as the host's does (structural, not a fix-up). Parks it
 // host-driven. Returns true on success (false leaves the entry pending for the next scan).
-bool BindAsMirror(uint32_t eid, void* obj, const std::wstring& classW) {
+bool BindAsMirror(uint32_t eid, void* obj, const std::wstring& classW, bool hostHidden) {
     if (!coop::element::CreateOrAdoptNpcMirror(static_cast<coop::element::ElementId>(eid), obj, classW,
                                             /*senderSlot=*/-1)) {
         UE_LOGW("npc-adopt: CreateOrAdoptNpcMirror(eid=%u) failed for local actor %p -- retry/fallback",
                 eid, obj);
         return false;
     }
+    if (hostHidden && !coop::dev::show_red::BornShown())  // [dev] red bornshown
+        coop::mirror_defer::SetHostHidden(eid, obj, true);
     // The twin's BeginPlay ran as the client's own creature, so its setEvent(true) is registered: the relay
     // retracts it and applies the host's count.
     coop::creature_event_relay::OnMirrorBound(static_cast<coop::element::ElementId>(eid), obj);
@@ -93,13 +100,14 @@ bool BindAsMirror(uint32_t eid, void* obj, const std::wstring& classW) {
     // entries (its BeginPlay ran as the client's own creature), and given the presentation that BeginPlay set up.
     coop::npc_mirror_brain::PrepareBirth(obj);
     coop::npc_mirror_brain::SetUpPresentation(obj, coop::npc_mirror_brain::Origin::Adopted);
-    // THOROUGH PARK: stop actor + CMC ticks AND neutralize the kerfur's looping AI timers
-    // (timer_face/timer_kerf/checkDoor survive a tick-disable). Now host-driven, zero local AI.
-    ue_wrap::puppet::DisableCharacterTicks(obj);
-    ue_wrap::kerfur::NeutralizeAiTimers(obj);
+    // Parked as a spawned mirror is, by its class's row: host-driven, no local AI (the kerfur's looping timers survive a
+    // tick-disable, so the park neutralizes them).
+    coop::npc_mirror_brain::ParkMirror(obj, static_cast<coop::element::ElementId>(eid));
     // An adopted twin is never hidden: a ride the stamp stored before this bind is applied now.
     coop::npc_ride::OnMirrorBound(static_cast<coop::element::ElementId>(eid));
     coop::kerfur_dress_sync::OnMirrorBound(static_cast<uint32_t>(eid));   // an Omega's outfit the host said before this bind
+    coop::creature_show_copy::OnMirrorBound(static_cast<uint32_t>(eid));  // what the host showed of it before this bind
+    g_boundTwins.insert(eid);
     return true;
 }
 
@@ -142,7 +150,7 @@ void ResolvePending() {
     // A candidate is used only by a pending entry of its exact class, so the walk is each pending class's own
     // instances, from the object index. While the index trails the engine (a level load's backlog) the whole
     // array is walked instead: about 40 ms a pass, five passes a second, which a joiner felt as stutter for the
-    // seconds after its loading screen dropped.
+    // seconds after its join cover dropped.
     // A scan that may fresh-spawn below (the load tail quiesced, or an entry timed out) acts on a miss, and that "no
     // twin" must be true now: Backlog() is zero only as of the last budgeted drain, so the index is drained whole
     // first (object_index.h: DrainAll answers a miss, never a tick; until then a scan drains nothing extra). A drain
@@ -174,7 +182,7 @@ void ResolvePending() {
         void* obj = R::ObjectAt(i);
         if (!obj) continue;
         void* cls = R::ClassOf(obj);
-        if (!cls || !coop::npc_sync::IsAllowlistedClass(cls)) continue;  // fast lineage prefilter
+        if (!cls || !coop::creature_class::IsCreature(cls)) continue;  // fast lineage prefilter
         if (tracked.count(obj) > 0) continue;                            // already a mirror
         if (!R::IsLive(obj)) continue;
         if (R::NameStartsWith(R::NameOf(obj), L"Default__")) continue;    // CDO (alloc-free prefix test)
@@ -202,7 +210,7 @@ void ResolvePending() {
         bool resolved = false;
         if (bestIdx >= 0) {
             void* obj = cands[static_cast<size_t>(bestIdx)].obj;
-            if (BindAsMirror(e.eid, obj, e.classW)) {
+            if (BindAsMirror(e.eid, obj, e.classW, e.hostHidden)) {
                 claimed.insert(obj);
                 UE_LOGI("npc-adopt: bound LOCAL save NPC actor=%p class='%ls' as host mirror eid=%u "
                         "(class-match, NO duplicate spawn; poll #%d, %lld ms after arm -- barrier "
@@ -240,7 +248,7 @@ void ResolvePending() {
             // A false return is final (a class whose spawner stamp is unknown is dropped, see Tick's header).
             coop::npc_mirror::SpawnFreshNpcMirror(e.classW, e.actorClass, e.eid,
                                                   e.locX, e.locY, e.locZ,
-                                                  e.rotPitch, e.rotYaw, e.rotRoll);
+                                                  e.rotPitch, e.rotYaw, e.rotRoll, e.hostHidden);
             resolved = true;
         }
         if (resolved) {
@@ -256,7 +264,7 @@ void ResolvePending() {
 
 void ArmAdoption(uint32_t eid, const std::wstring& classW, void* actorClass,
                  float locX, float locY, float locZ,
-                 float rotPitch, float rotYaw, float rotRoll) {
+                 float rotPitch, float rotYaw, float rotRoll, bool hostHidden) {
     UE_ASSERT_GAME_THREAD("npc_adoption::ArmAdoption");  // no-mutex: g_pending is GT-only
     // Already bound as a mirror (a re-announce after a successful adopt)? Nothing to do.
     if (NpcMirrors().Get(static_cast<coop::element::ElementId>(eid)) != nullptr) return;
@@ -267,12 +275,13 @@ void ArmAdoption(uint32_t eid, const std::wstring& classW, void* actorClass,
             e.classW = classW; e.actorClass = actorClass;
             e.locX = locX; e.locY = locY; e.locZ = locZ;
             e.rotPitch = rotPitch; e.rotYaw = rotYaw; e.rotRoll = rotRoll;
+            e.hostHidden = hostHidden;
             e.armedAt = now;
             return;
         }
     }
     g_pending.push_back(Pending{eid, classW, actorClass, locX, locY, locZ,
-                                rotPitch, rotYaw, rotRoll, now});
+                                rotPitch, rotYaw, rotRoll, hostHidden, now});
     UE_LOGI("npc-adopt: armed deferred adoption eid=%u class='%ls' (awaiting local twin)",
             eid, classW.c_str());
 }
@@ -342,6 +351,7 @@ void OnClientWorldReady() {
     // re-sweeps.
     coop::npc_mirror::PruneDeadClientMirrors();
     g_pending.clear();
+    g_boundTwins.clear();
     g_snapshotDelivered = false;
     g_ghostSwept = false;
     coop::kerfur_census::Reset();  // DIAGNOSTIC: re-census the new world
@@ -352,7 +362,17 @@ void OnSessionEnd() {
     g_pending.clear();
     g_snapshotDelivered = false;
     g_ghostSwept = false;
+    g_boundTwins.clear();
     coop::kerfur_census::Reset();  // DIAGNOSTIC
+}
+
+bool BoundTwin(uint32_t eid) { return g_boundTwins.count(eid) != 0; }
+
+bool Awaits(const wchar_t* classW) {
+    UE_ASSERT_GAME_THREAD("npc_adoption::Awaits");
+    for (const Pending& e : g_pending)
+        if (e.classW == classW) return true;
+    return false;
 }
 
 }  // namespace coop::npc_adoption

@@ -22,6 +22,7 @@
 
 #include "hook_sync_detail.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -66,6 +67,7 @@ coop::blob_chunks::Assembler     g_asmAnchored;
 uint32_t                         g_blobSeq   = 0;
 uint64_t                         g_lastSweep = 0;
 uint32_t                         g_keyNonce  = 0;
+uint32_t                         g_adoptions = 0;  // the hooks this process has named; never reset
 
 // What the HOST has adopted: the canonical hook, under the identity the handoff preserved. The row
 // type is the lane's, in its detail header, because the prop-claim feeder reads these rows too.
@@ -103,15 +105,16 @@ bool Parse(const std::vector<uint8_t>& b, uint16_t& seq, uint8_t& classId, uint8
     return W::DeSave(b, o, r);
 }
 
-// The minted key has to be unique against the SAVE, not just against this session. The sequence
-// restarts at zero every launch while the key it goes into persists forever, so `slot_seq` alone
-// would hand session two the names session one's hooks already hold in the loaded save -- and a
-// joiner's dedup would then resolve the OLD hook and skip the new one for good. The per-session
-// nonce is what keeps the two apart.
+// The minted key has to be unique against the SAVE, not just against this session: it persists, and the nonce drawn
+// once per process keeps two launches apart. Within a process the slot and the sequence do not tell two adoptions
+// apart -- a player who restarts his game, or another one in his slot, starts again at sequence 1 -- so the key ends
+// in a count of adoptions that is never reset. The slot is one character, the rest hex: the widest key is exactly the 31 characters of a WireKey.
+constexpr wchar_t kSlotDigits[] = L"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+static_assert(coop::players::kMaxPeers <= 62, "MintKey gives the slot one character");
 std::wstring MintKey(uint8_t ownerSlot, uint16_t seq) {
     wchar_t buf[48];
-    swprintf(buf, 48, L"mvhook_%08x_%u_%u", g_keyNonce, static_cast<unsigned>(ownerSlot),
-             static_cast<unsigned>(seq));
+    swprintf(buf, 48, L"mvhook_%08x_%c_%x_%x", g_keyNonce, kSlotDigits[ownerSlot < 62 ? ownerSlot : 0],
+             static_cast<unsigned>(seq), ++g_adoptions);
     return std::wstring(buf);
 }
 
@@ -142,6 +145,13 @@ size_t AdoptedForSlot(uint8_t slot) {
     for (const auto& a : g_adopted)
         if (a.ownerSlot == slot) ++n;
     return n;
+}
+
+// A hook that ended keeps its row until the next commit is judged: every reader takes the row's ref, so a dead row is
+// only in the way of that judgement's dedup and count.
+void DropDeadAdopted() {
+    g_adopted.erase(std::remove_if(g_adopted.begin(), g_adopted.end(), [](const Adopted& a) { return !a.ref.Alive(); }),
+                    g_adopted.end());
 }
 
 bool AlreadyAdopted(uint8_t slot, uint16_t seq) {
@@ -212,13 +222,12 @@ void BroadcastAnchored(uint8_t ownerSlot, uint16_t seq, H::Kind kind, const Save
     }
 }
 
-void SendDestroyFor(uint8_t ownerSlot, uint16_t seq, bool anchored) {
+void SendDestroyFor(uint8_t ownerSlot, uint16_t seq) {
     auto* s = Session();
     if (!s) return;
     coop::net::HookDestroyPayload d{};
     d.seq        = seq;
     d.originSlot = ownerSlot;
-    d.anchored   = anchored ? 1 : 0;
     s->SendReliable(coop::net::ReliableKind::HookDestroy, &d, sizeof(d));
 }
 
@@ -259,6 +268,7 @@ CommitResult SendCommit(uint16_t seq, H::Kind kind, void* hookActor) {
     // commit would be talking to nobody: the hook would never be adopted, never be broadcast, and
     // every client would keep a frozen owner-phase mirror welded to the host's body forever.
     if (IsHost()) {
+        DropDeadAdopted();
         if (AlreadyAdopted(0, seq)) return CommitResult::AdoptedLocally;
         const SaveRecord applied = Arbitrate(rec, 0, seq, kind, H::MaxDistOf(hookActor));
         // The host's hook IS the canonical one already -- it is not respawned, only named. The
@@ -306,11 +316,12 @@ void OnCommitChunk(const coop::net::BlobChunkPayload& p, uint8_t senderSlot) {
                 (unsigned)senderSlot, (unsigned)seq, (unsigned)classId);
         // Positive host-authoritative evidence, never silence: the owner's local hook is retired
         // with it, so nobody is left holding a hook the others cannot see.
-        SendDestroyFor(senderSlot, seq, /*anchored=*/false);
+        SendDestroyFor(senderSlot, seq);
         return;
     }
     // A second commit for a pair already adopted would spawn a SECOND save-participating actor
     // under the SAME minted key. The first adoption stands and the repeat is simply not a question.
+    DropDeadAdopted();
     if (AlreadyAdopted(senderSlot, seq)) {
         UE_LOGW("hook_anchor: slot %u seq %u is already adopted -- repeat commit ignored",
                 (unsigned)senderSlot, (unsigned)seq);
@@ -320,7 +331,7 @@ void OnCommitChunk(const coop::net::BlobChunkPayload& p, uint8_t senderSlot) {
         UE_LOGW("hook_anchor: slot %u is at the %zu-adoption ceiling -- refusing. Each adoption is "
                 "an actor that ticks and persists, so this is a bound on the world, not a rate.",
                 (unsigned)senderSlot, kMaxAdoptedPerSlot);
-        SendDestroyFor(senderSlot, seq, /*anchored=*/false);
+        SendDestroyFor(senderSlot, seq);
         return;
     }
     const H::Kind kind = static_cast<H::Kind>(classId);
@@ -331,7 +342,7 @@ void OnCommitChunk(const coop::net::BlobChunkPayload& p, uint8_t senderSlot) {
     if (!actor) {
         UE_LOGW("hook_anchor: could not spawn the canonical hook for slot %u seq %u",
                 (unsigned)senderSlot, (unsigned)seq);
-        SendDestroyFor(senderSlot, seq, /*anchored=*/false);
+        SendDestroyFor(senderSlot, seq);
         return;
     }
     const SaveRecord applied = Arbitrate(rec, senderSlot, seq, kind, H::MaxDistOf(actor));
@@ -339,7 +350,7 @@ void OnCommitChunk(const coop::net::BlobChunkPayload& p, uint8_t senderSlot) {
         UE_LOGW("hook_anchor: loadData refused on the canonical hook for slot %u seq %u",
                 (unsigned)senderSlot, (unsigned)seq);
         E::DestroyActor(actor);
-        SendDestroyFor(senderSlot, seq, /*anchored=*/false);
+        SendDestroyFor(senderSlot, seq);
         return;
     }
     // THE RECORD DOES NOT CARRY THE PHASE. Without this the host's own hook fails unhook_'s
@@ -413,7 +424,7 @@ void OnAnchoredChunk(const coop::net::BlobChunkPayload& p, uint8_t senderSlot) {
     coop::hook_retrieve::PrepareAnchoredCopy(m);
 }
 
-void TickHost(uint64_t nowMs) {
+void SweepAssemblies(uint64_t nowMs) {
     // The blob facility asks every consumer for a periodic sweep; a half-assembly that never
     // completes otherwise holds its reservation for the whole session, and a sender can exhaust
     // its own allowance deliberately.
@@ -422,14 +433,6 @@ void TickHost(uint64_t nowMs) {
         const auto now = std::chrono::steady_clock::now();
         g_asmCommit.Sweep(now, kAssemblyTtl);
         g_asmAnchored.Sweep(now, kAssemblyTtl);
-    }
-    if (!IsHost()) return;
-    for (size_t i = 0; i < g_adopted.size();) {
-        if (g_adopted[i].ref.Alive()) { ++i; continue; }
-        UE_LOGI("hook_anchor: adopted hook slot %u seq %u died -- announcing",
-                (unsigned)g_adopted[i].ownerSlot, (unsigned)g_adopted[i].seq);
-        SendDestroyFor(g_adopted[i].ownerSlot, g_adopted[i].seq, /*anchored=*/true);
-        g_adopted.erase(g_adopted.begin() + static_cast<ptrdiff_t>(i));
     }
 }
 
@@ -469,6 +472,14 @@ void OnDisconnect() {
     ue_wrap::keyed_objects::ResetCache();
     g_session.store(nullptr, std::memory_order_release);
 }
+
+namespace dev {
+bool Holds(const void* hook) {
+    for (const auto& a : g_adopted)
+        if (hook && a.ref.Raw() == hook) return true;
+    return false;
+}
+}  // namespace dev
 
 }  // namespace coop::hook_anchor
 

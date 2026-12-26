@@ -47,9 +47,9 @@ reaches every peer through the explosion lane, and its destroy removes the box e
 
 The Ariral's punch (Ghezra/Multivoid issue 63): the follower stands on every peer through the npc lane, and a client's
 copy ran its own ubergraph, whose sounds came from its own copy's moves, while the host's door was hit and a client's
-was not, so its leaves stood shut there. Now the follower's ubergraph is a host-world caller of the sound relay
-(`coop/world/sound_relay`, bit `kArir` in `coop/world/sound_catalog`): the host sends its sounds as `SoundAt`, and a
-client's own are refused. `SpawnSoundAtLocation` returns the AudioComponent it plays through, so it is watched after the
+was not, so its leaves stood shut there. Now the punched door's impact sound is the sound relay's (`coop/world/
+sound_relay`, bit `kArir` in `coop/world/sound_catalog`, sent as `SoundAt`), and the follower's own sounds cross with its
+shows (`docs/npcs-and-kerfur.md`), its copy being parked. `SpawnSoundAtLocation` returns the AudioComponent it plays through, so it is watched after the
 call: the host reads the sound, the place, the volume and the pitch off that component, and a client stops its own.
 After every `addDamage` on a door the door lane indexes, the host sends the two leaves' places when they moved
 (`coop/interactables/door_dent_sync`, `DoorDentState`); a client writes them unless its copy is swinging, where the
@@ -137,26 +137,27 @@ The food a player gives the hunting Ariral (`npc_arirFollower_C`, the `arirFollo
 half second the follower takes the held item of the first player within 1 m (`forceDrop`, then its `pickup`: a shrimp
 pack +20, another food +3) and punches an empty hand. On the host a client's puppet never holds anything, so the
 host's follower punched a client holding food, the punch was refused on the puppet, and the client kept its food; on
-the client its copy ran the same loop on its own. The grab is the host's (`coop/creatures/arir_feed`): a punch on a
-puppet whose owner holds a food (its hand lane's announce, spent through `coop/player/hand_spend`) is the feed
-instead, the food spawned at the puppet and given to the follower's own `pickup` and eat animation, and the owner told
-to empty its hand (`EventCue` 143); any other punch is delivered to its owner as a `PlayerHit`. That punch was the follower's empty-hand branch, which sets its
-`slapped` and runs it off to a far point where it ends itself, so a client's feed ran the follower off at once where a
-single player's does not. Now a client puppet whose owner holds a food, within 3 m of a follower, holds that hand's
-display mirror, so the follower takes its own take branch: its `forceDrop` of the puppet spends the owner's food into
-the puppet's `droppedItem`, its `pickup` eats it, and nothing slaps. As in single player, an empty hand still within 1 m
-is slapped next. `[V]` (`coop/dev/entity_probe`, `feedstay`, three peers: slot 1's shrimp pack taken, `slapped` 0 and
-the follower 60 cm from slot 1 3 s later; red `arir_take_off`: the punch's feed, `slapped` 1, the follower 12 m off.) A copy's `pickup`, its
-`forceDrop` of its own player and its punch on that player are refused on a client, and a puppet's `forceDrop` (which
-would drop the machine's own hand) on every machine. The event's follower did not reach a client at all: its trigger
+the client its copy ran the same loop on its own. The host decides the grab for a guest (`coop/creatures/follower_host`,
+[npcs-and-kerfur.md](npcs-and-kerfur.md)): one that holds a thing is asked to let go of it, the dropped thing goes to the
+follower's own `pickup`, and only an empty hand is punched, which reaches its owner as a `PlayerHit`. A feed does not slap,
+so the follower stays by a client that fed it as in single player; as there, an empty hand still within 1 m is slapped
+next. (`coop/dev/entity_probe`, `feedstay`; red `follower_red` `request`.) A puppet's `forceDrop` (the killer wisp's grab),
+which would drop the machine's own hand, is refused on every machine (`coop/props/prop_food_sync`). The event's follower did not reach a client at all: its trigger
 (`trigger_spawnFollowingArir_C`) is now a spawn source of the npc lane (`coop/creatures/npc_world_enum`). `[V]`
 (`coop/dev/entity_probe`, mode `feed`, three peers: before, slot 1 had no copy of the follower, its shrimp pack beside
-the host's follower stayed in its hand and every peer stayed at 0; after, slot 1's empty hand took the host's slap as a
-`PlayerHit`, its shrimp pack was eaten by the host's follower, its hand emptied and every peer went to 20.00, and the
+the host's follower stayed in its hand and every peer stayed at 0; after, on this build's earlier lane, slot 1's empty hand
+took the host's slap as a `PlayerHit`, its shrimp pack was eaten by the host's follower, its hand emptied and every peer went to 20.00, and the
 host's own feed reached every peer.) In the game picnic food earns nothing: no script of the picnic or its basket calls
 `addAriralRep` on this build.
 
 ## The eventer's pranks and the Easter bunny
+
+The Cookier (`cookier_C`, the eventer's `cookier` row) stands placed in the map, hidden, and when run shows itself and
+walks its path, dropping cookies and notes. The eventer runs on the host alone, so a client saw only the cookies fall.
+The host's Cookier is on the world-actor lane while it walks (`coop/world/cookier_sync`): a client's copy, a joiner's too,
+is shown on the host's path with its steps heard, and ends with the walk. The save keeps a walk in progress and its load
+runs it on, so a mid-walk joiner's own Cookier walked too, its cookies its own; a client's own run is refused. `[V]`
+(`coop/dev/cookier_drill`; red `cookier_walk_off`: no Cookier on a client).
 
 The eventer's salt pile (`saltpile_C`, the `salt` row) and its jumping alien (`alienJump_C`, the `alienJump` prank) are
 catch outputs on the world-actor lane, and the oil prank's spawners (`oilStainSpawn_C`) are a catch source for their
@@ -198,7 +199,9 @@ and the spooker (`spooker_C`), which move and throw shared props while their mac
 on the host alone; the props they move cross as props. The falling sky (`triggerFallingSky_C`) stays each player's own,
 but a puppet's touch of a machine's trigger is refused there, so a client's body no longer drops the sky on the host.
 The other apparitions are each player's by design (Figura, the boneman, the symbol apparition, the lake glow's pull,
-the wake-up gears, the flesh rain, the lamp blinker and the flickerer): each shows to, or acts on, its own viewer.
+the wake-up gears, the flesh rain): each shows to, or acts on, its own viewer. The lamp blinker and the low-power
+flicker roll on the host alone and each flick or blink that took is sent (`EventCue` 198, 199,
+`coop/world/shared_scare_sync`; `[V]`, `shared`: the host's flicker flicked all 42 light roots on the client).
 The lake glow itself is the host's: the gamemode's roll of it runs on the host alone and its on or off crosses as
 `LakeGlowState`, while each machine's glow pulls only its own player, a puppet's touch of its pull box refused
 (`coop/interactables/interactable_sync`, `coop/player/puppet_identity`). The locker head is the host's roll too: the
@@ -207,6 +210,68 @@ and a copy of that opening on another machine clears the head first. `[V]` (`coo
 `lockerhead`).
 `[V]` (`coop/dev/entity_probe`, `apparitions`: the graffiti's move put on the client, the client's mannequin mover,
 spooker and graffiti move refused, and slot 1's puppet's touch of the host's sky trigger refused).
+
+The flesh room's 30 s spit (`fleshroom_C`, which sets every prop in its sphere high above the map) and the ghost car
+spawner (`ghostcarSpawner_C`, whose box mints a car on any overlap in its hour) run on the host alone: a client's spit
+and box are refused (`coop/world/spawn_authority`), and the host's car crosses as a prop. The signal screen's save mints
+two visitors on the host: the TARDIS, whose appear and leave are sent (`EventCue` 180, 181) so each client's own copy
+comes and goes with the host's, its own sphere refused; and a Duende on the base toilet (182), made on each client's
+toilet; the first player to see one fades every copy (197, a client's sight asked as `AnomalyAsk` op 10,
+`coop/world/shared_scare_sync`); a joiner gets those that stand. `[V]`
+(`gaps`: one ghost car on every peer, the flesh room's spit refused on both clients, the TARDIS shown and gone and the
+Duende made on both; red `entity_gaps_off`: two cars on each client, no visitor on a client).
+
+The world acts that ran on one machine alone are the host's and shown on every peer (`coop/world/world_relay_sync`).
+The blood skeleton (which the signal screen's save calls), the steppers and the Rozital ship's run and attack are relayed
+triggers: the host's run is sent (`EventCue` 184 to 187) and each client runs its own copy; a client's own run, a stepper
+its level wiring fired or the ship's sphere its player entered, is cancelled and asked of the host (`AnomalyAsk` ops 6
+to 9). The hill roller's rumble (188) sounds on a copy that spawns nothing. A client's sky UFOs no longer jump on their
+own: each host jump is sent as the place before and after (192, 193), and a joiner is sent each UFO's past places and
+where it stands now, so its copies stand where the host's do (`[V]`, `auditleft`: client2 joined after four jumps and
+followed every later one to the host's four places). The green-fire puddle is the host's alone, mirrored by the NPC
+lane and chasing the player nearest its birth; when it catches a client, that client gets a puddle of its own at its
+feet that sinks it (201) and the host's ends (`coop/world/shared_scare_sync`; `[V]`, `shared`: slot 1 caught in 9 s,
+sunk, its goop trip refused). The flickering figure and the major error are rolled by the host alone and made on each
+client (190, 189), flickering for or ending the game of that player as the host's does its own. `[V]` (`open`: the decal, the stepper slot 1 triggered, the
+ship's vanish, the rumble, the puddle and the figure on the clients, slot 1's four UFOs at the host's places after the
+jumps; red `entity_gaps_off`: none, the UFOs apart). A joiner's UFOs start where the host's save capture put them.
+
+The level's own triggers were counted on a running world (79, `partials`): most are the eventer's boxes and their chains,
+the host's. Three walk-in boxes ran their chains on each machine (`trigger_box_fakeGrays`, its props and stepper;
+`trigger_box_arirRun`, its stepper; `trigger_box_N_2`, a moan sound): a client's own copy of each is refused, and the
+host's box, which sees the client's puppet as a player, runs the chain for everyone (`coop/world/event_box_authority`).
+A level sound trigger (`trigger_sound_C`) is relayed as the blood skeleton's is (`EventCue` 194), a client's own run only
+cancelled. Achievements, notifications, the river teleport and the gear gift's box stay each player's own. `[V]`
+(`partials`: slot 1's walk-in of the fake Grays' box refused, the host's `trigger_sound2` run on both clients; red, both
+ran on the client alone).
+
+## The Evil's ending
+
+The refiner's decode of the "evil" signal spawns `theEvil_C` on the host. When its time runs out, its `checkForEvil` asks
+whether any drive, drive box or saved signal still holds "evil"; if one does (or its `force` is set), the run ends: the
+ending's achievement, the meta save, the evil screen, white noise and the CONVERTED game over. In a session the ending is
+every player's and closes no run (`coop/world/evil_ending_sync`): the host's yes tells every client whose world is up to
+play it (`EvilEnding`), a client's own Evil never judges, and each player is revived at the KPP gate after its game over
+and says so (`EvilEndDone`). Once every player has finished (a leaver is no longer waited for), each peer erases the
+evil: the "evil" rows of its drives, drive boxes, racks and saved signals are blanked, as the drive eraser blanks a
+drive, and the Evil is destroyed, so a later evil signal can begin the event again `[V]` (`evil_drill`: the client
+played and finished it, then neither peer held an evil row or an Evil; red `evil_erase_off`, both still did; with
+`evil_three` the erase waited for both clients, the last one third, and none of the three held any evil after).
+
+## Endings run on the host's copy
+
+A run-ending is the player's it caught. Most catchers already end only their own machine's player: the wisps' red
+sphere and timeline (`wisp_bl_C`, `wisp_w_C`) test `GetPlayerPawn(0)`, the Omega's pant is refused on the putting
+player's own copy (`coop/props/prop_act_omega`), and the key-guarded enders (the screaming corpse, bigEat, the Dry
+Throngler, `prop_physgun_s_C`) are no peer's mirror. The unwise Ariral's varg feed is judged by the host alone
+(`coop/props/prop_act_critter`), so its End and QuitGame revived the host whoever threw the varg. The host now notes the
+varg's thrower (the slot driving it, else the client whose throw it carries); a client's ending is refused on the host
+with no revive, its sting kept off the host, and sent to that client (`RunEndDeliver`), which plays the sting and runs
+its own End, revived at the KPP gate (`coop/player/run_end_deliver`). Its ending sprays vargs in a loop only a quit
+ends, and each varg's hit begins it again: the host destroys the Ariral at the ending's first End and the vargs stay
+`[V]` (`unwise_drill`, the throw counted as slot 1's by `VOTVCOOP_UNWISE_FEEDER`: diverted once, the host not revived,
+the Ariral gone, the client revived once; red `run_end_deliver_off`, the host revived); a real throw is found by the
+host itself `[V]` (`unwise_throw`: the client picked up the host's varg and threw it, the host named slot 1).
 
 ## Known limits
 
@@ -224,11 +289,14 @@ knock the frame it starts. The fridge's quiet knock plays its sound alone on a c
 | the float's show | `coop/world/agrav_sync` |
 | the skeleton chair | `coop/world/skele_chair_sync` |
 | the Arirals' reputation | `coop/world/arir_rep_sync`; `coop/dev/week2_drill` (`rep`) |
-| the hunting Ariral's grab and feed | `coop/creatures/arir_feed`, `coop/creatures/creature_hit`, `coop/player/player_damage`; `coop/dev/entity_probe` (mode `feed`) |
+| the hunting Ariral's grab and feed | `coop/creatures/follower_host`, `coop/creatures/creature_hit`, `coop/player/player_damage`; `coop/dev/entity_probe` (mode `feed`) |
 | the drills | `coop/dev/entity_probe` (`fridge`, `bombbox`, `sndpath`, `skelechair`), `coop/dev/week3_drill` (`lantern`) |
 | the Easter zone and the ominous bunny | `coop/world/easter_sync`, `coop/world/prank_sync`, `coop/world/spawn_authority`, `coop/creatures/npc_world_enum`; `coop/dev/entity_probe` (`easter`) |
 | the salt pile, the oil stains, the jumping alien | `coop/world/prank_sync`, `coop/creatures/npc_world_enum`, `coop/world/spawn_authority`; `coop/dev/entity_probe` (`pranks`) |
+| the Cookier | `coop/world/cookier_sync`; `coop/dev/cookier_drill` |
 | the church and the fires | `coop/world/prank_sync`, `coop/world/spawn_authority`, `coop/creatures/npc_world_enum`; `coop/dev/entity_probe` (`church`) |
+| the blood skeleton, the steppers, the Rozital ship, the hill roller's rumble, the sky UFOs, the puddle, the easter eggs | `coop/world/world_relay_sync`, `coop/world/spawn_authority`; `coop/dev/entity_probe` (`open`) |
+| the flesh room, the ghost car, the TARDIS, the toilet Duende | `coop/world/screen_visit_sync`, `coop/world/spawn_authority`; `coop/dev/entity_probe` (`gaps`), `coop/dev/screen_visit_drill` |
 | the world's movers, the falling sky | `coop/world/prank_sync`, `coop/world/spawn_authority`; `coop/dev/entity_probe` (`apparitions`) |
 
 ## The Arirals' reputation

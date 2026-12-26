@@ -1,11 +1,11 @@
 // coop/element/npc.h -- the Npc Element subclass. Host-spawn, host-destroy, no per-frame
 // ownership transfer.
 //
-// `coop::npc_sync` owns the lifecycle through three seams: an interceptor on
-// UGameplayStatics::BeginDeferredActorSpawnFromClass (the host branch allocates an Npc for an allowlisted
-// class and broadcasts EntitySpawn; the client branch skips the original, leaving only the mirror),
-// a POST observer on the same UFunction (binds the AActor* and records actor->eid), and a PRE
-// observer on K2_DestroyActor (destroys the Npc, broadcasts EntityDestroy).
+// The lifecycle has three seams: `coop::npc_world_enum` enrols each creature's birth on the host (a
+// catch on UGameplayStatics::BeginDeferredActorSpawnFromClass, drained a tick later: allocate, bind,
+// broadcast EntitySpawn), `coop::shared_births` refuses a guest's own births on the same function,
+// and `coop::npc_sync`'s PRE observer on K2_DestroyActor destroys the Npc and broadcasts
+// EntityDestroy.
 
 // The CLIENT mirror interpolates a SUBSET of RemotePlayer's pose (pos + yaw + speed + stateBits; no
 // pitch/headYawDelta/vitals/ragdoll/mesh-offset): each EntityPose entry calls SetTargetNpcPose
@@ -38,12 +38,24 @@ public:
     // CLIENT mirror: every frame -- advance the interp, and push the pose to the engine when it
     // differs from what was last written there. No-op until a pose arrives + the actor is live.
     // Game thread only.
-    void Tick();
+    // `apply` false: the interpolation advances and the change waits for a frame that applies it (a far copy's drive is
+    // thinned, npc_mirror).
+    void Tick(bool apply = true);
+    // The newest pose's position (where the copy is heading), for that distance.
+    const ue_wrap::FVector& TargetPosition() const { return targetPos_; }
 
-    // Wisp mirror: the wisp_C fade-in fires at a tick-driven landing edge a CMC-parked mirror can
-    // never compute (CurrentFloor stays stale) -- the pose drive replays it
-    // (ue_wrap::wisp::DriveWispLanding) once the streamed pose reads grounded. Armed by npc_mirror
-    // at materialization for exactly class wisp_C.
+    // CLIENT mirror: the place this copy is shown at, as its drive last advanced it. False before its first pose. Game
+    // thread only.
+    bool TryGetShownPosition(ue_wrap::FVector& out) const {
+        if (!hasPose_) return false;
+        out = curPos_;
+        return true;
+    }
+
+    // Wisp mirror: a swarm or coloured wisp's fade-in fires at a tick-driven landing edge a CMC-parked
+    // mirror can never compute (CurrentFloor stays stale) -- the pose drive replays it
+    // (ue_wrap::wisp::DriveWispLanding) once the streamed pose reads grounded. Armed by the mirror's
+    // install for the wisp rows of coop/creatures/npc_mirror_families.
     void MarkWispMirror() { isWispMirror_ = true; }
 
     // Floor mirror: a class whose own tick reads CharacterMovement's CurrentFloor (the deer's body lean) keeps that tick on
@@ -54,7 +66,7 @@ public:
 
 private:
     void AdvanceInterp();   // advance the open window to now (mirrors RemotePlayer::AdvanceInterp)
-    bool ApplyToEngine();   // SetActorLocation + SetActorRotation + DriveCharacterMovement; false if a transform write failed
+    bool ApplyToEngine();   // the place and turn + DriveCharacterMovement; false if a transform write failed
     void RefreshFloor(void* actor);  // a floor mirror: the engine's floor at curPos_, when the mirror has moved enough
 
     // Receiver-side interpolation state (game thread only; the engine path is single-threaded).
@@ -67,7 +79,7 @@ private:
     ue_wrap::FVector errorPos_{};            // cached (target - cur) at packet arrival; applied dAlpha/frame
     float            errorYaw_       = 0.f;
     float            curBodyYaw_     = 0.f;   // interpolated VISIBLE-body (ACharacter::Mesh) world yaw
-    float            targetBodyYaw_  = 0.f;   //   (driven onto the mirror mesh each frame after SetActorRotation)
+    float            targetBodyYaw_  = 0.f;   //   (driven onto the mirror mesh each frame after the actor's own turn)
     float            errorBodyYaw_   = 0.f;   //   cached (target-cur) at packet; applied dAlpha/frame (shortest-arc)
     coop::LerpWindow window_;                // shared interp timing (same one RemotePlayer owns)
     ue_wrap::FVector curLookAt_{};           // streamed kerfur head-look WORLD target (NOT interpolated --

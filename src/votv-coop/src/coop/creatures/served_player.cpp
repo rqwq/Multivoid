@@ -8,22 +8,23 @@
 
 #include "ue_wrap/actors/ambient_creature.h"
 #include "ue_wrap/actors/kerfur.h"
-#include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/sdk_profile.h"
 #include "ue_wrap/core/ufunction_hook.h"
+#include "ue_wrap/engine/engine.h"
 #include "ue_wrap/facts/function_row.h"
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <unordered_map>
 
 namespace coop::served_player {
 namespace {
 
-namespace GT = ue_wrap::game_thread;
+namespace E  = ue_wrap::engine;
 namespace K  = ue_wrap::kerfur;
 namespace P  = ue_wrap::profile;
 namespace R  = ue_wrap::reflection;
@@ -42,6 +43,7 @@ struct Rec {
     int32_t idx;
     uint8_t slot;
     uint8_t seams;
+    ue_wrap::FVector anchor{};  // a nearest record's point (slot kNearestSlot)
 };
 std::unordered_map<void*, Rec> g_records;
 unsigned long long g_answered = 0;
@@ -76,6 +78,25 @@ void* PawnOf(uint8_t slot) {
     return (rp && rp->valid() && rp->HasPose()) ? rp->GetActor() : nullptr;
 }
 
+float Dist2(void* a, const ue_wrap::FVector& p) {
+    ue_wrap::FVector q{};
+    if (!a || !E::TryGetActorLocation(a, q)) return std::numeric_limits<float>::max();
+    return (p.X - q.X) * (p.X - q.X) + (p.Y - q.Y) * (p.Y - q.Y) + (p.Z - q.Z) * (p.Z - q.Z);
+}
+
+// A nearest record's answer, picked at the read: the posed client puppet nearer `at` than the host's own body, or
+// null when the host's is the nearest (the read then stays as written).
+void* NearestPawn(const ue_wrap::FVector& at) {
+    float best = Dist2(coop::players::Registry::Get().Local(), at);
+    void* pawn = nullptr;
+    for (int slot = 1; slot < static_cast<int>(coop::players::kMaxPeers); ++slot) {
+        void* p = PawnOf(static_cast<uint8_t>(slot));
+        const float d = Dist2(p, at);
+        if (p && d < best) { best = d; pawn = p; }
+    }
+    return pawn;
+}
+
 // Whether `robot` is served through `seam`; `pawn` is its client's body, null while that body is absent (a
 // puppet respawning, not yet posed). Drops a dead robot's record.
 bool Served(void* robot, uint8_t seam, void*& pawn) {
@@ -86,14 +107,14 @@ bool Served(void* robot, uint8_t seam, void*& pawn) {
         g_records.erase(it);
         return false;
     }
-    pawn = PawnOf(it->second.slot);
+    pawn = it->second.slot == kNearestSlot ? NearestPawn(it->second.anchor) : PawnOf(it->second.slot);
     return true;
 }
 
 // An absent body leaves the read as written: the Blueprint reads through what these return, and a null
 // would fault its next read.
 void AnswerNative(void* source, uint8_t seam) {
-    if (!source || !GT::IsGameThread()) return;
+    if (!source) return;
     void* pawn = nullptr;
     if (!Served(source, seam, pawn) || !pawn) return;
     if (void* r = UH::CurrentResult()) {
@@ -119,7 +140,9 @@ NativeSeam g_gcm{&kRowGetPlayerCameraManager, kPlayerCamera, &OnCameraPost};
 // the client's body is absent, which takes the insert's own refusal rather than the host's hand. A walking
 // mannequin reads it for one flag with no test of its own, so it keeps the host's while that body is absent; so does
 // the Grays' controller, whose one read is the body its Despawn knocks down (coop/creatures/gray_sync), and so does Krampus,
-// whose reads are the player its attack radius stabs and the line to it (coop/creatures/hunt_target).
+// whose reads are the player its attack radius stabs and the line to it (coop/creatures/hunt_target), and so does a Rufus, whose
+// reads are the player its grab holds, pulls and hurts and whose `dead` ends the grab (hunt_target), and so does the angry
+// flesh, whose read is the player its kill punches (coop/creatures/erie_hunt_sync).
 sg::Verdict OnMainPlayerPre(const sg::Call& c) {
     if (g_records.empty() || !c.callerObject) return sg::Verdict::Run;
     void* pawn = nullptr;
@@ -133,7 +156,8 @@ sg::Verdict OnMainPlayerPre(const sg::Call& c) {
     uint8_t* out = sOutOff >= 0 ? sg::OutParamPtr(c, sOutOff) : nullptr;
     if (!out) return sg::Verdict::Run;
     if (ue_wrap::ambient_creature::IsWalker(c.callerObject) || R::ClassNameOf(c.callerObject) == L"grayEventController_C" ||
-        R::ClassNameOf(c.callerObject) == L"npc_krampus_C") {
+        R::ClassNameOf(c.callerObject) == L"npc_krampus_C" || R::ClassNameOf(c.callerObject) == L"rufus_C" ||
+        R::ClassNameOf(c.callerObject) == L"npc_angryErieFlesh_C") {
         if (!pawn) return sg::Verdict::Run;
     } else if (!K::IsInsertPlayerRead(c.callerFunction, c.callerLocals, out)) {
         return sg::Verdict::Run;
@@ -143,9 +167,15 @@ sg::Verdict OnMainPlayerPre(const sg::Call& c) {
     return sg::Verdict::Cancel;
 }
 
+bool MainLive() { return sg::NameWatchLive(kRowGetMainPlayer, kTagMainPlayer); }
+
+// Refused for good: the gate took no watch, or took it and a class judged later lacks the function. Read where
+// it is used, never a copy taken at install.
+bool MainDead() { return g_mainRefused || (g_mainWatched && !MainLive()); }
+
 uint8_t RefusedSeams() {
     return static_cast<uint8_t>((g_gpc.refused ? kPlayerCharacter : 0) | (g_gpp.refused ? kPlayerPawn : 0) |
-                                (g_mainRefused ? kMainPlayer : 0) | (g_gcm.refused ? kPlayerCamera : 0));
+                                (MainDead() ? kMainPlayer : 0) | (g_gcm.refused ? kPlayerCamera : 0));
 }
 
 // A robot one of whose seams will not answer serves no one: answered through some reads and not others, it
@@ -164,10 +194,8 @@ void RefuseMain(const char* why) {
     DropRecordsNeeding(kMainPlayer);
 }
 
-bool MainLive() { return sg::NameWatchLive(kRowGetMainPlayer, kTagMainPlayer); }
-
-// Register the watch and resolve its names now, a game-thread engine call; until it settles, asked again on
-// the next call. UpdateArm retires it once no record needs it.
+// Register the watch, live at the call, asked again on the next call while the gate refuses it. UpdateArm retires
+// it once no record needs it.
 void PrimeMain() {
     if (g_mainPrimed || g_mainRefused) return;
     if (!g_mainWatched &&
@@ -175,14 +203,8 @@ void PrimeMain() {
         RefuseMain("its watch was refused");
         return;
     }
-    sg::ResolvePendingNames();
-    if (MainLive()) {
-        g_mainPrimed = true;
-        UE_LOGI("served_player: the disc insert's getMainPlayer watch resolved -- enabled while an Omega serves a "
-                "client");
-    } else if (sg::NameWatchSettled(kRowGetMainPlayer, kTagMainPlayer)) {
-        RefuseMain("its watch died at the name resolve");
-    }
+    g_mainPrimed = true;
+    UE_LOGI("served_player: the disc insert's getMainPlayer watch is registered -- enabled while an Omega serves a client");
 }
 
 void InstallSeam(NativeSeam& seam) {
@@ -212,6 +234,9 @@ uint8_t WantedSeams() {
 
 // Each seam follows the records that need it: armed, or watched, while one lives.
 void UpdateArm() {
+    // A class judged to lack getMainPlayer after the registration kills the watch with no callback to us: read here, on
+    // every serve and every tick while a watch stands, so the records it was for drop as a refused registration drops them.
+    if (g_mainWatched && !g_mainRefused && !MainLive()) RefuseMain("judged dead after registration");
     if (g_mainPrimed) {
         const bool need = (WantedSeams() & kMainPlayer) != 0;
         if (need && !g_mainWatched) {
@@ -247,14 +272,14 @@ bool SeamsReady(uint8_t seams) {
     if ((seams & kPlayerCharacter) && !g_gpc.installed) return false;
     if ((seams & kPlayerPawn) && !g_gpp.installed) return false;
     if ((seams & kPlayerCamera) && !g_gcm.installed) return false;
-    if ((seams & kMainPlayer) && (!g_mainPrimed || g_mainRefused)) return false;
+    if ((seams & kMainPlayer) && (!g_mainPrimed || MainDead())) return false;
     return true;
 }
 
 bool SeamsRefused(uint8_t seams) { return (seams & RefusedSeams()) != 0; }
 
 bool Serve(void* robot, uint8_t slot, uint8_t seams) {
-    if (!robot || !OnHost()) return false;
+    if (!robot || !OnHost() || slot == kNearestSlot) return false;  // a nearest record is ServeNearest's, with its point
     if (slot == coop::players::kPeerIdHost || !SeamsReady(seams)) {
         Unserve(robot);
         return false;
@@ -264,9 +289,22 @@ bool Serve(void* robot, uint8_t slot, uint8_t seams) {
     return g_records.count(robot) != 0;  // a watch refused here drops the record it was for
 }
 
+bool ServeNearest(void* robot, const ue_wrap::FVector& anchor, uint8_t seams) {
+    if (!robot || !OnHost()) return false;
+    if (!SeamsReady(seams)) {
+        Unserve(robot);
+        return false;
+    }
+    g_records[robot] = Rec{R::InternalIndexOf(robot), kNearestSlot, seams, anchor};
+    UpdateArm();
+    return g_records.count(robot) != 0;
+}
+
 void Unserve(void* robot) {
     if (g_records.erase(robot)) UpdateArm();
 }
+
+unsigned long long Answered() { return g_answered; }
 
 uint8_t ServedSlot(void* robot) {
     auto it = g_records.find(robot);
@@ -293,6 +331,7 @@ void OnPeerLeft(uint8_t slot) {
 }
 
 unsigned long long DevCameraAnswers() { return g_answeredCamera; }
+unsigned long long DevAnswers() { return g_answered; }
 
 void OnDisconnect() {
     if (g_answered)

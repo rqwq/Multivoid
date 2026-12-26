@@ -60,8 +60,7 @@ constexpr size_t   kMaxTagChars = coop::net::kPropNametagMaxChars;
 constexpr uint8_t  kAuthorHost  = 0;
 
 std::atomic<coop::net::Session*> g_session{nullptr};
-bool g_watchRegistered = false;
-bool g_watchSettled = false;
+bool g_watchTried = false;  // the one attempt at the watch, made at Install
 
 // CLIENT: the request in flight -- the prop's key and the item in hand the host's answer spends. Released by the host's
 // tag for it (OnPublish), its refusal (OnRefused) or the session's end: every request the host reads is answered.
@@ -323,7 +322,7 @@ sg::Verdict OnUsePre(const sg::Call& c) {
     g_pending.key = key;
     g_pending.item.Set(c.object);
     ++g_asked;
-    UE_LOGI("prop_nametag: this client tagged prop '%ls' '%ls' -- asked of the host", key.c_str(), tag.c_str());
+    UE_LOGI("prop_nametag: this client tagged prop '%ls' '%s' -- asked of the host", key.c_str(), ue_wrap::log::Text(tag).c_str());
     return sg::Verdict::Cancel;
 }
 
@@ -349,7 +348,7 @@ void OnUsePost(const sg::Call& c) {
     }
     Publish(*s, key, kAuthorHost, tag);
     ++g_hostPublished;
-    UE_LOGI("prop_nametag: the host player tagged prop '%ls' '%ls' -- the clients are told", key.c_str(), tag.c_str());
+    UE_LOGI("prop_nametag: the host player tagged prop '%ls' '%s' -- the clients are told", key.c_str(), ue_wrap::log::Text(tag).c_str());
 }
 
 // HOST: a request the host will not grant is answered to its sender alone, with the reason, which releases that
@@ -401,7 +400,7 @@ void Judge(coop::net::Session& s, const std::wstring& key, const std::wstring& t
     if (!NT::ApplyPropNametag(prop, tag)) { Refuse(s, slot, key, coop::net::kPropNametagNotTaken); return; }
     ++g_applied;
     Publish(s, key, slot, tag);
-    UE_LOGI("prop_nametag: HOST tagged prop '%ls' '%ls' for slot %u (%llu for clients)", key.c_str(), tag.c_str(),
+    UE_LOGI("prop_nametag: HOST tagged prop '%ls' '%s' for slot %u (%llu for clients)", key.c_str(), ue_wrap::log::Text(tag).c_str(),
             static_cast<unsigned>(slot), static_cast<unsigned long long>(g_applied));
 }
 
@@ -445,17 +444,17 @@ void OnPublish(const std::wstring& key, const std::wstring& tag, uint8_t author)
         if (g_unbound.size() < kMaxUnbound || g_unbound.count(key)) {
             g_unbound[key] = tag;
             g_unboundVersion = kWalkNext;
-            UE_LOGI("prop_nametag: the host's tag '%ls' for prop '%ls' waits -- no copy of it here yet (%zu waiting)",
-                    tag.c_str(), key.c_str(), g_unbound.size());
+            UE_LOGI("prop_nametag: the host's tag '%s' for prop '%ls' waits -- no copy of it here yet (%zu waiting)",
+                    ue_wrap::log::Text(tag).c_str(), key.c_str(), g_unbound.size());
         } else {
-            UE_LOGW("prop_nametag: the host's tag '%ls' for prop '%ls' is dropped -- no copy of it here and %zu tags "
-                    "already wait", tag.c_str(), key.c_str(), kMaxUnbound);
+            UE_LOGW("prop_nametag: the host's tag '%s' for prop '%ls' is dropped -- no copy of it here and %zu tags "
+                    "already wait", ue_wrap::log::Text(tag).c_str(), key.c_str(), kMaxUnbound);
         }
     } else {
         g_unbound.erase(key);   // a newer word for a prop that is here: an older wait must not land over it
         if (!NT::ApplyPropNametag(prop, tag))
-            UE_LOGW("prop_nametag: the host's tag '%ls' for prop '%ls' did not apply here (the copy did not take it)",
-                    tag.c_str(), key.c_str());
+            UE_LOGW("prop_nametag: the host's tag '%s' for prop '%ls' did not apply here (the copy did not take it)",
+                    ue_wrap::log::Text(tag).c_str(), key.c_str());
     }
     if (author != coop::players::Registry::Get().LocalPeerId() || g_pending.key != key) return;
     // The item is this client's own, in an inventory the host cannot see, so it is spent here, by the client whose
@@ -530,11 +529,11 @@ void RetryUnbound() {
         void* prop = coop::prop_key_index::Find(it->first);
         if (!prop) { ++it; continue; }
         if (NT::ApplyPropNametag(prop, it->second))
-            UE_LOGI("prop_nametag: prop '%ls' is here now -- the host's tag '%ls' applied", it->first.c_str(),
-                    it->second.c_str());
+            UE_LOGI("prop_nametag: prop '%ls' is here now -- the host's tag '%s' applied", it->first.c_str(),
+                    ue_wrap::log::Text(it->second).c_str());
         else
-            UE_LOGW("prop_nametag: prop '%ls' is here now but did not take the host's tag '%ls'", it->first.c_str(),
-                    it->second.c_str());
+            UE_LOGW("prop_nametag: prop '%ls' is here now but did not take the host's tag '%s'", it->first.c_str(),
+                    ue_wrap::log::Text(it->second).c_str());
         it = g_unbound.erase(it);
     }
 }
@@ -598,6 +597,16 @@ void PruneTagged() {
 void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
     coop::hand_item::SubscribeHandApplied(&OnHandApplied);
+    if (g_watchTried) return;
+    g_watchTried = true;
+    if (!sg::WatchName(kRowHandUse, kTag, &OnUsePre, &OnUsePost))
+        UE_LOGE("prop_nametag: the gate took no watch on %ls -- a tag stays on the screen that applied it",
+                kRowHandUse.Name());
+    else if (sg::NameWatchLive(kRowHandUse, kTag))
+        UE_LOGI("prop_nametag: the watch on %ls is registered", kRowHandUse.Name());
+    else
+        UE_LOGE("prop_nametag: the watch on %ls is dead -- a tag stays on the screen that applied it",
+                kRowHandUse.Name());
 }
 
 void Tick() {
@@ -605,24 +614,6 @@ void Tick() {
     RetryUnbound();
     RetryJoinTags();
     PruneTagged();
-    if (g_watchSettled) return;
-    if (!g_watchRegistered) {
-        g_watchRegistered = sg::WatchName(kRowHandUse, kTag, &OnUsePre, &OnUsePost);
-        if (!g_watchRegistered) {
-            g_watchSettled = true;
-            UE_LOGE("prop_nametag: the gate took no watch on %ls -- a tag stays on the screen that applied it",
-                    kRowHandUse.Name());
-            return;
-        }
-    }
-    sg::ResolvePendingNames();
-    if (!sg::NameWatchSettled(kRowHandUse, kTag)) return;
-    g_watchSettled = true;
-    if (sg::NameWatchLive(kRowHandUse, kTag))
-        UE_LOGI("prop_nametag: the watch on %ls is live", kRowHandUse.Name());
-    else
-        UE_LOGE("prop_nametag: the watch on %ls settled dead -- a tag stays on the screen that applied it",
-                kRowHandUse.Name());
 }
 
 void OnChunk(coop::net::Session& session, const coop::net::BlobChunkPayload& chunk, int senderPeerSlot) {

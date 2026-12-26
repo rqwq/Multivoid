@@ -15,16 +15,13 @@ namespace ue_wrap { class ParamFrame; }
 
 namespace ue_wrap::engine {
 
-bool ReleaseMainPlayerGrabIfHolding(void* localPlayer, void* actor);
+// A mainPlayer_C, a puppet's included, lets go of `actor` as the game does it, with no throw: the handle, the heavy
+// constraints and the pawn's own state of the hold. True when it held it and no longer does. Game thread.
+bool ReleaseMainPlayerGrabIfHolding(void* player, void* actor);
 
 // True iff `localPlayer`'s grabbing_actor slot holds `actor`; no mutation. A held prop is skipped
 // by the physics reconcile: forcing SimulatePhysics off mid-hold breaks the grab. Game thread.
 bool IsMainPlayerGrabbing(void* localPlayer, void* actor);
-
-// Eager-resolve the PHC.ReleaseComponent cache once the PhysicsHandleComponent class is loaded, so
-// the first cross-peer PropDestroy does not fall through to the warn-and-clear fallback.
-// Idempotent. Game thread.
-bool WarmupPhcReleaseCache();
 
 // UPhysicsHandleComponent::GrabbedComponent at the fixed offset sdk_profile.h names; nullptr if
 // `phc` is null or dead or the slot is empty. Game thread.
@@ -48,9 +45,6 @@ bool ReadMainPlayerCameraLocation(void* mainPlayer, FVector& out);
 // held item's own from its list_weapons row (a mop, a lamp, a breather reach further). False on a dead
 // pawn or an unresolved field. Game thread.
 bool ReadMainPlayerArmLength(void* mainPlayer, float& out);
-
-// Run pickupObject with its checked use trace on a puppet whose look-at tick is disabled.
-bool CallMainPlayerPickupFromUseTrace(void* puppet, ParamFrame& pickup);
 
 // The AmainPlayer_C grab-state properties, read in one dispatch: grabbingActor and holdingActor
 // cover the two carry paths (the physics handle vs the chipPile/clump carry). False on a null or
@@ -300,12 +294,7 @@ bool SetMainPlayerAutoRagdollGetup(void* mainPlayer, bool on);
 // Possessed players only.
 bool ForceMainPlayerWakeup(void* mainPlayer);
 
-// AmainPlayer_C::canRagdoll, ragdollMode()'s precondition: false early-outs every ragdoll cause.
-// The Killer Wisp false-grab window forces it false on the host, since an HP pin cannot stop a
-// ragdoll death. Resolved by property name, then a masked write. Game thread.
-bool SetMainPlayerCanRagdoll(void* mainPlayer, bool allowed);
-
-// Read the same bool back, so a test can assert the gate took.
+// AmainPlayer_C::canRagdoll, ragdollMode()'s precondition: false early-outs every ragdoll cause. Game thread.
 bool ReadMainPlayerCanRagdoll(void* mainPlayer, bool& allowed);
 
 // AmainPlayer_C::"Add Player Damage" on a possessed pawn: it runs through that pawn's armour BP and

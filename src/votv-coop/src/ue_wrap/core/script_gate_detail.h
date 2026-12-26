@@ -1,6 +1,6 @@
 // ue_wrap/core/script_gate_detail.h -- PRIVATE seam between the two script_gate translation units:
 // script_gate.cpp (the loop's detour, exact watches, the holds) and script_gate_names.cpp (name watches
-// and their resolve). Not public API.
+// and their registration). Not public API.
 
 #pragma once
 
@@ -19,13 +19,13 @@ namespace R = ue_wrap::reflection;
 // Fixed open-addressing tables, never rehashed and never freed: a slot's key is published last
 // with release, so the loop's reader sees an empty slot or a whole entry, and a retired watch
 // only clears its enabled flag, leaving the probe chain intact. Two key spaces, two tables: an
-// exact watch keys on the UFunction pointer, a name watch on the FName's two indices (its
-// unresolved placeholder holds a second slot). What fills a table is its KEYED slots, retired
-// ones included, so the cap counts those: at most 3/8 of a table, the load at which a miss
-// probes under two slots. A name watch, class-scoped or not, holds two keyed slots, so the name table
-// takes 1536 name watches. A two-peer smoke on 0.9.0n held 163-166 per peer (the measurement the
-// 11-bit table was sized on) and the 0.10.0 port's held 374-378; the prop lanes' declared rows filled a
-// client's 12-bit name table on 0.9.0n (a beehive branch's watches came up dead), so 13 bits.
+// exact watch keys on the UFunction pointer, a name watch on the FName's two indices. What fills a
+// table is its KEYED slots, retired ones included, so the cap counts those: at most 3/8 of a table,
+// the load at which a miss probes under two slots. A name watch, class-scoped or not, holds ONE keyed
+// slot, taken when it registers, so 13 bits take 3072 name watches. A two-peer smoke on 0.9.0n
+// held 163-166 per peer (the measurement the 11-bit table was sized on) and the 0.10.0 port's held
+// 374-378; a client of the rig save stood 8 watches under the 12-bit table's 768 limit (when a name
+// watch still held two slots), so 13 bits leave room for the lanes to come.
 constexpr int kSlotBits = 13;
 constexpr int kSlots = 1 << kSlotBits;
 constexpr int kMaxKeyed = kSlots * 3 / 8;
@@ -38,20 +38,38 @@ struct Entry {
     PostFn post = nullptr;
     const wchar_t* name = nullptr;   // a name watch's registered literal; null for an exact one
     const wchar_t* className = nullptr;  // a class-scoped name watch's class literal, else null
-    std::uint64_t classKey = 0;       // that class's FName key once resolved; 0 matches any owner
-    std::atomic<bool> resolved{true}; // a name watch is inert until its FName is known
-    std::atomic<bool> dead{false};    // a name watch that can never fire: a full table, or its class has no such body
-    std::atomic<bool> unjudged{false};  // a class-scoped watch whose class was not loaded when it resolved
+    std::uint64_t classKey = 0;       // that class's FName key; 0 matches any owner
 };
+
+// A name watch as its caller registered it, kept in a list beside the tables. A registration mints the
+// watch's names and gives it its keyed entry at once, so a record is Live from its publication; the
+// questions a caller asks of the gate (is this watch live) find the record through the bucket index, never
+// the table. Append-only under g_regMutex, the count published last with release: a record is never
+// moved or freed, so a reader walks [0, count) with acquire and needs no lock. The literals and callbacks
+// are immutable once published; `next` is set before the record is published into its bucket.
+enum class NameState : int { Live, Dead };   // Dead: its names did not mint, or its class has no such body
+struct NameWatch {
+    const wchar_t* name = nullptr;
+    const wchar_t* className = nullptr;
+    int tag = 0;
+    PreFn pre = nullptr;
+    PostFn post = nullptr;
+    std::uint32_t hash = 0;      // of (name, className, tag): the bucket index's key
+    int next = -1;               // the next record of the same bucket, a list index
+    std::atomic<bool> enabled{false};
+    std::atomic<int> state{static_cast<int>(NameState::Live)};
+    std::atomic<int> slot{-1};   // the index in g_nameTable; -1 for a record that never took an entry
+    std::atomic<bool> judged{false};   // a class-scoped watch whose class has been asked once
+};
+
 extern Entry g_fnTable[kSlots];
 extern Entry g_nameTable[kSlots];
+extern NameWatch g_nameList[kMaxKeyed];
+extern std::atomic<int> g_nameListCount;
 extern std::atomic<int> g_fnWatches;      // enabled exact watches
-extern std::atomic<int> g_nameWatches;    // enabled name watches, placeholders included
-extern std::atomic<int> g_namesPending;
-extern std::atomic<int> g_unjudged;       // class-scoped watches waiting for their class to load
-extern std::uint64_t g_judgedAtClassSet; // the class set's number at the last judging pass; game thread
-extern int g_fnKeyed;                    // keyed slots, under the registration mutex
-extern int g_nameKeyed;
+extern std::atomic<int> g_nameWatches;    // enabled name watches
+extern std::atomic<int> g_fnKeyed;       // keyed slots, written under the registration mutex
+extern std::atomic<int> g_nameKeyed;
 extern std::mutex g_regMutex;   // registration only; never on the call path
 
 inline std::uint64_t HashKey(std::uint64_t key) {
@@ -85,9 +103,9 @@ template <class T> inline T Read(const void* base, size_t off) {
     T v; std::memcpy(&v, reinterpret_cast<const std::uint8_t*>(base) + off, sizeof(T)); return v;
 }
 
-bool Register(Entry* table, std::atomic<int>& count, int& keyed, std::uint64_t key, int tag, PreFn pre,
-              PostFn post, const wchar_t* name, const wchar_t* className, std::uint64_t classKey, bool resolved,
-              bool enabled = true, bool unjudged = false);
+bool Register(Entry* table, std::atomic<int>& count, std::atomic<int>& keyed, std::uint64_t key, int tag, PreFn pre,
+              PostFn post, const wchar_t* name, const wchar_t* className, std::uint64_t classKey,
+              bool enabled = true, int* slotOut = nullptr);
 bool Retire(Entry* table, std::atomic<int>& count, std::uint64_t key, int tag, PreFn pre, PostFn post,
             const wchar_t* name);
 bool RefusedUninstalled(const char* what);

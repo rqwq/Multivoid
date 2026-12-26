@@ -178,7 +178,7 @@ void PrintLine() {
     if (!DNC::ReadTimeZ(h, m, day)) day = -1;
 
     std::vector<void*> servers;
-    SB::ReadServers(servers);
+    SB::ReadServerList(servers);
     int dead = 0, nulls = 0;
     for (void* s : servers) {
         if (!s) ++nulls;
@@ -220,7 +220,6 @@ void Tick() {
     if (!IsEnabled()) return;
     if (!ue_wrap::game_thread::IsGameThread()) return;
     EnsureWatches();
-    if (g_registered) SG::ResolvePendingNames();
     const auto now = Clock::now();
     if (now < g_nextLine) return;
     if (!ue_wrap::world_singleton::Gamemode()) return;  // no world yet: the first line waits for one

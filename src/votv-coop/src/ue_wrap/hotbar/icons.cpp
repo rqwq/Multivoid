@@ -48,9 +48,8 @@ void*   g_refreshFn    = nullptr;
 
 bool Resolve() {
     if (g_off.ok) return true;
-    // Throttled here rather than at each call site: every lookup below is a GUObjectArray walk,
-    // and until the world's classes are loaded they all fail -- which, at the readers' 8 Hz, is a
-    // per-frame full-array scan for the whole time the main menu is up.
+    // Throttled here rather than at each call site: until the world's classes are loaded the lookups
+    // below fail, and the readers would ask again at their 8 Hz for as long as the main menu is up.
     static std::chrono::steady_clock::time_point s_lastTry{};
     const auto now = std::chrono::steady_clock::now();
     if (s_lastTry != std::chrono::steady_clock::time_point{} &&
@@ -178,6 +177,23 @@ bool Rebuild(const State& s) {
     if (!g_off.ok || !g_refreshFn || !s.ui || !R::IsLive(s.ui)) return false;
     ue_wrap::ParamFrame f(g_refreshFn);
     return f.valid() && ue_wrap::Call(s.ui, f);
+}
+
+void* IconTexture(const std::wstring& name) {
+    if (!Resolve()) return nullptr;
+    void* const gm = world_singleton::Gamemode();
+    void* const gi = world_singleton::GameInstance();
+    if (!gm || !gi) return nullptr;
+    void* const renderer = *reinterpret_cast<void* const*>(static_cast<uint8_t*>(gm) + g_off.propRenderer);
+    if (!renderer || !R::IsLive(renderer)) return nullptr;
+    const SR::Arr names = ArrayAt(renderer, g_off.iconNames);
+    const SR::Arr texs = ArrayAt(gi, g_off.texsGameInst);
+    for (int i = 0; i < names.num && i < texs.num; ++i) {
+        if (!R::NameEquals(reinterpret_cast<const R::FName*>(names.data)[i], name.c_str())) continue;
+        void* const texture = reinterpret_cast<void* const*>(texs.data)[i];
+        return texture && R::IsLive(texture) ? texture : nullptr;
+    }
+    return nullptr;
 }
 
 }  // namespace ue_wrap::hotbar

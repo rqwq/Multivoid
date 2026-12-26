@@ -25,11 +25,21 @@
 #include "coop/world/sirenpost_sync.h"
 #include "coop/world/vent_crawler_sync.h"
 #include "coop/world/arir_rep_sync.h"
-#include "coop/creatures/arir_feed.h"
 #include "coop/world/arir_ship_sync.h"
 #include "coop/creatures/scout_target.h"
 #include "coop/world/hole_sync.h"
 #include "coop/creatures/firetank_sync.h"
+#include "coop/creatures/wisp_zap_sync.h"
+#include "coop/world/alien_dropper_sync.h"
+#include "coop/world/flesh_rain_sync.h"
+#include "coop/world/madness_sync.h"
+#include "coop/creatures/erie_hunt_sync.h"
+#include "coop/creatures/nisse_sync.h"
+#include "coop/creatures/murderfur_sync.h"
+#include "coop/world/screen_visit_sync.h"
+#include "coop/world/world_relay_sync.h"
+#include "coop/world/shared_scare_sync.h"
+#include "coop/world/boar_war_sync.h"
 #include "coop/creatures/gray_sync.h"
 #include "coop/props/prop_act_self.h"
 #include "coop/interactables/serverbox_sync.h"
@@ -38,6 +48,7 @@
 #include "coop/world/prank_sync.h"
 #include "coop/world/wanderer_sync.h"
 #include "coop/world/fridge_knock_sync.h"
+#include "coop/world/screen_visit_sync.h"
 #include "coop/world/skele_chair_sync.h"
 #include "coop/props/craft_sync.h"
 #include "coop/props/prop_act_self.h"
@@ -119,8 +130,7 @@ float g_lastReplay[3] = {};
 // The host's watch on runEvent, registered once per process.
 constexpr int kTagEventCue = 0x45564355;  // 'EVCU'
 UE_FACT_FN(kRowRunEvent, "event_cue_sync", nullptr, L"runEvent", AnyClass);
-bool g_watchInstalled = false;
-bool g_watchLive = false;
+bool g_watchTried = false;
 void* g_runEventFn = nullptr;     // trigger_eventer_C::runEvent, the one function of that name
 int32_t g_offEventParam = -1;
 
@@ -185,15 +195,13 @@ void Send(coop::net::Session& s, int slot, int cueId, const ue_wrap::FVector& lo
     g_sent.fetch_add(1, std::memory_order_relaxed);
 }
 
-// A born cue's template is matched by its name: the pointer lookup (CueTemplate) walks the object array
-// on a miss, and every component born would ask. False until the string library resolves.
-bool BornNamesReady() {
-    if (g_cueNamesResolved) return true;
-    if (!ue_wrap::fname_utils::Resolved()) return false;
+// A born cue's template is matched by its name: the pointer lookup (CueTemplate) looks through every loaded
+// particle system until it finds it, and every component born would ask. Made once.
+void MintBornNames() {
+    if (g_cueNamesResolved) return;
     for (int i = 0; i < kCueCount; ++i)
         if (kCues[i].born) g_cueNames[i] = ue_wrap::fname_utils::StringToFName(kCues[i].templateName);
     g_cueNamesResolved = true;
-    return true;
 }
 
 bool IsBornTemplate(void* tmpl, int cueId) {
@@ -214,8 +222,12 @@ void EnsureBornListener() {
     if (g_listening) return;
     if (!g_pscClass) g_pscClass = ue_wrap::object_index::ClassByName(L"ParticleSystemComponent");
     if (!g_pscClass) return;
-    ue_wrap::object_index::AddListener(ue_wrap::object_index::Listener{ nullptr, &OnBornCreated, nullptr });
-    g_listening = true;
+    g_listening = ue_wrap::object_index::AddListener(ue_wrap::object_index::Listener{ nullptr, &OnBornCreated, nullptr });
+    static bool sRefusalSaid = false;
+    if (!g_listening && !sRefusalSaid) {
+        sRefusalSaid = true;
+        UE_LOGE("event_cue: the object index refused the born listener (a drain was running); the next tick retries");
+    }
 }
 
 // HOST, each pump tick: the components born since the last one, each a born cue's emitter or not. With no
@@ -223,7 +235,7 @@ void EnsureBornListener() {
 void DrainBorn(coop::net::Session& s) {
     if (g_born.empty()) return;
     if (!s.connected()) { g_born.clear(); return; }
-    if (!BornNamesReady()) return;
+    MintBornNames();
     for (const Born& b : g_born) {
         if (!R::IsLiveByIndex(b.psc, b.index)) continue;
         void* tmpl = ue_wrap::engine::GetParticleSystemTemplate(b.psc);
@@ -244,7 +256,7 @@ void DrainBorn(coop::net::Session& s) {
 }
 
 // HOST: the eventer's body has run for a row; if the row spawns a cue, send it. Every host fire
-// counts, whoever called runEvent (the scheduler, the dev menu, the game's own event menu).
+// counts, whoever called runEvent (the scheduler, the Tools window, the game's own event menu).
 void OnRunEventPost(const sg::Call& call) {
     auto* s = g_session.load(std::memory_order_acquire);
     if (!s || !s->connected() || s->role() != coop::net::Role::Host) return;
@@ -269,16 +281,13 @@ void OnRunEventPost(const sg::Call& call) {
 
 void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
-    // Called every pump tick by the install fanout, which is also the retry until the gate has
-    // resolved the watch's name.
-    if (!g_watchInstalled)
-        g_watchInstalled = sg::WatchName(kRowRunEvent, kTagEventCue, nullptr, &OnRunEventPost);
-    if (g_watchInstalled && !g_watchLive) {
-        sg::ResolvePendingNames();
-        if (sg::NameWatchLive(kRowRunEvent, kTagEventCue)) {
-            g_watchLive = true;
-            UE_LOGI("event_cue: the host's cue fires are seen at runEvent (a script-gate watch)");
-        }
+    // Called every pump tick by the install fanout: one attempt, a refusal is final for this game build.
+    if (!g_watchTried) {
+        g_watchTried = true;
+        if (sg::WatchName(kRowRunEvent, kTagEventCue, nullptr, &OnRunEventPost))
+            UE_LOGI("event_cue: the watch on runEvent is registered -- the host's cue fires are seen");
+        else
+            UE_LOGE("event_cue: the watch on runEvent was refused -- the host's cue fires are not seen");
     }
     // The born mode is the host's alone: a client never takes the listener.
     if (session && session->role() == coop::net::Role::Host) {
@@ -309,17 +318,28 @@ void OnReliable(const coop::net::EventCuePayload& payload) {
     if (coop::sirenpost_sync::OnCue(payload)) return;  // the siren post in one place for every player
     if (coop::wanderer_sync::OnCue(payload)) return;  // the Anomalous wanderers' places
     if (coop::fridge_knock_sync::OnCue(payload)) return;  // the basement fridge's knocks
+    if (coop::screen_visit_sync::OnCue(payload)) return;  // the main desk's TARDIS and toilet Duende
     if (coop::skele_chair_sync::OnCue(payload)) return;  // the skeleton in the centre chair
     if (coop::woodchipper_chip_sync::OnCue(payload)) return;  // a woodchipper's chipping
     if (coop::photo_flash_sync::OnCue(payload)) return;  // a camera's shutter and flash
     if (coop::craft_sync::OnCue(payload)) return;  // a workbench's craft sound
     if (coop::arir_ship_sync::OnCue(payload)) return;  // the Ariral ship's appearance
     if (coop::arir_rep_sync::OnCue(payload)) return;  // the Arirals' reputation
-    if (coop::arir_feed::OnCue(payload)) return;  // the hunting Ariral ate this player's food
     if (coop::scout_target::OnCue(payload)) return;  // a scout's pin of this player
     if (coop::prank_sync::OnCue(payload)) return;  // the jumping alien's or the ominous bunny's show or hide
     if (coop::hole_sync::OnCue(payload)) return;      // the Hole Repair's bottom room
     if (coop::firetank_sync::OnCue(payload)) return;  // the Firetank's flame
+    if (coop::wisp_zap_sync::OnCue(payload)) return;  // the Thunder Wisp's zap
+    if (coop::boar_war_sync::OnCue(payload)) return;  // the boar war's rumble
+    if (coop::alien_dropper_sync::OnCue(payload)) return;  // the alien dropper's hints
+    if (coop::flesh_rain_sync::OnCue(payload)) return;  // the host's flesh rain
+    if (coop::madness_sync::OnCue(payload)) return;  // the host's madness combat
+    if (coop::erie_hunt_sync::OnCue(payload)) return;  // the Erie zone's rise and the angry flesh's target
+    if (coop::nisse_sync::OnCue(payload)) return;      // the Nisse's look and gift drop
+    if (coop::murderfur_sync::OnCue(payload)) return;  // the murderfur's dig born, risen and ended
+    if (coop::screen_visit_sync::OnCue(payload)) return;  // the TARDIS and the toilet Duende
+    if (coop::world_relay_sync::OnCue(payload)) return;   // the host's world acts
+    if (coop::shared_scare_sync::OnCue(payload)) return;  // the scares and flickers made one for all
     if (coop::gray_sync::OnCue(payload)) return;      // the Grays' ATV lockout
     if (coop::hexpillar_sync::OnCue(payload)) return; // the basalt pillars' rise
     if (coop::agrav_sync::OnCue(payload)) return;  // the Ariral float's show
@@ -379,7 +399,7 @@ void QueueConnectBroadcastForSlot(int peerSlot) {
     Ctx ctx{ s, peerSlot, {} };
     bool anyLoaded = false;
     for (int i = 0; i < kCueCount; ++i) {
-        if (kCues[i].born) { anyLoaded |= BornNamesReady(); continue; }  // matched by name, no pointer to find
+        if (kCues[i].born) { MintBornNames(); anyLoaded = true; continue; }  // matched by name, no pointer to find
         anyLoaded |= (ctx.tmpls[i] = CueTemplate(i)) != nullptr;
     }
     if (!anyLoaded) return;  // no cue asset loaded -> no live cue possible

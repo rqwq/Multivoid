@@ -21,7 +21,7 @@
 #include "ue_wrap/actors/kerfur.h"   // DriveKerfurState -- host-authoritative command and spooky flag
 #include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/reflection.h"
-#include "ue_wrap/actors/wisp.h"     // DriveWispLanding -- the fade-in edge on a wisp_C mirror
+#include "ue_wrap/actors/wisp.h"     // DriveWispLanding -- the fade-in edge on a wisp mirror
 
 #include <algorithm>
 #include <chrono>
@@ -136,21 +136,22 @@ void Npc::AdvanceInterp() {
     }
 }
 
-void Npc::Tick() {
+void Npc::Tick(bool apply) {
     void* actor = GetActor();
     if (!actor || !R::IsLiveByIndex(actor, GetInternalIdx())) return;  // unbound / GC'd mirror
     if (!hasPose_) return;  // no pose yet -- leave the mirror at its spawn transform
     AdvanceInterp();
-    if (dirty_) {
+    if (dirty_ && apply) {
         dirty_ = false;
         // Remembered only when the transform write took, so a failed write is tried again.
         if (!SameAsApplied(actor) && ApplyToEngine()) RememberApplied(actor);
     }
     // Wisp mirror: replay the native landing edge (landed=true + dir(true) -> the fade-in the wisp
     // gates behind a CMC-tick-computed CurrentFloor read its parked CMC can never produce).
-    // Grounded-per-host = drive; retried each frame until wisp_C resolves, whether or not the pose
+    // Grounded-per-host = drive; retried each frame until the class resolves, whether or not the pose
     // moved (also covers a joiner mirroring an already-landed wisp: its first pose reads grounded).
-    if (isWispMirror_ && !wispLanded_ && !(curStateBits_ & coop::net::kStateBitInAir))
+    static const bool s_noFade = coop::config::ResolveEnum(coop::config_registry::rows::wisp_red) == "no_fade";
+    if (!s_noFade && isWispMirror_ && !wispLanded_ && !(curStateBits_ & coop::net::kStateBitInAir))
         wispLanded_ = ue_wrap::wisp::DriveWispLanding(actor);
 }
 
@@ -200,9 +201,12 @@ bool Npc::ApplyToEngine() {
     }
     // NPC capsule centre IS the actor pivot (the host streams the actor's location, the mirror is the
     // same class spawned at the same place) -- no mesh-offset reconstruction (unlike RemotePlayer).
-    const bool moved = E::SetActorLocation(actor, curPos_);
-    const bool turned = E::SetActorRotation(actor, ue_wrap::FRotator{0.f, curYaw_, 0.f});
-    if (refreshesFloor_ && moved) RefreshFloor(actor);
+    const bool moved = E::SetActorLocationAndRotation(actor, curPos_, ue_wrap::FRotator{0.f, curYaw_, 0.f});
+    // A write that changes nothing may answer false, and then the mirror stands where its floor is asked for.
+    ue_wrap::FVector at{};
+    if (refreshesFloor_ && (moved || (E::TryGetActorLocation(actor, at) && at.X == curPos_.X && at.Y == curPos_.Y &&
+                                      at.Z == curPos_.Z)))
+        RefreshFloor(actor);
     // Drive the mirror's OWN CMC so its AnimBP reads the right Velocity (the native locomotion
     // path -- the same fields the host NPC's possessed CMC carries; the AnimBP reads no
     // MovementMode, which is written beside it). Reconstruct planar
@@ -217,7 +221,7 @@ bool Npc::ApplyToEngine() {
     // NPCs. Re-asserted with every pose write, so a moving gaze tracks (customLookAt persists once set).
     if (hasLookAt_) Pup::DriveKerfurLookAt(actor, curLookAt_);
     // Drive the VISIBLE body facing -- set the mirror's ACharacter::Mesh WORLD yaw to the
-    // host's streamed (interpolated) value. MUST be AFTER SetActorRotation above (moving the actor
+    // host's streamed (interpolated) value. MUST be AFTER the actor's write above (moving the actor
     // root re-bases this child mesh's world transform). The mirror's actor tick is off, so the
     // kerfur BP never overwrites it -> no gate flag needed. Each is class-gated inside: the kerfur's, and the fossil
     // hound's (its mesh hangs on a SpringArm a mirror never turns).
@@ -229,7 +233,7 @@ bool Npc::ApplyToEngine() {
     // state machine matches the host (the mirror runs no AI -> it can't pick its own). Class-gated
     // inside -> safe no-op on non-kerfur NPCs.
     if (hasKerfState_) ue_wrap::kerfur::DriveKerfurState(actor, kerfState_, kerfSpooky_);
-    return moved && turned;
+    return moved;
 }
 
 }  // namespace coop::element

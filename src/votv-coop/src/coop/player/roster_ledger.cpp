@@ -2,11 +2,13 @@
 
 #include "coop/player/roster_ledger.h"
 
+#include "coop/build_trust/build_trust.h"  // ClaimIsSigned: the host's own row
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "ue_wrap/core/hot_path_guard.h"
 #include "ue_wrap/core/log.h"
 
+#include <utility>
 #include <vector>
 
 namespace coop::roster_ledger {
@@ -32,6 +34,22 @@ std::vector<SlotReplacedFn>& Subscribers() {
     static std::vector<SlotReplacedFn> v;
     return v;
 }
+std::vector<NickChangedFn>& NickSubscribers() {
+    static std::vector<NickChangedFn> v;
+    return v;
+}
+std::vector<RecordChangedFn>& RecordSubscribers() {
+    static std::vector<RecordChangedFn> v;
+    return v;
+}
+std::vector<ShowNameChangedFn>& ShowNameSubscribers() {
+    static std::vector<ShowNameChangedFn> v;
+    return v;
+}
+std::vector<MutedChangedFn>& MutedSubscribers() {
+    static std::vector<MutedChangedFn> v;
+    return v;
+}
 
 const Row& EmptyRow() {
     static const Row kEmpty;
@@ -39,6 +57,23 @@ const Row& EmptyRow() {
 }
 
 bool ValidSlot(int slot) { return slot >= 0 && slot < kMaxSlots; }
+
+// The ONE writer of a stayed occupant's nick: a value that moved is stored and told to the nick subscribers, one that
+// did not is a no-op (the host re-asserts its own nick every tick). The slot is occupied; the callers checked.
+void StoreNick(int slot, const std::wstring& nick) {
+    if (g_rows[slot].nick == nick) return;
+    g_rows[slot].nick = nick;
+    for (NickChangedFn fn : NickSubscribers()) fn(slot, g_rows[slot].nick);
+}
+
+// The ONE writer of a stayed occupant's skin record, as StoreNick is of the nick: a value that moved is stored and told
+// to the record subscribers, one that did not is a no-op (and copies nothing: the host re-asserts its own every tick).
+// The slot is occupied; the callers checked.
+void StoreRecord(int slot, const coop::net::SkinRecord& record) {
+    if (g_rows[slot].record == record) return;
+    g_rows[slot].record = record;
+    for (RecordChangedFn fn : RecordSubscribers()) fn(slot, g_rows[slot].record);
+}
 
 // The ONE place a row's occupant changes. Snapshots both sides FIRST, then
 // mutates, then clears the registered per-slot state, then fans out to
@@ -59,15 +94,15 @@ void Transition(int slot, const Row& incoming) {
     for (SlotReplacedFn fn : Subscribers()) fn(slot, outgoing, incoming);
 
     if (outgoing.occupied() && incoming.occupied()) {
-        UE_LOGI("ledger: slot %d REPLACED -- #%u '%ls' -> #%u", slot,
-                static_cast<unsigned>(outgoing.playerNo), outgoing.nick.c_str(),
+        UE_LOGI("ledger: slot %d REPLACED -- #%u '%s' -> #%u", slot,
+                static_cast<unsigned>(outgoing.playerNo), ue_wrap::log::Name(outgoing.nick).c_str(),
                 static_cast<unsigned>(incoming.playerNo));
     } else if (incoming.occupied()) {
         UE_LOGI("ledger: slot %d occupied by #%u", slot,
                 static_cast<unsigned>(incoming.playerNo));
     } else {
-        UE_LOGI("ledger: slot %d emptied (was #%u '%ls')", slot,
-                static_cast<unsigned>(outgoing.playerNo), outgoing.nick.c_str());
+        UE_LOGI("ledger: slot %d emptied (was #%u '%s')", slot,
+                static_cast<unsigned>(outgoing.playerNo), ue_wrap::log::Name(outgoing.nick).c_str());
     }
 }
 
@@ -175,28 +210,45 @@ uint16_t MintPlayerNo() {
 }
 
 void EnsureRowZeroSeeded(const coop::net::Session& session, const std::wstring& localNick,
-                         const std::string& localSkin) {
+                         const coop::net::SkinRecord& localSkin) {
     UE_ASSERT_GAME_THREAD("g_rows (roster_ledger::EnsureRowZeroSeeded)");
     if (session.role() != coop::net::Role::Host) return;  // a client's row 0 is the HOST, wire-born
     if (g_rows[0].playerNo != kHostPlayerNo) {
         Row me;
         me.playerNo = kHostPlayerNo;
         me.bornGeneration = 0;  // host-self is seeded, never connection-derived
+        me.buildMark = coop::build_trust::ClaimIsSigned() ? BuildMark::Signed : BuildMark::Unsigned;
         me.nick = localNick;
-        me.skin = localSkin;
+        me.record = localSkin;
         Transition(0, me);
         return;
     }
     // Already seeded: keep the local prefs current (the host can rename or re-skin
     // mid-session) without disturbing occupancy.
-    g_rows[0].nick = localNick;
-    g_rows[0].skin = localSkin;
+    StoreNick(0, localNick);
+    StoreRecord(0, localSkin);
 }
 
 void SetNick(int slot, std::wstring nick) {
     UE_ASSERT_GAME_THREAD("g_rows (roster_ledger::SetNick)");
     if (!ValidSlot(slot) || !g_rows[slot].occupied()) return;
-    g_rows[slot].nick = std::move(nick);
+    StoreNick(slot, nick);
+}
+
+void SetShowName(int slot, bool show) {
+    UE_ASSERT_GAME_THREAD("g_rows (roster_ledger::SetShowName)");
+    if (!ValidSlot(slot) || !g_rows[slot].occupied() || g_rows[slot].showName == show) return;
+    g_rows[slot].showName = show;
+    if (!show) UE_LOGI("roster_ledger: slot %d keeps its name out of the server list", slot);
+    for (ShowNameChangedFn fn : ShowNameSubscribers()) fn(slot, show);
+}
+
+void SetMutedOnServer(int slot, bool muted) {
+    UE_ASSERT_GAME_THREAD("g_rows (roster_ledger::SetMutedOnServer)");
+    if (!ValidSlot(slot) || !g_rows[slot].occupied() || g_rows[slot].mutedOnServer == muted) return;
+    g_rows[slot].mutedOnServer = muted;
+    UE_LOGI("roster_ledger: slot %d is %s on this server", slot, muted ? "muted" : "not muted");
+    for (MutedChangedFn fn : MutedSubscribers()) fn(slot, muted);
 }
 
 void SetGuid(int slot, std::string guid) {
@@ -205,19 +257,22 @@ void SetGuid(int slot, std::string guid) {
     g_rows[slot].guid = std::move(guid);
 }
 
-// Host-local, as MTA keeps a player's version server-side (CGame.cpp:1927, CLuaPlayerDefs.cpp:47). Set once at the
-// Join; unlike MTA's re-sweep of connected players (CGame.cpp:4858-4871), switching the rule off leaves them in.
-void SetOtherBuild(int slot) {
-    UE_ASSERT_GAME_THREAD("g_rows (roster_ledger::SetOtherBuild)");
-    if (!ValidSlot(slot) || !g_rows[slot].occupied()) return;
-    g_rows[slot].otherBuild = true;
-    UE_LOGI("roster_ledger: slot %d marked other build", slot);
+// The host judges it once at the Join; unlike MTA's re-sweep of connected players (CGame.cpp:4858-4871), switching
+// net.allow_other_builds off leaves an admitted player in. MTA refuses another branch (CGame.cpp:2036-2039) and shows
+// no per-player mark; Source filters per server (tf_quickplay_ui.cpp:1651). Ours exists because the host may relax
+// the refusal.
+void SetBuildMark(int slot, BuildMark mark) {
+    UE_ASSERT_GAME_THREAD("g_rows (roster_ledger::SetBuildMark)");
+    if (!ValidSlot(slot) || !g_rows[slot].occupied() || g_rows[slot].buildMark == mark) return;
+    g_rows[slot].buildMark = mark;
+    UE_LOGI("roster_ledger: slot %d build mark %s", slot,
+            mark == BuildMark::Signed ? "signed" : mark == BuildMark::Unsigned ? "unsigned" : "unknown");
 }
 
-void SetSkin(int slot, std::string skin) {
-    UE_ASSERT_GAME_THREAD("g_rows (roster_ledger::SetSkin)");
+void SetRecord(int slot, const coop::net::SkinRecord& record) {
+    UE_ASSERT_GAME_THREAD("g_rows (roster_ledger::SetRecord)");
     if (!ValidSlot(slot) || !g_rows[slot].occupied()) return;
-    g_rows[slot].skin = std::move(skin);
+    StoreRecord(slot, record);
 }
 
 void SetJoinAnnounced(int slot, bool announced) {
@@ -260,7 +315,7 @@ void RefreshLinkFacts(coop::net::Session& session) {
     if (session.role() != coop::net::Role::Host) return;
 
     // Row 0 is the host. Their traffic never crosses a socket, so the honest
-    // answers are Local and "no RTT" -- NOT 0, which the scoreboard renders as
+    // answers are Local and "no RTT" -- NOT 0, which the Players page would render as
     // "<1ms", a measured-looking sub-millisecond latency nobody measured.
     if (g_rows[0].occupied()) SetLinkFacts(0, coop::net::LinkKind::Local, -1);
 
@@ -284,6 +339,30 @@ void SubscribeSlotReplaced(SlotReplacedFn fn) {
     if (!fn) return;
     for (SlotReplacedFn existing : Subscribers()) if (existing == fn) return;
     Subscribers().push_back(fn);
+}
+
+void SubscribeNick(NickChangedFn fn) {
+    if (!fn) return;
+    for (NickChangedFn existing : NickSubscribers()) if (existing == fn) return;  // idempotent, as SubscribeSlotReplaced
+    NickSubscribers().push_back(fn);
+}
+
+void SubscribeRecord(RecordChangedFn fn) {
+    if (!fn) return;
+    for (RecordChangedFn existing : RecordSubscribers()) if (existing == fn) return;
+    RecordSubscribers().push_back(fn);
+}
+
+void SubscribeShowName(ShowNameChangedFn fn) {
+    if (!fn) return;
+    for (ShowNameChangedFn existing : ShowNameSubscribers()) if (existing == fn) return;
+    ShowNameSubscribers().push_back(fn);
+}
+
+void SubscribeMutedOnServer(MutedChangedFn fn) {
+    if (!fn) return;
+    for (MutedChangedFn existing : MutedSubscribers()) if (existing == fn) return;
+    MutedSubscribers().push_back(fn);
 }
 
 void RegisterPerSlotClear(PerSlotClearFn fn, void* self) {

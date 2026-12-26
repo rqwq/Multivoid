@@ -283,7 +283,9 @@ void ClientPoll(coop::net::Session& s) {
         }
         GP::Values now;
         const std::wstring row = GP::Row(live->second);
-        if (GP::Read(live->second, now) && (!Same(now, it->second.applied) || row != it->second.row)) {
+        // The tool drill's red (plant_edit_send_off): this player's change stays here, unsent.
+        static const bool s_sendOff = coop::config::ResolveFlag(coop::config_registry::rows::plant_edit_send_off);
+        if (!s_sendOff && GP::Read(live->second, now) && (!Same(now, it->second.applied) || row != it->second.row)) {
             Payload p;
             const bool described = Describe(live->second, it->first, now, p);
             p.editMask = EditMask(it->second.applied, now, row != it->second.row);
@@ -347,7 +349,7 @@ void* Materialize(const coop::net::PlantStatePayload& p, void* cls) {
 UE_FACT_FN(kRowAction, "plant_sync", nullptr, L"actionOptionIndex", AnyClass);
 constexpr int kActionTag = 0x504C4856;   // 'PLHV'
 constexpr uint64_t kHarvestRepeatMs = 2000;
-bool g_watchRegistered = false, g_watchSettled = false;
+bool g_watchTried = false;
 std::unordered_map<std::wstring, uint64_t> g_harvestAsked;   // a crop asked of the host, and when
 uint64_t g_harvestPresses = 0, g_harvestSent = 0;            // this player's ripe-crop presses the watch took, and asks sent
 uint64_t g_harvestSounds = 0;                                // another player's harvests heard here
@@ -385,33 +387,27 @@ ue_wrap::script_gate::Verdict OnActionPre(const ue_wrap::script_gate::Call& c) {
     return V::Cancel;
 }
 
-void SettleWatch() {
+void RegisterWatch() {
     namespace SG = ue_wrap::script_gate;
-    if (g_watchSettled) return;
-    if (!g_watchRegistered) {
-        // The farm harvest drill's red (farm_harvest_ask_off): the watch is left out, so a client's crop harvest runs natively.
-        if (coop::config::ResolveFlag(coop::config_registry::rows::farm_harvest_ask_off)) {
-            g_watchSettled = true;
-            UE_LOGI("plant_sync: red arm -- the harvest watch on %ls is left out", kRowAction.Name());
-            return;
-        }
-        g_watchRegistered = SG::WatchName(kRowAction, kActionTag, &OnActionPre, nullptr);
-        if (!g_watchRegistered) {
-            g_watchSettled = true;
-            UE_LOGE("plant_sync: the gate took no watch on %ls -- a client's crop harvest stays on its own screen",
-                    kRowAction.Name());
-            return;
-        }
+    if (g_watchTried) return;
+    g_watchTried = true;
+    // The farm harvest drill's red (farm_harvest_ask_off): the watch is left out, so a client's crop harvest runs natively.
+    if (coop::config::ResolveFlag(coop::config_registry::rows::farm_harvest_ask_off)) {
+        UE_LOGI("plant_sync: red arm -- the harvest watch on %ls is left out", kRowAction.Name());
+        return;
     }
-    SG::ResolvePendingNames();
-    if (!SG::NameWatchSettled(kRowAction, kActionTag)) return;
-    g_watchSettled = true;
-    if (SG::NameWatchLive(kRowAction, kActionTag)) UE_LOGI("plant_sync: the harvest watch on %ls is live", kRowAction.Name());
-    else UE_LOGE("plant_sync: the harvest watch on %ls settled dead -- a client's crop harvest stays on its own screen",
-                 kRowAction.Name());
+    // A refusal is final for this game build: one attempt, the outcome said once.
+    if (SG::WatchName(kRowAction, kActionTag, &OnActionPre, nullptr))
+        UE_LOGI("plant_sync: the harvest watch on %ls is registered", kRowAction.Name());
+    else
+        UE_LOGE("plant_sync: the gate took no watch on %ls -- a client's crop harvest stays on its own screen",
+                kRowAction.Name());
 }
 
-void Install(coop::net::Session* session) { g_session.store(session); }
+void Install(coop::net::Session* session) {
+    g_session.store(session);
+    RegisterWatch();
+}
 
 HarvestCounts GetHarvestCounts() { return HarvestCounts{g_harvestPresses, g_harvestSent, g_harvestSounds}; }
 
@@ -433,7 +429,6 @@ void Tick() {
         g_sent.clear();
         coop::plant_edit_gate::OnWorldChange();
     }
-    SettleWatch();
     if (s->role() == coop::net::Role::Host) HostPoll(*s, now);
     else if (s->role() == coop::net::Role::Client) ClientPoll(*s);
 }

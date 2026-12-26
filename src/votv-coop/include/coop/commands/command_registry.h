@@ -41,6 +41,8 @@ enum class ArgKind : uint8_t {
     Duration,  // a LuckPerms duration or an epoch second, as an absolute expiry (integers[i]); an
                // optional one is taken when the word has a duration's shape, then its value is judged
     Contexts,  // every remaining word, each `key=value` (Context::contexts); last and optional
+    Muted,     // one word naming a muted player: parsed as a Word, the handler matches it against the mute
+               // records; completion offers the muted players, those who are away too
 };
 
 struct ArgSpec {
@@ -50,6 +52,8 @@ struct ArgSpec {
     // A Player / PlayerOrId target that is slot 0 is refused: the host is the server, it cannot be
     // acted on ("That is the host -- it cannot be <pastTense>.").
     bool notHost = false;
+    // A Duration that also takes the word `forever`: an expiry of 0, which is no end.
+    bool allowForever = false;
 };
 
 // What a command checks about its target before the handler runs, each a node
@@ -86,20 +90,23 @@ struct CommandSpec {
     std::vector<Alias> aliases;      // root specs only
     bool defaultGranted = false;
     std::string description;
+    // What the spec's own node is declared with in the permission editor, when it must say more than the /help line
+    // does (a trust grant). Null: the node takes `description`. A string literal; the qualifier nodes keep `description`.
+    const char* nodeDescription = nullptr;
     // Names a node already declared (not a qualifier node; before this tree, or by an earlier spec
     // of this tree in depth-first order) instead of the derived one; then that node is the spec's, none is
     // declared for it, and defaultGranted is unused (the declared node's default is what a check
     // is given). `/r` names `multivoid.msg`.
     std::string nodeOf;
+    // A second node, declared before this tree, whose holder may run the command as well; the handler asks which of the
+    // two the line it was given needs (command_dispatcher's Holds). Empty: none.
+    std::string alsoNode;
     // A handler's arguments, in order; on a targeted parent (Targeted) its one argument, the target
     // its sub-verbs act on.
     std::vector<ArgSpec> args;
     // The reply's verb (`kicked`, `banned`, `teleported`): Register requires it for a spec with a
     // notHost argument or an Exempt qualifier.
     std::string pastTense;
-    // Only the console (a caller flagged isOperator) may run it: the dispatcher refuses any other
-    // before the permission check, and /help does not list it to one.
-    bool consoleOnly = false;
     // Each qualifier's node is declared with the spec, except a Notify one carrying its own `node`
     // (it declares none); a second spec naming the same node (through nodeOf) does not declare it
     // again; one of another kind is refused.
@@ -135,10 +142,10 @@ public:
     // root or named as its root; two sub-verbs of one name under a parent; a root named printer,
     // content, admin, command or dev; a Rest argument not last; a required argument after an
     // optional one; a spec with neither handler nor sub-verbs; a spec with a notHost argument or an
-    // Exempt qualifier and no pastTense; a qualifier name not 1..32 of [a-z0-9]; two qualifiers of
-    // one kind or name; a GateOffline or Exempt qualifier on a spec whose target arguments are not
-    // exactly one Player or PlayerOrId; a GateOffline qualifier whose target is not a PlayerOrId; a
-    // PlayerOrId argument with no GateOffline qualifier; a qualifier node already declared as a
+    // Exempt qualifier and no pastTense; a notHost Player or PlayerOrId argument on a spec with no Exempt
+    // qualifier; a qualifier name not 1..32 of [a-z0-9]; two qualifiers of one kind or name; a
+    // GateOffline or Exempt qualifier on a spec whose target arguments are not exactly one Player or
+    // PlayerOrId; a GateOffline qualifier whose target is not a PlayerOrId; a PlayerOrId argument with no GateOffline qualifier; a qualifier node already declared as a
     // non-qualifier node or by a qualifier of another kind; a node on a qualifier that is not
     // Notify, or a Notify node DeclareNode did not declare. On success every spec WITH a handler
     // and no nodeOf declares its node, and every qualifier node `<node>.<name>` not declared yet

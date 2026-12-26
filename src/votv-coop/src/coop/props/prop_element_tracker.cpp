@@ -17,13 +17,16 @@
 #include "coop/creatures/kerfur_entity.h"  // IsKerfurActor, the client-mint gate
 #include "coop/net/session.h"
 #include "coop/player/hand_item.h"  // hand-axis boundary: CollectHandAxisActors (SeedWalk_ skip; local hand + remote mirrors)
+#include "coop/props/named_child.h"     // which child actors are props of the session
 #include "coop/props/prop_synth_key.h"  // MintFreshKeyForDuplicate, the host's re-key of a clone
 #include "coop/props/prop_key_index.h"  // AnotherHolder, the host's uniqueness check
 #include "coop/interactables/drive_payload_sync.h"
 #include "ue_wrap/engine/engine.h"  // TryGetActorLocation
 #include "ue_wrap/core/game_thread.h"  // IsGameThread; setKey is a dispatch, so the re-key is game-thread gated
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/object_index.h"
 #include "ue_wrap/actors/prop.h"
+#include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
 
@@ -169,11 +172,11 @@ void UnmarkKnownKeyedProp(void* actor) {
     // (an address recycle that re-tracked a newer prop is left intact).
     EraseTrackedKeyForActor_(actor);
     // Resolve the local eid through the Registry reverse (locals only: a mirror actor is not ours
-    // to drain), then Take the Element and route it through the ElementDeleter: this observer can
-    // fire on a parallel-anim worker, and a worker-instant ~Prop and FreeId would race any
-    // in-flight raw pointer. The deferred eid stays allocated until the flush, so a concurrent
-    // AllocAndInstall cannot re-pop it. The reverse entry clears in ~Element at the flush, and
-    // IsBeingDeleted gates a second Unmark on the same actor.
+    // to drain), then Take the Element and route it through the ElementDeleter: a destroy can come
+    // under code still holding a raw pointer to it, which an instant ~Prop would free. The deferred
+    // eid stays allocated until the flush, so an AllocAndInstall before it cannot re-pop it. The
+    // reverse entry clears in ~Element at the flush, and IsBeingDeleted gates a second Unmark on the
+    // same actor.
     const coop::element::ElementId eid = coop::element::Registry::Get().EidForActor(actor);
     if (eid == coop::element::kInvalidId) return;
     coop::element::Element* el = coop::element::Registry::Get().Get(eid);
@@ -205,12 +208,24 @@ bool IsBoundMirrorNative(void* actor) {
 // actor that a save's load then destroys (loadObjects re-creates every actor_save from its
 // records) takes its throwaway key with it, at no cost beyond the mint. A dead incumbent is a
 // loadObjects re-create inheriting its identity, spared by the liveness check. The key index
-// answers whether another live actor holds the key; when it cannot answer (off the game thread,
-// where setKey could not run anyway; before its session seed; with no current world; while a
-// birth is still loading), the actor enrols under its key and such enrolments are counted, the
+// answers whether another live actor holds the key; when it cannot answer (before its session
+// seed; with no current world; while a birth is still loading), the actor enrols under its key and such enrolments are counted, the
 // first and each power of two said.
 std::wstring EnsureUniqueKey(void* actor, const std::wstring& key, const std::wstring& cls, bool contentSource) {
     std::wstring enrollKey = key;
+    // A computer part that went through the garbage bin comes back as a loose prop under the part's key, which no peer
+    // spawns and no guest may take. It is a new prop, so it takes a new key. [dev] binkey: the drill's red arm keeps it.
+    if (coop::named_child::IsNamedKey(enrollKey) && !ue_wrap::engine::IsChildActor(actor) &&
+        !coop::named_child::Red("binkey")) {
+        const std::wstring fresh = coop::prop_synth_key::MintFreshKeyForDuplicate(actor);
+        if (!fresh.empty()) {
+            UE_LOGI("prop_element_tracker: '%ls' left the base computer with the part's key '%ls' -- re-keyed '%ls'",
+                    cls.c_str(), enrollKey.c_str(), fresh.c_str());
+            return fresh;
+        }
+        UE_LOGW("prop_element_tracker: '%ls' keeps the computer part's key '%ls': its setKey did not take", cls.c_str(),
+                enrollKey.c_str());
+    }
     if (!enrollKey.empty() && enrollKey != L"None") {
         const auto held = coop::prop_key_index::AnotherHolder(enrollKey, actor);
         if (held == coop::prop_key_index::Read::Pending) {
@@ -219,8 +234,7 @@ std::wstring EnsureUniqueKey(void* actor, const std::wstring& key, const std::ws
             const uint64_t n = sUnchecked.fetch_add(1, std::memory_order_relaxed) + 1;
             if ((n & (n - 1)) == 0)
                 UE_LOGW("prop_element_tracker: KEY-UNIQUENESS unchecked -- the key index could not answer for '%ls' "
-                        "on '%ls' (%s); enrolling under its key (%llu unchecked this run)", enrollKey.c_str(),
-                        cls.c_str(), ue_wrap::game_thread::IsGameThread() ? "not ready" : "off the game thread",
+                        "on '%ls'; enrolling under its key (%llu unchecked this run)", enrollKey.c_str(), cls.c_str(),
                         static_cast<unsigned long long>(n));
         } else if (held == coop::prop_key_index::Read::Hit) {
             ue_wrap::FVector dupLoc{};
@@ -233,7 +247,7 @@ std::wstring EnsureUniqueKey(void* actor, const std::wstring& key, const std::ws
                 // re-seeds, so a duplicate it finds is reported plainly: INFO. Any other source is a
                 // live birth carrying a key a live actor already holds, a runtime clone worth a look:
                 // WARN. The FAILED branch below stays a warning.
-                ue_wrap::log::Write(contentSource ? ue_wrap::log::Level::Info : ue_wrap::log::Level::Warn,
+                UE_LOG_AT(contentSource ? ue_wrap::log::Level::Info : ue_wrap::log::Level::Warn,
                         "prop_element_tracker: KEY-UNIQUENESS -- second live actor carried Key '%ls': "
                         "'%ls' loc=(%.1f,%.1f,%.1f)%s re-keyed -> '%ls' (%s; host key "
                         "authority -- the new key persists if the actor lives to a save)",
@@ -268,8 +282,9 @@ std::wstring MarkPropElement(void* actor, const std::wstring& key, const std::ws
     // peer, and its Key is minted per peer, so enrolling one gave it a wire identity (the host
     // broadcast its kerfur eye cameras as world props; the joiner materialised floating cameras and
     // its own were doomed by the sweep). One gate at the one enrolment owner keeps child actors out
-    // of the table, the index, the snapshot, the reaper and the sweep on both peers.
-    if (ue_wrap::engine::IsChildActor(actor)) {
+    // of the table, the index, the snapshot, the reaper and the sweep on both peers, but for the base
+    // computer's loose parts, which carry a key of ours (coop/props/named_child).
+    if (coop::named_child::Excluded(actor)) {
         UE_LOGI("prop_element_tracker: child-actor enroll REFUSED cls='%ls' key='%ls' actor=%p "
                 "(parent-owned sub-actor; never an independent wire identity)",
                 cls.c_str(), key.c_str(), actor);
@@ -339,8 +354,8 @@ std::wstring MarkPropElement(void* actor, const std::wstring& key, const std::ws
     }
     // Re-check after the alloc window: AllocAndInstall wrote the reverse at id assignment, and if a
     // concurrent mint of this actor won it, ours is taken back out and routed through the
-    // ElementDeleter (this can run on a worker, so no inline FreeId). Exactly one of two racers'
-    // writes wins, so exactly one survives.
+    // ElementDeleter, as every drained Element is. Exactly one of two racers' writes wins, so exactly
+    // one survives.
     if (coop::element::Registry::Get().EidForActor(actor) != eid) {
         if (auto taken = PropMirrors().Take(eid))
             coop::element::ElementDeleter::Get().Enqueue(std::move(taken));
@@ -422,19 +437,17 @@ static bool CaptureDeclineSaid_(uint32_t& n) { return ++n == 1 || n % 100 == 0; 
 // world-change re-seed can still be deferred at the connect instant, and VOTV's one persistent
 // UWorld keeps the world stamp live, so the seeded-for-world test is no signal; the eid is minted
 // here (register only, idempotent), identical to the one the deferred re-seed later broadcasts.
-// One walk, game thread.
+// The eids are minted in slot order. Game thread.
 static void CollectTrackedTrashTransforms_(
     bool clumps, std::unordered_map<coop::element::ElementId, ue_wrap::FVector>& out) {
     g_captureMintDeclined = g_captureLocUnread = 0;
-    const int32_t n = R::NumObjects();
+    // The lineage test, asked once a class.
+    const std::vector<void*> trash = ue_wrap::object_index::InstancesWhere(
+        clumps ? +[](void*, void* inst) { return ue_wrap::prop::IsGarbageClump(inst); }
+               : +[](void*, void* inst) { return ue_wrap::prop::IsChipPile(inst); });
     int minted = 0;
-    for (int32_t i = 0; i < n; ++i) {
-        void* obj = R::ObjectAt(i);
-        if (!obj) continue;
-        // The lineage test, pure pointer walks.
-        if (!(clumps ? ue_wrap::prop::IsGarbageClump(obj) : ue_wrap::prop::IsChipPile(obj))) continue;
+    for (void* obj : trash) {
         if (!R::IsLive(obj)) continue;
-        if (R::NameStartsWith(R::NameOf(obj), L"Default__")) continue;  // CDO
         coop::element::ElementId eid = GetPropElementIdForActor(obj);
         if (eid == coop::element::kInvalidId || eid == 0u) {
             MarkPropElement(obj, L"", R::ClassNameOf(obj),
@@ -484,16 +497,11 @@ void CollectTrackedKerfurTransforms(
     // self-seed as the piles, gated to the kerfur prop lineage. A kerfur off-prop is a keyed Aprop,
     // so the self-seed mints with its real key. The host stamps this position onto the
     // KerfurConvert when it turns the kerfur on in the join window, and the joining client retires
-    // its stale local off-prop at that key. One walk, game thread.
-    const int32_t n = R::NumObjects();
+    // its stale local off-prop at that key. Game thread.
     int minted = 0;
-    for (int32_t i = 0; i < n; ++i) {
-        void* obj = R::ObjectAt(i);
-        if (!obj) continue;
-        void* cls = R::ClassOf(obj);
-        if (!cls || !coop::kerfur_entity::IsKerfurPropClass(cls)) continue;  // off-form kerfurs only
+    for (void* obj : ue_wrap::object_index::InstancesWhere(  // off-form kerfurs only
+             [](void* cls, void*) { return coop::kerfur_entity::IsKerfurPropClass(cls); })) {
         if (!R::IsLive(obj)) continue;
-        if (R::NameStartsWith(R::NameOf(obj), L"Default__")) continue;       // CDO
         coop::element::ElementId eid = GetPropElementIdForActor(obj);
         if (eid == coop::element::kInvalidId || eid == 0u) {
             const std::wstring key = ue_wrap::prop::GetInteractableKeyString(obj);  // kerfur off-prop is keyed

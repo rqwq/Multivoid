@@ -1,15 +1,19 @@
 #include "coop/player/client_model.h"
 
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/player/skin_effects.h"
 #include "coop/player/skin_registry.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_skel_physics.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/reflection.h"
 
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <map>
 
 namespace coop::client_model {
@@ -30,12 +34,26 @@ struct CachedAsset {
     int32_t  idx = -1;
     bool     tried = false;
     uint64_t lastTryMs = 0;
+    bool     missSaid = false;  // the miss was logged since the last hit or ForgetMisses
 };
 
-// A missing asset re-probes at most this often (a burst of puppet spawns costs
-// one LoadObjectByPath per name per window; a transient join-window miss heals
-// on the next apply/converge pass instead of sticking for the session).
+// An asset that did not load is asked for again after this long: a transient join-window miss heals in seconds. A
+// name the installed list does not hold is never asked for.
 constexpr uint64_t kMissRetryMs = 5000;
+
+// The channel the game's sounds trace for occlusion (att_default's OcclusionTraceChannel, ECC_GameTraceChannel1): a hit
+// between the ear and the source plays the sound at a tenth and through a 400 Hz filter. No game script traces it.
+constexpr uint8_t kOcclusionChannel = 14;
+
+// A body muffles no sound. A skin's mesh brings its own physics asset, posed by the look: in a kerfur skin an
+// ATV's driver had their own body between the ear and the engine at every look but down (measured 22 dB under).
+void LetSoundThrough(void* const (&comps)[2]) {
+    static const bool s_red = coop::config::ResolveFlag(coop::config_registry::rows::body_muffles);
+    if (s_red) return;
+    for (void* comp : comps)
+        if (comp && !ue_wrap::engine::SetCollisionResponseToChannel(comp, kOcclusionChannel, 0))
+            UE_LOGW("client_model: a body's occlusion response could not be set -- it can muffle the sounds behind it");
+}
 
 uint64_t NowMs() {
     using namespace std::chrono;
@@ -50,8 +68,23 @@ std::wstring Widen(const std::string& ascii) {
     return std::wstring(ascii.begin(), ascii.end());  // names are validated ASCII
 }
 
+// A builtin kerfur skin's own asset path, else the pak's: package <name>, object as the installed list holds it. The
+// package path disambiguates from a game mesh of the same object name (a converter pak splices into the kel-skin
+// template and keeps that export's name).
+std::wstring MeshPathOf(const std::string& name) {
+    if (const wchar_t* builtin = coop::skins::BuiltinSkinPath(name)) return builtin;
+    const coop::skins::SkinEntry* const entry = coop::skins::FindEntry(name);
+    return entry ? L"/Game/Mods/VOTVCoop/" + Widen(entry->name) + L"." + entry->meshObject : std::wstring();
+}
+
+std::wstring TexturePathOf(const std::string& name) {
+    const std::wstring w = Widen(name);
+    return L"/Game/Mods/VOTVCoop/tex_" + w + L".tex_" + w;
+}
+
+// The path is built for a real probe alone: local_body asks each tick, and a hit or a kept miss builds no string.
 void* ResolveCached(std::map<std::string, CachedAsset>& cache, const std::string& name,
-                    const std::wstring& path, const char* what) {
+                    std::wstring (*pathOf)(const std::string&), const char* what) {
     namespace R = ue_wrap::reflection;
     CachedAsset& c = cache[name];
     if (c.ptr && R::IsLiveByIndex(c.ptr, c.idx)) return c.ptr;
@@ -64,13 +97,14 @@ void* ResolveCached(std::map<std::string, CachedAsset>& cache, const std::string
     if (c.tried && (now - c.lastTryMs) < kMissRetryMs) return nullptr;  // known-missing: throttled
     c.tried = true;
     c.lastTryMs = now;
-    c.ptr = ue_wrap::asset_load::LoadObjectByPath(path.c_str());
+    c.ptr = ue_wrap::asset_load::LoadObjectByPath(pathOf(name).c_str());
     if (c.ptr) {
         c.idx = R::InternalIndexOf(c.ptr);
+        c.missSaid = false;
         UE_LOGI("client_model: skin '%s' %s ready (%p)", name.c_str(), what, c.ptr);
-    } else {
-        UE_LOGW("client_model: skin '%s' %s NOT loadable (pak absent on this machine?) -- "
-                "native kel fallback", name.c_str(), what);
+    } else if (!c.missSaid) {
+        UE_LOGW("client_model: skin '%s' %s NOT loadable (listed, but its asset does not load)", name.c_str(), what);
+        c.missSaid = true;
     }
     return c.ptr;
 }
@@ -78,68 +112,50 @@ void* ResolveCached(std::map<std::string, CachedAsset>& cache, const std::string
 }  // namespace
 
 bool IsNativeSkin(const std::string& name) {
-    return name.empty() || name == coop::skins::kNativeSkinName;
+    // Without case, as skin names compare.
+    return name.empty() || ::_stricmp(name.c_str(), coop::skins::kNativeSkinName) == 0;
 }
 
 void* GetSkinMesh(const std::string& name) {
-    if (IsNativeSkin(name) || !coop::skins::IsValidSkinName(name)) return nullptr;
-    // Builtin kerfur skins: the game's own kerfurOmegaV1_Skeleton bodies,
-    // loaded by asset path (no pak; materials ship with the mesh).
-    if (const wchar_t* builtin = coop::skins::BuiltinSkinPath(name))
-        return ResolveCached(g_meshCache, name, builtin, "mesh");
-    const std::wstring w = Widen(name);
-    // Package <name>, object kerfurOmega_KelSkin: the converter splices every
-    // model into the kel-skin template and does not rename the export
-    // under its own package; the package path disambiguates from the
-    // game's own kerfurOmega_KelSkin.
-    return ResolveCached(g_meshCache, name,
-                         L"/Game/Mods/VOTVCoop/" + w + L".kerfurOmega_KelSkin", "mesh");
+    // A dressed skin's body is its base's; the dress is coop/player/skin_effects'.
+    if (coop::skins::OutfitOf(name) != coop::skins::Outfit::None)
+        return coop::skins::IsValidAppearance(name) ? GetSkinMesh(coop::skins::BaseSkin(name)) : nullptr;
+    // A name the installed list does not hold is refused before any load: no cache row, no path built.
+    if (IsNativeSkin(name) || !coop::skins::FindEntry(name)) return nullptr;
+    // Builtin kerfur skins are the game's own kerfurOmegaV1_Skeleton bodies (no pak; materials ship with the mesh).
+    return ResolveCached(g_meshCache, name, &MeshPathOf, "mesh");
 }
 
 void* GetSkinTexture(const std::string& name) {
-    if (IsNativeSkin(name) || !coop::skins::IsValidSkinName(name)) return nullptr;
+    if (IsNativeSkin(name) || !coop::skins::FindEntry(name)) return nullptr;
     if (coop::skins::BuiltinSkinPath(name)) return nullptr;  // builtins carry their own materials
-    const std::wstring w = Widen(name);
-    return ResolveCached(g_texCache, name,
-                         L"/Game/Mods/VOTVCoop/tex_" + w + L".tex_" + w, "texture");
+    return ResolveCached(g_texCache, name, &TexturePathOf, "texture");
 }
 
-namespace {
-// Did the resolver DECLINE to ask, rather than ask and fail? Mirrors ResolveCached's own
-// throttle test, so the two cannot drift into different ideas of "known missing".
-bool ProbeWasThrottled(std::map<std::string, CachedAsset>& cache, const std::string& name) {
-    auto it = cache.find(name);
-    if (it == cache.end()) return false;           // never asked at all -> a real answer follows
-    const CachedAsset& c = it->second;
-    return !c.ptr && c.tried && (NowMs() - c.lastTryMs) < kMissRetryMs;
-}
-}  // namespace
-
-Wearable CanWearSkin(const std::string& name) {
+bool CanWearSkin(const std::string& name) {
     // Ships with the game: no pak to be missing.
-    if (IsNativeSkin(name) || coop::skins::BuiltinSkinPath(name)) return Wearable::Yes;
-    // SAMPLED BEFORE THE PROBE, and the order is the whole point. `GetSkinMesh` REFRESHES
-    // the throttle stamp when it asks and fails, so asking afterwards always says "throttled"
-    // -- which made this function answer `Unknown` forever for a genuinely absent skin and
-    // `No` never. Measured on a real run: a host whose ini named a missing pak never degraded
-    // its body and never told the player.
-    const bool meshDeclined = ProbeWasThrottled(g_meshCache, name);
-    if (!GetSkinMesh(name)) return meshDeclined ? Wearable::Unknown : Wearable::No;
+    if (IsNativeSkin(name) || coop::skins::BuiltinSkinPath(name)) return true;
     // THE ATOMIC PAIR the apply insists on -- see ApplySkinToBody: a pak skin's mesh without
     // its atlas renders in the kel material, so the apply defers, and a gate that stopped at
     // the mesh would promise something the apply refuses.
-    const bool texDeclined = ProbeWasThrottled(g_texCache, name);
-    if (!GetSkinTexture(name)) return texDeclined ? Wearable::Unknown : Wearable::No;
-    return Wearable::Yes;
+    return GetSkinMesh(name) && GetSkinTexture(name);
 }
 
-bool ApplySkinToBody(void* mainPlayerActor, const std::string& name, void* nativeMesh) {
+void ForgetMisses() {
+    for (std::map<std::string, CachedAsset>* cache : {&g_meshCache, &g_texCache})
+        for (auto& [name, asset] : *cache)
+            if (!asset.ptr) asset.tried = false, asset.missSaid = false;
+}
+
+bool ApplySkinToBody(void* mainPlayerActor, const std::string& key, void* nativeMesh) {
     namespace E = ue_wrap::engine;
     namespace Pup = ue_wrap::puppet;
-    if (!mainPlayerActor) return false;
+    if (!mainPlayerActor || (!key.empty() && !coop::skins::IsValidAppearance(key))) return false;
+    const auto name = coop::skins::BaseSkin(key);
 
     void* comps[2] = { Pup::GetMeshPlayerVisibleComponent(mainPlayerActor),
                        Pup::GetNativeBodyMeshComponent(mainPlayerActor) };
+    LetSoundThrough(comps);
 
     if (IsNativeSkin(name)) {
         if (!nativeMesh) {
@@ -204,7 +220,7 @@ bool ApplySkinToBody(void* mainPlayerActor, const std::string& name, void* nativ
     // AFTER the material override pass above so the rig's slot writes land on
     // the final material state. Non-builtins tear a previous rig down.
     // A rig waiting on its class's load is applied again by the caller's retry.
-    if (done > 0 && !coop::skin_effects::Apply(mainPlayerActor, name)) return false;
+    if (done > 0 && !coop::skin_effects::Apply(mainPlayerActor, key)) return false;
     return done > 0;
 }
 

@@ -6,7 +6,7 @@
 CFG_ENUM(explosion_drill, "explosion_drill", "dev", "off", "off|dissolve|apply|coast|spawn_malformed|source_host|source_client|source_shots"
     "|request_rocket|request_sticky|request_detonate|request_detonate_switch|request_hand|request_hand_poop"
     "|request_hand_soap|request_pipe|request_self|request_thrown|request_switch|request_expiry|request_rocket_early"
-    "|request_witch|request_rocket_rapid",
+    "|request_witch|request_rocket_rapid|fuse_client",
     "VOTVCOOP_EXPLOSION_DRILL",
     "Drill, the explosion lane's arms; each runs the roles it names. dissolve (the CLIENT acts, the host only "
     "hosts): a bomb barrel is spawned and broken once while the client's world loads and once in the loaded world; "
@@ -35,7 +35,11 @@ CFG_ENUM(explosion_drill, "explosion_drill", "dev", "off", "off|dissolve|apply|c
     "half counts its own lane and the host's blast must reach the client once: a count past its want is FAIL at once, one still short at the 120 s bound is INVALID, on every request arm. request_rocket_rapid is the rocket arm with "
     "the rapid launcher (prop_funGun_rpg_rapid_C, a subclass of the plain one) in the client's hand: nothing is staged for the "
     "host, which says 'held-class: <cls> listed on the host: yes|no', and its shots judge must take the shot (one report judged, no refusal); the red is the host's held_class_exact, "
-    "FAIL at the host's first refusal. Run it on a fresh host world.")
+    "FAIL at the host's first refusal. Run it on a fresh host world. fuse_client (HOST and CLIENT, a verdict): the "
+    "client throws a grenade, a pipe bomb and a grenade with 0.05 s of fuse left, each after the one before is over; "
+    "the host holds each copy's fuse 0.5 s longer (the third's at 0.5 s). 'rig: VERDICT explosion-fuse' is PASS from "
+    "the client once every throw had a blast of the host's applied there and left no copy, FAIL from the host at the "
+    "first that ended with no blast, INVALID on a bound. Its red is the client's prop_act_port_gate_off.")
 CFG_FLAG(explosion_birth_log, "explosion_birth_log", "dev", false, "VOTVCOOP_EXPLOSION_BIRTH_LOG",
     "Off by default. When on, a host or single-player game logs one line per explosion born, naming the class of "
     "the Blueprint that spawned it (the client already logs this when it dissolves one, and adds where the "
@@ -45,3 +49,17 @@ CFG_FLAG(selftest_break_hand_history, "selftest_break_hand_history", "dev", fals
     "Red arm of the hand history selftest: its first Note is skipped, so every check that reads that hold must fail.")
 CFG_FLAG(selftest_break_explosion_recipe, "selftest_break_explosion_recipe", "dev", false, "VOTVCOOP_SELFTEST_BREAK_EXPLOSION_RECIPE",
     "Red arm of the explosion recipe selftest: the player's row reads the unclamped level, so the clamp checks must fail.")
+CFG_FLAG(prop_blast_ask_off, "prop_blast_ask_off", "dev", false, "VOTVCOOP_PROP_BLAST_ASK_OFF",
+    "Never set in a shipped run: a client's blast of a shared prop or of its own held item is dissolved, never asked of "
+    "the host (the held-blast drill's red: its blast arms must FAIL).")
+CFG_FLAG(explosion_send_off, "explosion_send_off", "dev", false, "VOTVCOOP_EXPLOSION_SEND_OFF",
+    "Never set in a shipped run: the host counts its explosions but sends none, so no client sees the host's blasts (the "
+    "sibling drill's blast arms' red: they must FAIL).")
+CFG_STRING(held_blast_drill, "held_blast_drill", "dev", "", "VOTVCOOP_HELD_BLAST_DRILL", false,
+    "Drill (BOTH peers): a blast or a trip a client's own prop makes. Arms: soap and poop (the soap and poop grenade "
+    "launcher's two fire bodies in the client's hand), glasses (the night glasses' right use in its hand), fork (the "
+    "host's fork, whose client copy meets a powered socket), biotoilet and shake (the host's biotoilet's use and the "
+    "shake's audio end, each a trip to a sub-level, on the client's copy). The host says `rig: VERDICT held-blast`: a "
+    "blast arm PASSes when the host made the one blast, the client applied it and no grenade stayed; a trip arm when the "
+    "client's trip was refused there, its black screen gone, and the host refused none. Reds: prop_blast_ask_off=1 "
+    "(fork), sub_level_refuse_off=1 (biotoilet). Lines tagged [HELD-BLAST].")

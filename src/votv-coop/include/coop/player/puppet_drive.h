@@ -10,6 +10,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace coop { class RemotePlayer; }
 namespace coop::net { class Session; }
 
@@ -22,12 +24,21 @@ namespace coop::puppet_drive {
 // array is module-owned. Game thread (asserted).
 coop::RemotePlayer& Puppet(int slot);
 
+// How many network poses slot's puppet has taken: a reader compares it with its last value (wraps) to tell a new sample
+// from a re-read of the last. Game thread (asserted).
+uint32_t PosesTaken(int slot);
+
 // The per-tick puppet drive: per-slot pose spawn and apply, the ragdoll pelvis drive, the
 // per-puppet interp Tick, wisp grab-hold placement, the pose-diag emit. The caller
 // (net_pump::Tick) gates on worldUp and passes its own g_worldReadyAnnounced load evaluated IN
 // the call expression, so the observation point is the same for both writers, which run earlier
 // on the game thread in the same Tick. Game thread.
 void DriveTick(coop::net::Session& session, bool worldReadyAnnounced);
+
+// The part of the drive that only moves what is shown: the live puppets' interpolation Tick, the wisp grab hold's
+// placement over it, then the hand copies on the bodies. Nothing is read off the wire, spawned or dropped. DriveTick
+// calls it. Game thread.
+void StepBodies();
 
 // Destroy the puppet (its actor if one is live; a hurt flash and a stale body's effect actors either way), then drop
 // `slot`'s registration and Player Element from the registry -- the destroy first, so the puppet is registered through its end of play, and the

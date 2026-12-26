@@ -11,6 +11,15 @@ CFG_FLAG(devkeys, "devkeys", "dev", false, nullptr,
     "Enable the developer hotkeys.")
 CFG_STRING(save, "save", "dev", "s_may2026", "VOTVCOOP_SAVE", false,
     "Test framework: the save slot name loaded at auto-start.")
+CFG_ROWFLAGS(save, kRowPersonText)
+CFG_STRING(public_master_override, "public_master_override", "dev", "", "VOTVCOOP_DEV_PUBLIC_MASTER", false,
+    "Test framework: the address the Public tab's master answers at instead of the production one "
+    "(host:port, TLS; http:// for a cleartext fixture), so a lab run never contacts the production "
+    "master. Empty means the production master. Read once at start, and only while the dev switch "
+    "([dev] devkeys, with the master switch on) is on, so a player's ini without it never "
+    "redirects the Public tab. An address the client cannot dial leaves the Public slot with none, so nothing "
+    "is contacted and every contact fails where it is made.")
+CFG_ROWFLAGS(public_master_override, kRowAddress)
 CFG_FLAG(fresh_boot, "fresh_boot", "dev", false, "VOTVCOOP_FRESH",
     "Test framework: boot to a fresh new-game state instead of loading a save.")
 CFG_FLAG(menu_autoload, "menu_autoload", "dev", false, "VOTVCOOP_MENU_AUTOLOAD",
@@ -21,10 +30,6 @@ CFG_FLAG(menu_autoload, "menu_autoload", "dev", false, "VOTVCOOP_MENU_AUTOLOAD",
     "under a player who asked for the main menu.")
 CFG_FLAG(static_2nd_player, "static_2nd_player", "dev", false, nullptr,
     "Spawn a static second-player puppet for camera/pose testing.")
-CFG_FLAG(freecam, "freecam", "dev", false, nullptr,
-    "Enable the freecam toggle.")
-CFG_FLAG(spawn_menu_unlock, "spawn_menu_unlock", "dev", false, nullptr,
-    "Unlock the native spawn menu while in a coop session.")
 // The version-port tooling's rows, their own file.
 #include "coop/config/config_registry_rows_dev_port.inc"
 CFG_FLAG(desk_diag, "desk_diag", "dev", false, "VOTVCOOP_DESK_DIAG",
@@ -62,8 +67,10 @@ CFG_FLAG(meadow_selftest, "meadow_selftest", "dev", false, "VOTVCOOP_MEADOW_SELF
     "Autonomous selftest: the laptop signal database lane, every writer on the host and a client's row.")
 CFG_FLAG(lid_drill, "lid_drill", "dev", false, "VOTVCOOP_LID_DRILL",
     "Autonomous drill: the portable PC's lid, opened on the host and closed on the client.")
-CFG_FLAG(laptop_power_drill, "laptop_power_drill", "dev", false, "VOTVCOOP_LAPTOP_POWER_DRILL",
-    "Autonomous drill: the stationary laptop's power, pressed on each peer; a replay must not come back as an edge.")
+CFG_FLAG(laptop_power_measure, "laptop_power_measure", "dev", false, "VOTVCOOP_LAPTOP_POWER_MEASURE",
+    "Measure (BOTH peers, one client): the base computer's power chain. Each peer logs every followed entry of its "
+    "graph; the host presses it on and off, reads the graph's idle call rate, and throws the light breaker in each "
+    "delay of a boot. Lines tagged laptop-power-measure:; the host's verdict line carries the readings.")
 CFG_FLAG(selftest_break_runtime_layer, "selftest_break_runtime_layer", "dev", false, "VOTVCOOP_SELFTEST_BREAK_RUNTIME_LAYER",
     "Red arm of the runtime-layer selftest: its first SetValue is skipped, so every check that reads the value it would have set must fail.")
 CFG_FLAG(selftest_break_quoting, "selftest_break_quoting", "dev", false, "VOTVCOOP_SELFTEST_BREAK_QUOTING",
@@ -86,10 +93,22 @@ CFG_FLAG(selftest_break_build_trust, "selftest_break_build_trust", "dev", false,
     "Makes the build-trust selftest fail one check on purpose (a red arm).")
 CFG_FLAG(build_trust_test_key, "build_trust_test_key", "dev", false, "VOTVCOOP_BUILD_TRUST_TEST_KEY",
     "Trust the build-trust selftest's TEST key as a release key on this peer, so a rig build signed with it reads "
-    "as official here. Never set on a player's install.")
-CFG_FLAG(build_claim_foreign, "build_claim_foreign", "dev", false, "VOTVCOOP_BUILD_CLAIM_FOREIGN",
-    "Send this peer's Join with its build hash's first byte flipped, so a host reads it as another build (an arm of "
-    "the build-trust drill).")
+    "as a release here. Never set on a player's install.")
+CFG_STRING(build_claim_file, "build_claim_file", "dev", "", "VOTVCOOP_BUILD_CLAIM_FILE", false,
+    "What this peer says about its build, in place of its own main.dll.sig. none: its hash with no signature. An "
+    "absolute path: the hash and signature of that file, taken only when the test key signed it over a hash that "
+    "begins with TEST. Read once at start.")
+CFG_ROWFLAGS(build_claim_file, kRowPersonText)
+CFG_ENUM(buildmark_drill, "buildmark_drill", "dev", "off", "off|list|send|page|browser", "VOTVCOOP_BUILDMARK_DRILL",
+    "Drill of the build mark. list: prints each player's mark from the roster when it changes, and the Players page's "
+    "picked player while it is open. send (the host): the same, and one BuildSignature to a client whose world is ready. "
+    "page (a client): the same, and opens the Players page and picks the host's card, then its own. browser (solo, main "
+    "menu, drill_cursor on, build_trust_test_key on, net.master_custom at tools/fake_master.py --build-marks): picks each "
+    "of its rows and reads More info's Multivoid line; says 'rig: VERDICT buildmark-browser'. Writes nothing.")
+CFG_ENUM(buildmark_red, "buildmark_red", "dev", "off", "off|trust|row|hash|browser|size", "VOTVCOOP_BUILDMARK_RED",
+    "Developer red arm of the build mark's proof: never set on a player's install. trust: a host takes any signature as "
+    "good. row: a host leaves a player's mark out of the roster row. hash: a host marks by an equal hash instead of a "
+    "signature. browser: a server list row's claim is not checked. size: a host takes a signature of any size.")
 CFG_FLAG(selftest_break_identity, "selftest_break_identity", "dev", false, "VOTVCOOP_SELFTEST_BREAK_IDENTITY",
     "Makes the identity selftest's key-write case fail on purpose (a red arm).")
 CFG_ENUM(subject_drill, "subject_drill", "dev", "off", "off|insert|own|carry|carryred", "VOTVCOOP_SUBJECT_DRILL",
@@ -150,7 +169,8 @@ CFG_FLAG(pi0_selftest, "pi0_selftest", "dev", false, "VOTVCOOP_PI0_SELFTEST",
 CFG_FLAG(hurt_flash_gc_probe, "hurt_flash_gc_probe", "dev", false, "VOTVCOOP_HURT_FLASH_GC_PROBE",
     "Probe (the peer that draws a puppet): a garbage collection is forced as each hurt flash starts, and "
     "the class of slot 0's material on both body meshes is logged before the flash and after its restore "
-    "-- one [HFG] line each -- so a skin material collected during the flash shows as a changed class.")
+    "-- one [HFG] line each -- so a skin material collected during the flash shows as a changed class; "
+    "a collected picture does not, hurt_tint_drill compares those.")
 CFG_FLAG(death_seam_census, "death_seam_census", "dev", false, "VOTVCOOP_DEATH_SEAM_CENSUS",
     "Probe: every element end the death seam announces, one [DEATH] line each -- the element's type "
     "and id, mirror or local, destroyed or streamed out, and its class -- to pair with the lanes' own "
@@ -171,13 +191,24 @@ CFG_FLAG(egg_drill, "egg_drill", "dev", false, "VOTVCOOP_EGG_DRILL",
     "npc lane's largest population); the client says how many NPC mirrors it holds every 5 s and "
     "DONE 30 s after more than 100 exist, so the run's [perf] lines show what the eggs cost it. "
     "MUTATES the world (an event), so it is armed per run.")
-CFG_ENUM(command_drill, "command_drill", "dev", "off", "off|on|red|grant|grantred|hostdeny", "VOTVCOOP_COMMAND_DRILL",
+CFG_ENUM(command_drill, "command_drill", "dev", "off", "off|on|red|grant|grantred|hostdeny|spot|goto|gotored|gotodeny|gotostate|perm|permred",
+    "VOTVCOOP_COMMAND_DRILL",
     "Commands drill: once its world is ready, this peer submits /help and an unknown command, then a "
     "line one byte too long for a request (and, on the host, one of exactly the limit), then (a "
     "client) six unknown commands at once, and checks the replies in order. red expects a wrong first "
     "line, so it must fail. grant / grantred: a client runs a command and reports whether the host's "
     "permissions allowed it (grant: one the rig's fixture grants; grantred: one it does not); hostdeny: "
-    "the host runs a command its own permission file denies it and reports the refusal.")
+    "the host runs a command its own permission file denies it and reports the refusal; spot: the host "
+    "alone, with [dev] spots on, saves the place it stands at by /save. goto / gotored "
+    "/ gotodeny / gotostate (the host, a client and a second client that stands; the host grants the client "
+    "the tp nodes with /mv and revokes them at the end, gotodeny grants nothing): players "
+    "are moved to players by /tp and /tphere and the peer that ran the command judges it; gotored "
+    "expects the host's pose and must fail; gotodeny expects both refused; gotostate logs what /tp does "
+    "to a standing, ragdolled and dead caller, and that a seated caller is refused and stays. perm / "
+    "permred (the host and a client): the host grants the client multivoid.kick with /mv and takes it "
+    "back; the client sees the projected bit set, then clear, in the host's writes, with no rejoin; "
+    "permred makes the host send the bits from before the grant, so the client fails at its first "
+    "write after the grant.")
 CFG_ENUM(mv_drill, "mv_drill", "dev", "off", "off|on|red", "VOTVCOOP_MV_DRILL",
     "Drill (BOTH peers): /mv end to end -- on runs the script, red expects a wrong reply at step 5.1.")
 CFG_ENUM(stats_probe, "stats_probe", "dev", "off", "off|on|red", "VOTVCOOP_STATS_PROBE",
@@ -186,10 +217,16 @@ CFG_ENUM(stats_probe, "stats_probe", "dev", "off", "off|on|red", "VOTVCOOP_STATS
 CFG_ENUM(stat_order_drill, "stat_order_drill", "dev", "off", "off|on|red|redjoin", "VOTVCOOP_STAT_ORDER_DRILL",
     "Drill (the HOST): order and query a client's stats and effects and check every answer -- red expects a wrong "
     "answer, redjoin the host's effect on the joiner.")
-CFG_ENUM(bug_report_drill, "bug_report_drill", "dev", "off", "off|on|red", "VOTVCOOP_BUG_REPORT_DRILL",
-    "The bug-report drill: plants values, saves a report, opens it and judges it (red: plants an address unmarked).")
+CFG_ENUM(bug_report_drill, "bug_report_drill", "dev", "off", "off|on|red|names|namesred", "VOTVCOOP_BUG_REPORT_DRILL",
+    "The bug-report drill: plants values, saves a report, opens it and judges it (red: plants an address unmarked). "
+    "names (BOTH peers, each with its own distinctive net.nick, the host with net.lobby_name and net.description set and a "
+    "save slot of a distinctive name): the host kicks the client with a reason, then each peer saves a report and a control "
+    "report with the name rules off, and prints where; judge_zips.py judges the four zips. namesred types the own name into the form.")
 // The cheat tools drill: its own file, one concept.
 #include "coop/config/config_registry_rows_dev_cheat.inc"
+#include "coop/config/config_registry_rows_dev_rights.inc"
+#include "coop/config/config_registry_rows_dev_world_cheats.inc"
+#include "coop/config/config_registry_rows_dev_spawn_menu.inc"
 CFG_ENUM(grants_drill, "grants_drill", "dev", "off", "off|grant|none|hostdeny", "VOTVCOOP_GRANTS_DRILL",
     "The local grants drill: checks this machine's dev grants against an arm's expectation.")
 CFG_ENUM(grants_drill_expect, "grants_drill_expect", "dev", "same", "same|grant|none|hostdeny",
@@ -214,13 +251,12 @@ CFG_FLAG(ban_drill, "ban_drill", "dev", false, "VOTVCOOP_BAN_DRILL",
 CFG_FLAG(ban_drill_stale_token, "ban_drill_stale_token", "dev", false, "VOTVCOOP_BAN_DRILL_STALE_TOKEN",
     "Ban drill's red arm: aim the ban with a generation one past the slot's, so the token check "
     "refuses it and the drill reports FAIL.")
-CFG_ENUM(settings_drill, "settings_drill", "dev", "off", "off|nameplate|nickcolor|flags|scale|font|voicemode|voicevolume|server|serverjoin|serverred|servercmd|servercmdred|servercmdspellred|red", "VOTVCOOP_SETTINGS_DRILL",
+CFG_ENUM(settings_drill, "settings_drill", "dev", "off", "off|nameplate|nickcolor|flags|voicemode|voicevolume|server|serverjoin|serverred|servercmd|servercmdred|servercmdspellred|red", "VOTVCOOP_SETTINGS_DRILL",
     "Developer: a settings step after the session starts, one token per step; the server steps (server, "
     "serverjoin, serverred, servercmd, servercmdred, servercmdspellred) exercise the host's voice range, each red by a designed failure. "
     "nameplate: the "
     "nameplate row to hidden (the client logs both announces). nickcolor: the nick colour to the "
-    "per-surface default. flags: the chat peer-actions flag off and the netstats flag on. "
-    "scale: ui.scale to 1.50. font: the first font role's family. "
+    "per-surface default. flags: the shared-work lines' row to off and the netstats flag on. "
     "voicemode: voice.mode to activation. voicevolume: voice.volume to 0.50. "
     "server: after the client's world is up the host sets voice.distance_cm to 6000, then resets it; "
     "the client's log shows each value arrive. serverjoin: the host sets it before any client "
@@ -250,7 +286,7 @@ CFG_ENUM(hookdrag_role, "hookdrag_role", "dev", "host", "host|client|both", "VOT
     "prop to itself: two host constraints on one body when they stand together). Set the same "
     "value on BOTH peers.")
 CFG_FLAG(inventory_selftest, "inventory_selftest", "dev", false, nullptr,
-    "Autonomous selftest: player inventory sync.")
+    "Autonomous selftest: player inventory sync. It appends container slots to the running world's save object.")
 CFG_FLAG(starterkit_test, "starterkit_test", "dev", false, nullptr,
     "Autonomous selftest: starter kit issuance.")
 CFG_FLAG(reseed_orphan_selftest, "reseed_orphan_selftest", "dev", false, nullptr,
@@ -265,6 +301,12 @@ CFG_FLAG(pile_delta_probe, "pile_delta_probe", "dev", false, nullptr,
     "Diagnostic probe: trash pile delta events.")
 CFG_FLAG(garbage_pickup_probe, "garbage_pickup_probe", "dev", false, nullptr,
     "Diagnostic probe: garbage pickup path.")
+CFG_FLAG(garbage_rejoin_drill, "garbage_rejoin_drill", "dev", false, "VOTVCOOP_GARBAGE_REJOIN_DRILL",
+    "Drill (BOTH peers; run with mp.py --rehost): the client keeps its process across the host's restart, and in the second "
+    "world a garbage container's ReceiveTick must still be cancelled (red: garbage_match_pointer).")
+CFG_FLAG(garbage_match_pointer, "garbage_match_pointer", "dev", false, "VOTVCOOP_GARBAGE_MATCH_POINTER",
+    "Red arm for the garbage rejoin drill (CLIENT): the garbage container is known by its class's pointer as the install "
+    "found it, so after a second join its body runs again.")
 CFG_FLAG(world_actor_trace, "world_actor_trace", "dev", false, nullptr,
     "Diagnostic trace: the client-side world-actor mirror drive, once a second per mirror. Costs "
     "two extra location reads per mirror per second while on.")
@@ -293,9 +335,8 @@ CFG_FLAG(flashlight_log, "flashlight_log", "dev", false, nullptr,
 CFG_FLAG(kerfur_census, "kerfur_census", "dev", false, nullptr,
     "Diagnostic census: kerfur units and their identity records.")
 CFG_FLAG(object_overlay, "object_overlay", "dev", false, nullptr,
-    "Debug overlay: object/entity markers.")
-CFG_FLAG(ragdoll_bone_overlay, "ragdoll_bone_overlay", "dev", false, nullptr,
-    "Debug overlay: ragdoll bone positions.")
+    "Object labels: a label over each nearby object. The object_overlay_* rows choose what a label says and how far "
+    "the labels reach.")
 CFG_FLAG(puppet_head_probe, "puppet_head_probe", "dev", false, nullptr,
     "Diagnostic probe: puppet head/aim pose.")
 CFG_FLAG(native_pile_inert_probe, "native_pile_inert_probe", "dev", false, nullptr,
@@ -378,6 +419,22 @@ CFG_ENUM(world_roll_drill, "world_roll_drill", "dev", "off",
     "joiner's copy must show it within 20 s, and then the joiner's own toggle, as its noon would run it with "
     "a red sky live, must be refused, its sky still red. Run it on a fresh host world; every refused step is "
     "logged and ends the arm as invalid.")
+CFG_FLAG(particle_workers_red, "particle_workers_red", "dev", false, "VOTVCOOP_PARTICLE_WORKERS_RED",
+    "Developer red arm: never set. The colliding particles stay on the engine's worker threads, so a particle component "
+    "stopped inside the physics step can hang the game for good.")
+CFG_ENUM(strike_drill, "strike_drill", "dev", "off", "off|on", "VOTVCOOP_STRIKE_DRILL",
+    "Drill (BOTH peers, one client), lightning: the host forces rain and bears three lightning analyzers, on "
+    "sand, 5 m from the client's puppet and 5 m from itself; each strike must cross to the client, do nothing "
+    "to its world and be heard sparking first, and the near one must hurt it once. Then the client's own "
+    "church roll must be refused, and the host's must reach the client's puppet. It ends on 'rig: VERDICT "
+    "strike'.")
+CFG_ENUM(strike_red, "strike_red", "dev", "none", "none|no_send|own_damage|own_roll|host_only|no_sparks|visited",
+    "VOTVCOOP_STRIKE_RED",
+    "Drill red arms (BOTH peers) of strike_drill, each of which must make it FAIL: no_send, the host does not "
+    "send its strikes; own_damage, a client's strikes are not muted; own_roll, a client's church roll is not "
+    "refused; host_only, a roll picked for a client serves no one; no_sparks, the analyzer's sparks are not "
+    "sent. visited is level_visit_drill's: the storm picks a player in a visited map too, and its client, host and "
+    "alone arms must FAIL.")
 CFG_ENUM(pry_drill, "pry_drill", "dev", "off", "off|host|client|join",
     "VOTVCOOP_PRY_DRILL",
     "Drill (BOTH peers): a stuck pryable (a sign, a torch holder) pried off its wall by its own "
@@ -438,7 +495,7 @@ CFG_FLAG(log_drill, "log_drill", "dev", false, "VOTVCOOP_LOG_DRILL",
 CFG_STRING(throw_drill, "throw_drill", "dev", "", "VOTVCOOP_THROW_DRILL", false,
     "Drill (BOTH peers): a container a client throws keeps its contents on the host. run -- the host fills a backpack "
     "before the client's puppet, the client throws it, the host's copy must match; fish -- the same with a fishing "
-    "crate, which stocks itself when born; red and gone -- with "
+    "crate, which stocks itself when born (its red: container_birth_stock=1 on the host); red and gone -- with "
     "container_birth_skip_slice=1 on the client, the copy stays empty (red) or the host kicks the thrower (gone). "
     "The host's DONE line ends it.")
 CFG_FLAG(award_share_off, "award_share_off", "dev", false, "VOTVCOOP_AWARD_SHARE_OFF",
@@ -456,18 +513,21 @@ CFG_FLAG(coast_fallback_off, "coast_fallback_off", "dev", false, "VOTVCOOP_COAST
 CFG_FLAG(impact_far_off, "impact_far_off", "dev", false, "VOTVCOOP_IMPACT_FAR_OFF",
     "Developer red: the host plays and sends a prop's impact only within its own camera's 85 m, as the game does; a box "
     "landing beside a client far from the host is then silent there (coop/world/sound_relay).")
-CFG_FLAG(client_park_rest, "client_park_rest", "dev", false, "VOTVCOOP_CLIENT_PARK_REST",
-    "Phase 1 of the host physics model (BOTH peers set it alike): a client's copy of a resting prop is parked at the host's pose "
-    "with no physics of its own, and a client's puppet's touch on the host is a push the host streams (coop/props/prop_rest_park).")
-CFG_FLAG(drive_buffer_off, "drive_buffer_off", "dev", false, "VOTVCOOP_DRIVE_BUFFER_OFF",
-    "Developer red: a host-streamed prop's copy follows the rows by their arrival, one row's gap behind, as before; a fast "
-    "prop's copy then stops and jumps as rows bunch (coop/props/prop_drive_stream).")
-CFG_INT(drive_buffer_ms, "drive_buffer_ms", "dev", 60, 0, 500, "VOTVCOOP_DRIVE_BUFFER_MS",
-    "How far behind the syncer's newest possible row a host-streamed prop's copy is drawn, in ms of the syncer's clock: the "
-    "rows' bunching it absorbs (coop/props/prop_drive_stream).")
+CFG_FLAG(client_park_rest, "client_park_rest", "dev", true, "VOTVCOOP_CLIENT_PARK_REST",
+    "The host physics model (BOTH peers set it alike): a client's copy of a resting prop is held at the host's pose by its "
+    "body's axis lock, and a client's puppet's touch on the host is a push the host streams (coop/props/prop_rest_park). "
+    "Off is the developer red: copies run their own physics at rest, so what a client disturbs rests where its own "
+    "physics leaves it (entity_probe parkrest).")
 CFG_FLAG(nail_guard_off, "nail_guard_off", "dev", false, "VOTVCOOP_NAIL_GUARD_OFF",
     "Developer red: no peer reads a nail as pinning a prop to the world, so a client's grab and push of one are taken, "
     "and the host takes a client's nail into a prop that is held or moving (entity_probe pinned's and nailheld's red).")
+CFG_FLAG(nail_ask_old, "nail_ask_old", "dev", false, "VOTVCOOP_NAIL_ASK_OLD",
+    "Developer red: a client's own nail is destroyed with its drop, so a loose nail lands beside the host's, and the host "
+    "destroys a nail stuck in one surface (entity_probe nailhammer's red).")
+CFG_FLAG(container_birth_stock, "container_birth_stock", "dev", false, "VOTVCOOP_CONTAINER_BIRTH_STOCK",
+    "Developer red of the throw drill's fish mode (the HOST): never set. The host's copy of a container a client throws keeps its "
+    "own loot, as before Ghezra/Multivoid issue #84, so a fishing crate stocks itself on every throw and the copy holds more "
+    "records than the thrower's.")
 CFG_FLAG(container_birth_skip_slice, "container_birth_skip_slice", "dev", false, "VOTVCOOP_CONTAINER_BIRTH_SKIP_SLICE",
     "Developer: a container this client throws sends no contents slice (the throw drill's red and gone).")
 CFG_STRING(fall_drill, "fall_drill", "dev", "", "VOTVCOOP_FALL_DRILL", false,
@@ -497,9 +557,8 @@ CFG_INT(bind_wait_red, "bind_wait_red", "dev", 0, 0, 1, "VOTVCOOP_BIND_WAIT_RED"
     "Developer red arm: never set. 1 makes the bind wait refuse every hold, so a message for a prop whose bind is "
     "deferred is dropped and counted as never bound, so the drills that count what the wait replayed must fail.")
 CFG_FLAG(window_proc_red, "window_proc_red", "dev", false, "VOTVCOOP_WINDOW_PROC_RED",
-    "Developer red arm: never set. 1 makes game_window_proc never subclass the game window, so no key reaches a "
-    "native text field and the server browser selftest's INPUT TYPE phase must FAIL with \"the characters did not "
-    "arrive\".")
+    "Developer red arm: never set. 1 makes game_window_proc never subclass the game window, so no message reaches the "
+    "message filter: no hotkey, and no Escape for the native screens, which read it as a window message.")
 CFG_FLAG(prop_act_mre_open_off, "prop_act_mre_open_off", "dev", false, "VOTVCOOP_PROP_ACT_MRE_OPEN_OFF",
     "Developer red arm: never set (HOST). 1 makes the host skip rolling the contents of an MRE a client opens or a first "
     "aid kit it unpacks, so the act drill's honest phase must FAIL at the mre step with \"the host processed the commit "
@@ -537,17 +596,27 @@ CFG_FLAG(drone_call_drill, "drone_call_drill", "dev", false, "VOTVCOOP_DRONE_CAL
     "second press, and the client's DONE line says whether the drone flew on its copy; the host logs its "
     "drone's changes. "
     "Lines tagged [DRONE-CALL-DRILL].")
+CFG_FLAG(sat_console_solo_off, "sat_console_solo_off", "dev", false, "VOTVCOOP_SAT_CONSOLE_SOLO_OFF",
+    "Developer red arm of the SAT console drill (solo, the host): never set. The host drains its consoles' lines only while a "
+    "peer is connected, as before, so with no one joined its tw.check never shows and the drill must say FAIL.")
+CFG_FLAG(sat_console_last_leave_off, "sat_console_last_leave_off", "dev", false, "VOTVCOOP_SAT_CONSOLE_LAST_LEAVE_OFF",
+    "Developer red arm of the SAT console drill (rejoin, the host): never set. The last client's leave discards every "
+    "console's terminal and forgets its lines, as the session's end does, so the returning client's sd.calall starts a "
+    "run of its own and the drill must say FAIL.")
+CFG_ENUM(sat_console_drill_life, "sat_console_drill_life", "dev", "1", "1|2", "VOTVCOOP_SAT_CONSOLE_DRILL_LIFE",
+    "Which life of the SAT console drill's rejoining client this process is: the rig sets 2 when it restarts that client "
+    "after the line '[SAT-DRILL] client: leaving mid-command'.")
 CFG_STRING(sat_console_drill, "sat_console_drill", "dev", "", "VOTVCOOP_SAT_CONSOLE_DRILL", false,
     "Drill (BOTH peers): run -- a client types sd.cal, sauce.get and sv.hash at its SAT console; the host runs "
-    "them on the terminal it keeps for that console and sends the lines back. rejoin -- the client leaves in the "
-    "middle of an sd.calall (run with --rejoin-marker) and, back, is told its terminal is busy and gets the "
-    "run's lines again. discard -- the only client leaves in the middle (run with --rejoin-marker and no observer): the "
-    "session ends and the host checks, in the next one, that the discarded terminal's run stopped and it went at a "
-    "GC. holds -- the host enters one SAT console and the client another: both must be held, then the client entering "
+    "them on the terminal it keeps for that console and sends the lines back. rejoin -- the only client leaves in the "
+    "middle of an sd.calall (run with --rejoin-marker and --rejoin-env VOTVCOOP_SAT_CONSOLE_DRILL_LIFE=2), the host's "
+    "run goes on, and the client, back, is told its terminal is busy and gets the run's lines again (red: "
+    "sat_console_last_leave_off=1 on the host). holds -- the host enters one SAT console and the client another: both must be held, then the client entering "
     "the host's console must be refused with the host's hold kept (red: sat_console_one_key=1 on both). conflict -- "
     "the host zeroes five dishes, the client types sd.calall at its console, and the host's own sd.calall at another "
     "console must be refused with the running console's name; conflict_red -- the client types a line that ends at "
-    "once, so the host's must run and the drill must FAIL. Lines tagged [SAT-DRILL].")
+    "once, so the host's must run and the drill must FAIL. solo (the host alone, no client) -- the host enters a console "
+    "and types tw.check, which the lane must run and show on that console. Lines tagged [SAT-DRILL].")
 CFG_FLAG(sat_console_one_key, "sat_console_one_key", "dev", false, "VOTVCOOP_SAT_CONSOLE_ONE_KEY",
     "Developer red arm: never set (BOTH peers). 1 makes every SAT console claim the one key \"sat\", as before each "
     "had its own, so the SAT console drill's holds arm must FAIL: the second console is refused.")
@@ -588,14 +657,6 @@ CFG_STRING(notebook_drill, "notebook_drill", "dev", "", "VOTVCOOP_NOTEBOOK_DRILL
     "--observer) reads the page too. rejoin -- the same, and the client's first life ends on \"client LIFE DONE\"; its "
     "second life reads the page from the snapshot. red -- the editor is closed with the game's discard (skipEdit), "
     "so no page is carried and the host's read must fail. Lines tagged [NOTE-DRILL]; each peer's DONE line ends it.")
-CFG_FLAG(laptop_cable_bind_off, "laptop_cable_bind_off", "dev", false, "VOTVCOOP_LAPTOP_CABLE_BIND_OFF",
-    "Leave the base PC's cable endpoints as authored (cable drill red arm).")
-CFG_FLAG(laptop_part_hold_off, "laptop_part_hold_off", "dev", false, "VOTVCOOP_LAPTOP_PART_HOLD_OFF",
-    "Red arm for the laptop part drill: disable equipment replication.")
-CFG_STRING(laptop_part_drill, "laptop_part_drill", "dev", "", "VOTVCOOP_LAPTOP_PART_DRILL", false,
-    "Walk one peer to the base PC while the other observes. host/client exercise all five parts. "
-    "host-case/client-case or host-zip/client-zip pull one cable to its limit on a fresh setup. "
-    "host-throw/client-throw use the fire input to throw the mouse.")
 CFG_STRING(laptop_tab_drill, "laptop_tab_drill", "dev", "", "VOTVCOOP_LAPTOP_TAB_DRILL", false,
     "Drill (BOTH peers): everyone sees the tab the base computer's user is on. The user walks to the PC with the "
     "director, enters it and switches tabs; the other peer judges the LAST tab on arrival of a state carrying it. tab "
@@ -650,26 +711,16 @@ CFG_FLAG(force_kerfur_unmap, "force_kerfur_unmap", "dev", false, nullptr,
 CFG_FLAG(force_save_churn, "force_save_churn", "dev", false, nullptr,
     "Test driver: force save churn (identity stress).")
 
-// The two atlas drill knobs. The atlas watch ships two silent-degradation detectors, and a
-// detector nobody has watched go red is decoration; each of these forces the exact condition
-// one detector exists to catch, so the drill is a launch away instead of a source edit plus a
-// rebuild, the difference between a drill that gets re-run after the next refactor and one
-// that does not. Both default off; neither is reachable from any UI.
-CFG_INT(atlas_texmax_drill, "atlas_texmax_drill", "dev", 0, 0, 8192,
-    "VOTVCOOP_ATLAS_TEXMAX",
-    "Override the font atlas size ceiling (0 = the shipped one: 2048, 4096 under a script face). Set 256 to starve "
-    "the packer and prove the pack-failure detector fires.")
 // The receive boundary's drills (admission forgery, the hostile-peer drill): their own file, one
 // concept, included as _dev_port.inc is above.
 #include "coop/config/config_registry_rows_dev_boundary.inc"
 CFG_FLAG(l10n_selftest_red, "l10n_selftest_red", "dev", false, "VOTVCOOP_L10N_SELFTEST_RED",
     "The l10n selftest's red arm: one expected plural form is made wrong, so the selftest says FAIL "
     "and the rig's verdict reads it. Changes nothing else.")
-CFG_FLAG(atlas_no_exclude_drill, "atlas_no_exclude_drill", "dev", false,
-    "VOTVCOOP_ATLAS_NO_EXCLUDE",
-    "Drop GlyphExcludeRanges from every font source, so the faces bake their whole "
-    "cmaps. Proves the superset invariant fires. Breaks name folding -- drill only.")
-
+CFG_FLAG(l10n_sink_log, "l10n_sink_log", "dev", false, "VOTVCOOP_L10N_SINK_LOG",
+    "Log each interface text a native screen or the feed drew that did not come through the catalogue "
+    "(`l10n-sink: RAW ...`, once per distinct text). Reads only under ui.language=en_XA, where every looked-up "
+    "line is wrapped in [[ ]]. Changes nothing else.")
 // The native-UI probe, two knobs on purpose: the read half answers the questions the native
 // server browser's design left unmeasured and touches nothing, while the write rung, the one
 // that decides the screen's placement, writes into the live shipped widget switcher, and a
@@ -678,41 +729,47 @@ CFG_FLAG(atlas_no_exclude_drill, "atlas_no_exclude_drill", "dev", false,
 CFG_FLAG(native_ui_probe, "native_ui_probe", "dev", false, "VOTVCOOP_NATIVE_UI_PROBE",
     "Diagnostic probe (READ-ONLY): UMG class/function resolution census, donor "
     "residency, the ui_menu switcher child map, and the count of frames presented "
-    "while no world exists (decides whether the ImGui overlay substrate is retirable).")
-CFG_FLAG(native_text_probe, "native_text_probe", "dev", false, "VOTVCOOP_NATIVE_TEXT_PROBE",
-    "Diagnostic probe, and it WRITES: adds a UEditableTextBox to the live native "
-    "browser panel, focuses it, POSTS characters into the game window, reads the "
-    "field's own Text back, and removes it. Answers the one fact every native "
-    "text-entry design forks on -- whether Slate routes keystrokes into a hand-wired, "
-    "never-Initialize()d widget tree. Asserts on the TEXT, never on HasKeyboardFocus, "
-    "which was measured lying about a field that was live at the time.")
+    "while no world exists.")
+CFG_ENUM(native_text_probe, "native_text_probe", "dev", "off", "off|ladder|look", "VOTVCOOP_NATIVE_TEXT_PROBE",
+    "Diagnostic probe, and it WRITES. ladder: adds a UEditableTextBox to the live native "
+    "browser panel once per rung, each time focused a different way (same tick, after "
+    "layout, SetUserFocus, SetInputMode_UIOnlyEx, key-down, none), POSTS characters into "
+    "the game window, reads the field's own Text back, and removes it. Answers which "
+    "way, if any, lets Slate route keystrokes into a hand-wired widget tree. Asserts on "
+    "the TEXT, never on HasKeyboardFocus, which was measured lying about a live field. "
+    "look: names the parts of a text box's style, lists the game's own text boxes, and "
+    "holds three fields on the panel for a screenshot (an unstyled box, one styled from "
+    "a game box, our native text field), then removes them.")
+CFG_FLAG(native_click_probe, "native_click_probe", "dev", false, "VOTVCOOP_NATIVE_CLICK_PROBE",
+    "Diagnostic probe, and it WRITES: adds a Button and an EditableTextBox to the live "
+    "native browser panel, one at a time, clicks them by posted mouse messages (the OS "
+    "cursor is untouched) and removes them. Reads whether a delegate bound to our button "
+    "catches 5 of 5 clicks (and 0 with no bind), and whether the click alone focuses the "
+    "box so posted characters land in it. Its last arm, aim, moves a small button over "
+    "nine places of the window and counts the clicks that land at the drills' own aim "
+    "and at two points computed from the viewport.")
+CFG_FLAG(drill_cursor, "drill_cursor", "dev", false, "VOTVCOOP_DRILL_CURSOR",
+    "Test instrument: while a drill holds its posted-mouse pointer, the game's cursor "
+    "reads (user32 GetCursorPos) answer that point instead of the OS cursor, so Slate "
+    "hovers and completes a click on a posted press and release. The real cursor is "
+    "never moved. Needed by native_click_probe's OnClicked count and any drill that "
+    "clicks a real button.")
 CFG_FLAG(native_ui_probe_write, "native_ui_probe_write", "dev", false,
     "VOTVCOOP_NATIVE_UI_PROBE_WRITE",
     "RUNG 1 of native_ui_probe, and it WRITES: adds a throwaway UUserWidget to the "
     "live ui_menu widget switcher, shows it for ~2 s, then restores the previous "
     "active index and removes it. Main menu only, never with a session up. Requires "
     "native_ui_probe=1.")
-// The native server browser is the default, permanently. This row is not a dev flag and not
-// a trial: it is the user-facing fallback switch. On, the default, means the multiplayer
-// button opens the native screen, drawn inside the game's own menu, obeying its palette and
-// carrying its button sounds. Off is the deliberate way back to the overlay browser, which
-// stays as the spare, a product decision about what the player wants. The known limit of the
-// fallback: reaching it costs an ini edit plus a restart, so a player whose native browser
-// breaks cannot fall back during the session that broke.
-CFG_FLAG(browser_native, "browser_native", "ui", true, "VOTVCOOP_BROWSER_NATIVE",
-    "Use the native in-game server browser (drawn inside VOTV's own menu). Turn this off "
-    "to fall back to the older overlay browser; the change needs a restart.")
 CFG_FLAG(browser_autoopen, "browser_autoopen", "dev", false, "VOTVCOOP_BROWSER_AUTOOPEN",
     "Show the native browser as soon as it is built, without a click -- an autonomous "
-    "run cannot press the MULTIPLAYER button. Requires browser_native=1.")
-CFG_FLAG(host_window_autoopen, "host_window_autoopen", "dev", false, "VOTVCOOP_HOST_WINDOW_AUTOOPEN",
-    "Show the native HOST GAME window as soon as it is built, without a click -- the same "
-    "reason browser_autoopen exists, for the screen the browser's Host button will open. "
-    "Requires browser_native=1.")
+    "run cannot press the Join a game button.")
+CFG_FLAG(browser_selftest, "browser_selftest", "dev", false, "VOTVCOOP_BROWSER_SELFTEST",
+    "Drill (solo, at the main menu, browser_autoopen and drill_cursor on): the native browser checks itself once it is "
+    "shown -- scroll, tabs, table, rows, keys, Back -- with posted window messages.")
 CFG_ENUM(browser_state_drill, "browser_state_drill", "dev", "off", "off|green|red_prior|red_block|red_hold|red_hide|red_bound",
     "VOTVCOOP_BROWSER_STATE_DRILL",
-    "Drill (solo, at the main menu, native browser on, browser_autoopen off): opens the native browser, then "
-    "judges that a first Show with no page to return to does not open, that the game reports the MULTIPLAYER "
+    "Drill (solo, at the main menu, browser_autoopen off): opens the native browser, then "
+    "judges that a first Show with no page to return to does not open, that the game reports the Join a game "
     "button HitTestInvisible while it shows, that one failed read "
     "of the switcher's active index leaves it shown, that a real move to another page still closes it, that a "
     "Hide whose own read fails holds and then restores the page, and that reads failing for good make it give "
@@ -720,41 +777,30 @@ CFG_ENUM(browser_state_drill, "browser_state_drill", "dev", "off", "off|green|re
     "'red_block', 'red_hold', 'red_hide' and 'red_bound' "
     "(developer red arms, never set) switch off one fix each; each expects FAIL on its own leg. "
     "'rig: VERDICT browser-state'. Writes the switcher index.")
-CFG_ENUM(browser_filter_drill, "browser_filter_drill", "dev", "off", "off|green|red_incompatible|red_locked|red_ini|red_hint",
-    "VOTVCOOP_BROWSER_FILTER_DRILL",
-    "Drill (solo, at the main menu, native browser on, browser_autoopen off, net.masters at a master that lists "
-    "incompatible and locked servers, e.g. tools/fake_master.py --mismatch-every): presses the browser's 'Hide "
-    "incompatible' and 'Hide locked' boxes with posted mouse messages and judges that each press leaves both boxes, "
-    "the ini file's rows and the list as the master's own rows give. 'green' clears both first, then checks "
-    "incompatible, unchecks it, checks locked and checks both, judging too that the status pane explains each box under "
-    "the pointer. The red arms (developer only, never set) each break one thing and expect FAIL on the first press that uses it: "
-    "red_incompatible and red_locked leave that box's servers in the list, red_ini skips the ini write, red_hint sets no "
-    "explanation. 'rig: VERDICT browser-filter'. Writes the two browser.hide_* rows.")
-CFG_ENUM(f1_tour_drill, "f1_tour_drill", "dev", "off", "off|on|red_skip", "VOTVCOOP_F1_TOUR_DRILL",
-    "Drill (the host, the client or both, driven by the rig's f1tour verb): after the peer's readiness line "
-    "(the host's hosting, the client's joined) it opens the F1 menu and selects each pane the menu offers "
-    "that peer, in tree order, logging 'f1-probe <cat>|<sub> hscroll_px=<n> frame_px=<n>' and 'f1-tour: PAGE "
-    "<cat>|<sub>', then waits for the rig's multivoid-f1tour.next file beside the exe before the next pane. "
-    "'rig: VERDICT f1-tour': PASS when every offered pane was shot, FAIL naming a pane offered but not toured, "
-    "INVALID when a pane never draws or the rig's file never comes. 'red_skip' (developer red arm, never set) "
-    "leaves the last pane out and expects FAIL. The developer's own categories are not toured. Opens the menu.")
-CFG_ENUM(f1_search_drill, "f1_search_drill", "dev", "off", "off|green|red_missing", "VOTVCOOP_F1_SEARCH_DRILL",
-    "Drill (the host, the client or both): after the peer's readiness line (hosting, joined or solo-world) and once its "
-    "offered panes hold still, it opens the F1 menu and, for each of six player queries the peer is offered, types it "
-    "into the settings search box, judges that the expected result is listed, clicks it, and judges that the pane is "
-    "drawn and that the control's anchor is drawn, flashed and in view, logging 'f1-search: QUERY <q>' and "
-    "'f1-search: FOUND|LANDED <q> ...'. 'rig: VERDICT f1-search': PASS when every query held, FAIL naming the query and "
-    "the step, INVALID when a pane never draws or no query is offered to this peer. 'red_missing' (developer red arm, "
-    "never set) removes the first query's entry from the index at run time and expects FAIL on that query. Opens the menu.")
-CFG_FLAG(world_rules_layout_fail, "world_rules_layout_fail", "dev", false, "VOTVCOOP_WORLD_RULES_LAYOUT_FAIL",
-    "Forcing row for the F1 tour's shot of World > Rules: makes the read of the game's rules-pane layout fail, so "
-    "the panel shows the flat fallback it shows when the game's widget class is not found. Read on the game "
-    "thread each time the layout would be read.")
-CFG_FLAG(script_gate_drill, "script_gate_drill", "dev", false, "VOTVCOOP_RUN_SCRIPT_GATE_DRILL",
-    "Drill (solo or host): the script-body gate refuses Blueprint verbs per call on one of two signal "
+CFG_ENUM(connwords_drill, "connwords_drill", "dev", "off", "off|green|list|red_pane|red_list", "VOTVCOOP_CONNWORDS_DRILL",
+    "Drill of the connection words. 'green' (solo, at the main menu, drill_cursor on, browser_autoopen off, "
+    "net.master_custom at tools/fake_master.py --conn-mix, an English interface): finds one shown row each of an Automatic game "
+    "with nobody in, an open-port game and an Automatic game with link counts, by the rows' data, reads each row's link cell, "
+    "presses it with posted mouse messages and reads the details pane's two lines, judging that Automatic shows no mark and no "
+    "counts, Open port shows its mark and Hosted with: Open port, and the counted game says what the host counted. "
+    "'rig: VERDICT connwords'. 'red_pane' (developer red arm, never set) takes the pane's mode word from the link counts "
+    "instead of the host's own mode and expects FAIL at the open-port row's pane. 'list' (two peers, on the host) judges the "
+    "five words of the Players page and, after peer-world-ready, that the client's measured link reads Local network: "
+    "'rig: VERDICT connwords-list'. 'red_list' (developer red arm, never set) makes the Players page's Local network word read "
+    "the old raw LAN and expects FAIL at the first word check. Writes nothing.")
+CFG_ENUM(script_gate_drill, "script_gate_drill", "dev", "off", "off|on|settle", "VOTVCOOP_RUN_SCRIPT_GATE_DRILL",
+    "Drill (solo or host). on: the script-body gate refuses Blueprint verbs per call on one of two signal "
     "servers on every dispatch route, reads an out parameter through the frame, and watches two classes' "
     "ReceiveTick by class and name beside an unscoped control. MUTATES the two servers' break state, "
-    "restored after.")
+    "restored after. settle: a name watch is settled when WatchName returns, on a prop class this process has not "
+    "loaded; says 'rig: VERDICT scriptgate-settle PASS|FAIL|INVALID': (a) the watch is live at the call, (b) a misspelled "
+    "function of that class is judged dead by the gate's judge task when the drill loads the class, decided at the judge's "
+    "answer, (c) two threads registering one row leave one record and both are told live, decided at their join. INVALID "
+    "when the world never readies, every candidate class is loaded already, the class does not load, or the judge never "
+    "answers.")
+CFG_FLAG(script_gate_settle_red, "script_gate_settle_red", "dev", false, "VOTVCOOP_SCRIPT_GATE_SETTLE_RED",
+    "Developer red arm of script_gate_drill=settle: never set. The function (b) misspells is spelled correctly, so the judge "
+    "task answers live for it, and the drill says 'rig: VERDICT scriptgate-settle FAIL' at that answer.")
 CFG_FLAG(class_lifetime_probe, "class_lifetime_probe", "dev", false, "VOTVCOOP_CLASS_LIFETIME_PROBE",
     "Probe: once per world, the menu's included, and every 30 s within one, every loaded Blueprint and "
     "native class judged against the identity it had when last seen (the same object, the same address "
@@ -777,10 +823,6 @@ CFG_FLAG(class_resolve_lookup_only, "class_resolve_lookup_only", "dev", false, "
 #include "coop/config/config_registry_rows_dev_week4.inc"
 #include "coop/config/config_registry_rows_dev_week5.inc"
 #include "coop/config/config_registry_rows_dev_week6.inc"
-CFG_FLAG(voice_radio_hold, "voice_radio_hold", "dev", false, "VOTVCOOP_VOICE_RADIO_HOLD",
-    "The radio key counts as held: the radio drill's speaker, with the test tone.")
-CFG_FLAG(voice_radio_jam, "voice_radio_jam", "dev", false, "VOTVCOOP_VOICE_RADIO_JAM",
-    "HOST: the radios are jammed as if an event ran: the radio drill's jam.")
 CFG_FLAG(krampus_park_off, "krampus_park_off", "dev", false, "VOTVCOOP_KRAMPUS_PARK_OFF",
     "Developer red of the entity probe's krampushit (every peer): Krampus is no parked family. A client's copy runs its own "
     "graph and stabs that machine's player, and the host's stab on a puppet is not delivered (coop/creatures/npc_mirror_brain).")
@@ -815,16 +857,79 @@ CFG_FLAG(slot_life_off, "slot_life_off", "dev", false, "VOTVCOOP_SLOT_LIFE_OFF",
     "Developer red arm of the entity probe's deadtarget mode (the HOST): never set. Registry::SlotAlive counts this "
     "machine's own player as alive whatever its health, as the host was before, so a hunter keeps a dead host and the "
     "probe's [DEADTARGET] verdict must FAIL on the host's death.")
-CFG_FLAG(arir_take_off, "arir_take_off", "dev", false, "VOTVCOOP_ARIR_TAKE_OFF",
-    "Developer red arm of the entity probe's feedstay mode (the HOST): never set. The hunting Ariral is lent no puppet's "
-    "hand, so it punches a client holding food, the punch is turned into the feed, and the slap's run follows: the probe's "
-    "[FEEDSTAY] verdict must FAIL with slapped 1.")
 CFG_FLAG(detector_ask_off, "detector_ask_off", "dev", false, "VOTVCOOP_DETECTOR_ASK_OFF",
     "Developer red arm of the entity probe's detect mode (the CLIENT): never set. A client's metal detector checks on its own "
     "machine, which holds no buried item the host has made since, so the probe's [DETECT] verdict must FAIL.")
 CFG_FLAG(hunt_nest_off, "hunt_nest_off", "dev", false, "VOTVCOOP_HUNT_NEST_OFF",
     "Developer red arm of the entity probe's nesthunt mode (the HOST): never set. A woken wasp nest is not served the nearest "
     "player: it mints swarms only while the host stands within 50 m, so a client by it draws none.")
+CFG_FLAG(krampus_fireball_off, "krampus_fireball_off", "dev", false, "VOTVCOOP_KRAMPUS_FIREBALL_OFF",
+    "Developer red arm of the entity probe's krampusfire mode: never set. A Krampus's fireballs are left out of the "
+    "catch and stay on the host, as before.")
+CFG_FLAG(body_muffles, "body_muffles", "dev", false, "VOTVCOOP_BODY_MUFFLES",
+    "Developer red: a player's body goes on blocking the sound occlusion channel, so a skin's own shape muffles its wearer's "
+    "sounds (entity_probe atvlook).")
+CFG_FLAG(dead_stands, "dead_stands", "dev", false, "VOTVCOOP_DEAD_STANDS",
+    "Developer red (the dying peer): its fall is not told while it is dead, so the other peers see it stand where it died "
+    "(entity_probe wisphunt).")
+CFG_FLAG(wisp_answer_off, "wisp_answer_off", "dev", false, "VOTVCOOP_WISP_ANSWER_OFF",
+    "Developer red (host): the killer wisp's reach question about the host is not answered while it hunts a client, so it "
+    "grabs the host who stands near (entity_probe wisphunt).")
+CFG_FLAG(wisp_move_off, "wisp_move_off", "dev", false, "VOTVCOOP_WISP_MOVE_OFF",
+    "Developer red (host): a killer wisp's picked target is written and not walked to, so it stands where its last walk "
+    "ended (entity_probe wisphunt).")
+CFG_FLAG(wisp_zap_off, "wisp_zap_off", "dev", false, "VOTVCOOP_WISP_ZAP_OFF",
+    "Developer red arm of the entity probe's wispzap mode: never set. The host's Thunder Wisp zaps are not sent, so a "
+    "client sees no beam or thunder, as before.")
+CFG_FLAG(ariral_shot_off, "ariral_shot_off", "dev", false, "VOTVCOOP_ARIRAL_SHOT_OFF",
+    "Developer red arm of the week six drill's boars arm: never set. An Ariral shooter's shots are left out of the "
+    "catch and stay on the host, and a client's shooter copy keeps firing its own, as before.")
+CFG_FLAG(scout_shot_off, "scout_shot_off", "dev", false, "VOTVCOOP_SCOUT_SHOT_OFF",
+    "Developer red arm of the week five drill's scouts arm: never set. A Rozital scout ball's shots are left out of "
+    "the catch and stay on the host, as before.")
+CFG_FLAG(gray_look_off, "gray_look_off", "dev", false, "VOTVCOOP_GRAY_LOOK_OFF",
+    "Developer red arm of the week six drill's grays arm: never set. A client's Gray mirror is left as its refused "
+    "BeginPlay leaves it, its mesh off the spring arm and its hum silent, as before.")
+CFG_FLAG(ball_look_off, "ball_look_off", "dev", false, "VOTVCOOP_BALL_LOOK_OFF",
+    "Developer red arm of the week five drill's scouts arm: never set. A client's scout ball mirror is left as its "
+    "refused BeginPlay leaves it, its mesh off the spring arm and its own animation blueprint unset, as before.")
+CFG_FLAG(flesh_rain_off, "flesh_rain_off", "dev", false, "VOTVCOOP_FLESH_RAIN_OFF",
+    "Developer red arm of the entity probe's fleshrain mode: never set. Each machine's flesh rain is its own roll "
+    "and falls about its own player alone, as before.")
+CFG_FLAG(gifts_furfur_off, "gifts_furfur_off", "dev", false, "VOTVCOOP_GIFTS_FURFUR_OFF",
+    "Developer red arm of the entity probe's xmasgifts mode: never set. A client's Christmas tree gifts are refused "
+    "unasked and the host's run each time; a client keeps game mode 5's Furfur and garbage clumps of its own, as "
+    "before.")
+CFG_FLAG(madness_off, "madness_off", "dev", false, "VOTVCOOP_MADNESS_OFF",
+    "Developer red arm of the entity probe's madness mode: never set. The madness combat runs on the host alone, "
+    "its grunts about the host and its guns at the host's feet, and a client shows nothing of it, as before.")
+CFG_FLAG(dropper_hint_off, "dropper_hint_off", "dev", false, "VOTVCOOP_DROPPER_HINT_OFF",
+    "Developer red arm of the entity probe's halloween mode: never set. The alien dropper's hints, its power and its "
+    "heal reach the host's player alone, as before.")
+CFG_FLAG(hunt_deer_off, "hunt_deer_off", "dev", false, "VOTVCOOP_HUNT_DEER_OFF",
+    "Developer red arm of the entity probe's deerhunt mode (the HOST): never set. The dead deer's stalker is not served "
+    "the nearest player: it stalks and strikes the host wherever the host stands, as before.")
+CFG_FLAG(falling_body_off, "falling_body_off", "dev", false, "VOTVCOOP_FALLING_BODY_OFF",
+    "Developer red arm of the week six drill's dropbody arm: never set. The body saucer's falling body is left out of "
+    "the catch and falls on the host alone, as before.")
+CFG_FLAG(boar_war_rumble_off, "boar_war_rumble_off", "dev", false, "VOTVCOOP_BOAR_WAR_RUMBLE_OFF",
+    "Developer red arm of the entity probe's spawners mode: never set. The boar war's two sounds and camera shake "
+    "play for the host alone, as before.")
+CFG_FLAG(snowman_ask_off, "snowman_ask_off", "dev", false, "VOTVCOOP_SNOWMAN_ASK_OFF",
+    "Developer red arm of the entity probe's snowman mode: never set. A client's growth, decoration and break of a "
+    "shared snowman run on its own copy alone, as before.")
+CFG_FLAG(fake_trigger_ask_off, "fake_trigger_ask_off", "dev", false, "VOTVCOOP_FAKE_TRIGGER_ASK_OFF",
+    "Developer red arm of the entity probe's fakelmaos mode: never set. A client's fakeGrays trigger is refused with "
+    "no ask, so its break and zero reach no machine, as before.")
+CFG_FLAG(birch_kill_off, "birch_kill_off", "dev", false, "VOTVCOOP_BIRCH_KILL_OFF",
+    "Developer red arm of the entity probe's birchkill mode: never set. A client's body leaves the host's Killer "
+    "Birch's overlap list, so its kill reaches no client, as before.")
+CFG_FLAG(birch_gaze_off, "birch_gaze_off", "dev", false, "VOTVCOOP_BIRCH_GAZE_OFF",
+    "Developer red arm of the entity probe's birchgaze mode: never set. The host's Killer Birch reads only the host's "
+    "view and steps toward the host's player, as before.")
+CFG_FLAG(rufus_hunt_off, "rufus_hunt_off", "dev", false, "VOTVCOOP_RUFUS_HUNT_OFF",
+    "Developer red arm of the entity probe's rufusgrab mode: never set. A goose plush's Rufus is not served the nearest "
+    "player, its damage on a client's puppet is not delivered and its copies on a client are not parked, as before.")
 CFG_FLAG(hunt_rock_off, "hunt_rock_off", "dev", false, "VOTVCOOP_HUNT_ROCK_OFF",
     "Developer red arm of the entity probe's rockthrow mode (the HOST): never set. The rock thrower is not served the nearest "
     "player: it throws only while the host stands in its box, so the probe's [ROCK] verdict must FAIL.")
@@ -836,6 +941,70 @@ CFG_FLAG(sofa_seat_off, "sofa_seat_off", "dev", false, "VOTVCOOP_SOFA_SEAT_OFF",
     "Developer red arm of the sit probe's sofa mode (every peer): never set. A seat is the prop alone, as before "
     "Ghezra/Multivoid PR 69: every sitter is seat 0, so the host refuses slot 1 on a free cushion and the [SOFA] lines "
     "never read the three players on three cushions.")
+CFG_ENUM(argy_drill, "argy_drill", "dev", "off", "off|run|red", "VOTVCOOP_ARGY_DRILL",
+    "Drill (BOTH peers), the argy ritual's spawner (coop/world/argy_spawner): the host lays the five shrimp its script "
+    "wants, pinned, and sets the hour to 0; the client walks with the director to within 10 m of the middle shrimp, "
+    "the host far off. Once every input of the spawner's tick holds on the host, the second of its ticks after (it "
+    "ticks every 10 s) must have spawned prop_argy facing the client, and the client must hold a copy of it. The host says `rig: VERDICT argy`. "
+    "red (on the host) -- the spawner is not recorded, so it reads the host, too far off: that frame spawns nothing "
+    "and the drill must FAIL. Lines tagged [ARGY-DRILL].")
+CFG_ENUM(laser_drill, "laser_drill", "dev", "off", "off|run|red|trace", "VOTVCOOP_LASER_DRILL",
+    "Drill (BOTH peers), a laser's damage (spawn_authority's laserEmitter.damaging row): the host spawns a wire laser "
+    "and a big box in its beam, pinned, and runs the laser's wirePass each frame, so the client's copy fires as well. "
+    "Each peer counts the addDamage calls its own laser emitters make; the host must reach 3, and the client's copy, "
+    "its beam on the box for a second, must make none, its emitter's timer refused once. The host says "
+    "`rig: VERDICT laser`. red (on the client) -- the row is left out, so the client's copy damages its box copy and "
+    "the drill must FAIL. trace (the host alone) -- a super laser with a pinned box in its beam, a pinned box alone and "
+    "a super laser with a loose box in its beam; who destroys each box is logged. Lines tagged [LASER-DRILL].")
+CFG_ENUM(break_birth_drill, "break_birth_drill", "dev", "off", "off|barrel|door|clienthit|stump|vent|comet|vacuum", "VOTVCOOP_BREAK_BIRTH_DRILL",
+    "Drill (BOTH peers), what a client's break of a shared prop makes (coop/props/verb_birth). barrel -- the host spawns "
+    "a rad barrel 3 m before it; the client runs its copy's `broken`, and once its shards rest says how many it made and "
+    "how many drop intents it sent. PASS when the host accepted as many shard births from slot 1, FAIL when fewer. The "
+    "host says `rig: VERDICT break-birth`. door -- the host breaks a bunkhouse door by a lethal addDamage; PASS when the "
+    "client's copy of the door is gone and the loose door stands there. clienthit -- the client (its join pose seeded by a "
+    "door) swings a crowbar at it until its copy goes (at most 40); PASS when the host's door is gone. stump -- the client swings a crowbar at a stump the host "
+    "spawned before it; PASS when the swinger took its punch, the host none, and the host's stump is gone. vent -- the host runs the nearest vent's runTrigger and "
+    "waits for it to rest; PASS when the client's copy rests within 30 cm. comet -- the client (seeded on open ground) "
+    "fires the comet rifle; PASS when the host's comet ended in a blast that reached the client. vacuum -- the client holds the "
+    "vacuum's RMB on a host screwdriver; PASS when the host's is gone, FAIL when it reached the nozzle and stands. Every mode also lists the bunkhouse doors each peer holds. Red: "
+    "verb_birth_off=1 on the client. Lines tagged [BREAK-BIRTH].")
+CFG_STRING(ghost_birth_drill, "ghost_birth_drill", "dev", "", "VOTVCOOP_GHOST_BIRTH_DRILL", false,
+    "Drill (BOTH peers; the client also takes prop_birth_key_probe=1): a prop a client's own world logic spawns reaches "
+    "the host or stays a ghost there. Arms: cig (a lit joint's drop), poo (the poo effect's), tpchamber (the chamber "
+    "trigger, refused on the client while the host's runs), rune and waterrune (the host's rock into a rune box). "
+    "poo_red and tpchamber_red leave their fix out and must FAIL. The host says `rig: VERDICT ghost-birth`: PASS when "
+    "the birth reached the host and no ghost stayed, FAIL when one did. Lines tagged [GHOST-BIRTH].")
+CFG_FLAG(prop_act_parked_off, "prop_act_parked_off", "dev", false, "VOTVCOOP_PROP_ACT_PARKED_OFF",
+    "Never set in a shipped run: prop_act's fit census counts a host copy parked under a client's row as not driven, so "
+    "that client's own take of it is refused as fit_physics (the break-birth drill's vacuum red).")
+CFG_FLAG(verb_birth_off, "verb_birth_off", "dev", false, "VOTVCOOP_VERB_BIRTH_OFF",
+    "Never set in a shipped run: coop/props/verb_birth takes no watch, so a client's verb on a shared prop leaves what it "
+    "makes on that client alone (the break-birth drill's red).")
+CFG_FLAG(hunt_more_off, "hunt_more_off", "dev", false, "VOTVCOOP_HUNT_MORE_OFF",
+    "Developer red arm of the entity probe's hunt5 mode (the HOST): never set. The cave Antibreather and its spawner "
+    "read the host alone, and Krampus's morning despawn the host's camera, as before.")
+CFG_FLAG(erie_hunt_off, "erie_hunt_off", "dev", false, "VOTVCOOP_ERIE_HUNT_OFF",
+    "Developer red arm of the entity probe's hunt5 mode: never set. The Erie zone and the angry flesh read the host "
+    "alone, the zone's rise shows on the host alone, and each machine's angry flesh kills that machine's player, as before.")
+CFG_FLAG(nisse_look_off, "nisse_look_off", "dev", false, "VOTVCOOP_NISSE_LOOK_OFF",
+    "Developer red arm of the entity probe's nisse mode: never set. The Nisse read the host's camera alone for their despawn, "
+    "a client's copy runs its own timers (despawn, doors, sight, walk), and the host sends no look or gift drop, as before.")
+CFG_FLAG(trasher_hunt_off, "trasher_hunt_off", "dev", false, "VOTVCOOP_TRASHER_HUNT_OFF",
+    "Developer red arm of the entity probe's p5 mode: never set. The trashBase Ariral reads the host alone, so it throws the "
+    "base's props while a client stands there, as before (coop/creatures/hunt_target).")
+CFG_FLAG(erie_carry_off, "erie_carry_off", "dev", false, "VOTVCOOP_ERIE_CARRY_OFF",
+    "Developer red arm of the entity probe's p5 mode: never set. A client's pick-up of the living Erie is refused, as "
+    "in upstream's lane (coop/creatures/erie_carry_sync).")
+CFG_FLAG(entity_gaps_off, "entity_gaps_off", "dev", false, "VOTVCOOP_ENTITY_GAPS_OFF",
+    "Developer red arm of the entity probe's gaps mode: never set. The flesh room, the ghost car spawner, the murderfur's "
+    "dig and brain and the signal screen's visitors run on every machine, as before (coop/creatures/murderfur_sync, "
+    "coop/world/screen_visit_sync, coop/world/world_relay_sync); a carried Erie is not shown and a mid-rain joiner gets "
+    "no rain (coop/creatures/erie_carry_sync, coop/world/flesh_rain_sync).")
+
+CFG_FLAG(shared_scares_off, "shared_scares_off", "dev", false, "VOTVCOOP_SHARED_SCARES_OFF",
+    "Developer red arm of the entity probe's shared mode: never set. The toilet Duende fades for its viewer alone, each "
+    "client makes its own green-fire puddle, and the low-power flicker, the lamp blinker and the alien noisers run on "
+    "every machine, as before (coop/world/shared_scare_sync).")
 
 // The sibling row files that follow (the prop key index probes on): config_registry_rows_dev_siblings.inc.
 #include "coop/config/config_registry_rows_dev_siblings.inc"

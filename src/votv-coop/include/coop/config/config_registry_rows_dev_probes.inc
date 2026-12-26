@@ -1,6 +1,6 @@
 // coop/config/config_registry_rows_dev_probes.inc -- the [dev] diagnostic probes and censuses that sat
-// together in the dev row list, moved in their order: the place/birth key probe, the spawn match probe, the lifetime trace, the pinecone and
-// store readouts, the hotbar icon readout, the heap, drone and pile probes, the performance probe and its
+// together in the dev row list, moved in their order: the place/birth key probe, the spawn match probe, the lifetime
+// trace, the store readout, the hotbar icon readout, the heap, drone and pile probes, the performance probe and its
 // variants, the light probes and census, the script gate log, the RNG roll census and the leak probe. Included by
 // config_registry_rows_dev.inc where they stood, so each row keeps its place in every expansion of the list. The
 // entry forms are config_registry_rows.inc's.
@@ -37,7 +37,7 @@ CFG_FLAG(requester_feedback_off, "requester_feedback_off", "dev", false, "VOTVCO
 CFG_FLAG(requester_feedback_exercise, "requester_feedback_exercise", "dev", false, "VOTVCOOP_REQUESTER_FEEDBACK_EXERCISE",
     "Developer exerciser (host): once a client is world-ready, the host opens a requester-feedback scope for slot 1 "
     "and raises one fixed hint (type 1) inside it. The host logs [REQUESTER-FEEDBACK] routed hint type=1 to slot 1 "
-    "and shows none; the client logs [REQUESTER-FEEDBACK] showed hint. Once a session. With requester_feedback_off "
+    "and shows none; the client logs [REQUESTER-FEEDBACK] told hint. Once a session. With requester_feedback_off "
     "the host shows it instead. Lines tagged [RF-EXERCISE].")
 CFG_FLAG(spawn_match_probe, "spawn_match_probe", "dev", false, nullptr,
     "Diagnostic probe: the OnSpawn fuzzy-match candidate set -- every same-class prop inside the "
@@ -45,8 +45,6 @@ CFG_FLAG(spawn_match_probe, "spawn_match_probe", "dev", false, nullptr,
     "destroy landing on an adopted actor. Walks the whole object array per fuzzy spawn while on.")
 CFG_FLAG(eid_lifetime_trace, "eid_lifetime_trace", "dev", false, nullptr,
     "Diagnostic trace: entity-id lifetimes (mint/adopt/destroy).")
-CFG_FLAG(pinecone_probe, "pinecone_probe", "dev", false, nullptr,
-    "Diagnostic probe: pinecone prop behavior.")
 CFG_FLAG(live_store_readout, "live_store_readout", "dev", false, nullptr,
     "Diagnostic readout: the live GObjStack container store.")
 CFG_FLAG(hotbar_icon_probe, "hotbar_icon_probe", "dev", false, "VOTVCOOP_HOTBAR_ICON_PROBE",
@@ -96,6 +94,125 @@ CFG_INT(pause_menu_probe, "pause_menu_probe", "dev", 0, 0, 4, "VOTVCOOP_PAUSE_ME
     "pressed the way the engine broadcasts them, and how enterPause and resume are reached from the Escape event. "
     "4 (host only): watches the client's pause window and logs its own counters. "
     "Prints pmprobe lines, then pmprobe DONE or pmprobe FAIL.")
+CFG_ENUM(mod_settings_drill, "mod_settings_drill", "dev", "off", "off|menu|pause|binds|binds_pause|profile|headers|pictures|nameplates|menuline|server|guestrules|page|chat|chateditor|refused|closed|closedguest", "VOTVCOOP_DEV_MOD_SETTINGS_DRILL",
+    "Drill (one peer, drill_cursor on). menu (solo, at the main menu): opens the game's settings screen through the main "
+    "menu's own Settings handler and changes four of the mod's rows (a checkbox, a float slider, a combo, a text row) with "
+    "posted mouse messages and keys, presses Apply and judges that the config holds each new value, each row's subscriber "
+    "was told and the game's settingsCopy stayed byte-identical; then changes a row and presses Back and judges that the "
+    "config still holds the old value and the next open shows it; then presses Reset and judges that the check and slider "
+    "rows read their defaults and the text row and the address combo keep theirs. Every row is written back before the verdict. Ends "
+    "on 'rig: VERDICT mod-settings'. pause (in a "
+    "gameplay world): the drill opens the pause menu with the player's Escape event, presses its Settings button and logs "
+    "the ui_settings_C that is shown, and whether the sections were built and filled in it; ends on 'rig: VERDICT "
+    "mod-settings-pause'. binds (solo, at the main menu): presses Settings and Binds, gives the push-to-talk row a key, "
+    "presses its reset and the game's own Reset and the Binds screen's Back, and judges that the config and the row hold "
+    "each key, the game's input mappings never changed, our rows are listed after the game's gen and the script-gate hold "
+    "was given back; ends on 'rig: VERDICT mod-settings-binds'. binds_pause (in a gameplay world): the same legs from the "
+    "pause menu, ending on the Binds screen's Back, Binds again and a posted Escape, and judges that the hold was given "
+    "back once the pause menu has closed. profile (solo, at the main menu): presses Settings, waits until every listed skin's "
+    "picture is baked and checks each file, opens the Profile section's skin list with a posted click and picks another skin, picks "
+    "the name colour combo's Default, presses Apply and judges that the local body wears the skin, the ini holds it and the name "
+    "colour row reads the colour, then picks a skin again and presses Back and judges that nothing was written; ends on 'rig: "
+    "VERDICT mod-settings-profile'. headers (solo, at the main menu): presses Settings, folds each of the mod's sections "
+    "through its header's own press, judges that the screen holds the rows in the table's sections and order, that the Help section's "
+    "other mods row lists the census's mods (hidden with none), that [Write a report] opens the report window (closed at "
+    "once) and that [Open folder] asks for the settings file (the drill's stand-in opens no window), "
+    "scrolls the game's last sections and the mod's into view together, gives the first "
+    "header a text no view holds and judges that the cut check calls it cut (INVALID when it does not), puts the header's "
+    "text back, and judges that no header begins with the page button's word (Multiplayer, or its translation), "
+    "reads as the section was built and is not cut (the width its text asks for fits the width "
+    "it is painted in and the settings view); ends on 'rig: VERDICT mod-settings-headers' as soon as that is judged, naming "
+    "the language the game started in. pictures (solo, at the main menu): presses Settings and says 'rig: SHOT "
+    "section-<name>' for each of the mod's sections with its header at the top (-2 and on while it goes on below the view); "
+    "it judges nothing and ends on 'rig: VERDICT mod-settings-pictures', PASS with the counts of sections and pictures, or "
+    "INVALID naming a section it could not picture or that passed the page cap. "
+    "nameplates (solo, at the main menu): opens Settings and judges the Multiplayer: Nameplates section: under "
+    "each style but Custom its Custom rows are closed and show that style's values, nothing they do is staged, Custom opens them "
+    "on their stored values, Copy to Custom stages the shown style's rows and switches to Custom, Back drops it and writes "
+    "nothing, the preview plate's health element follows each pick (also on the screen opened again), a second Copy then Apply stores "
+    "the copy, and the game's Reset puts the style at minimal and keeps the Custom rows; under Off the preview holds no plate "
+    "and says so, and a picked size builds the preview again at that size; the style, the size and the Custom rows end at "
+    "their defaults; "
+    "a red step inside the run turns the gate's seam on and the drill's own check must see a closed row staged; it takes the pictures "
+    "settings-nameplates-hud and settings-nameplates-custom (the health a number placed with the stats); ends on 'rig: VERDICT mod-settings-nameplates'. "
+    "menuline (solo, at the main menu, booted with multiplayer_menu_off=1): presses Start game and judges that our Join a game "
+    "line is absent and the host bar stands, then flips the row off and on and judges that the line follows, turns "
+    "ui.hide_thanks on and off and judges that the thanks roll leaves and returns while the version label stays, and opens "
+    "the server browser by its own call; ends on 'rig: VERDICT mod-settings-menuline'. "
+    "server (host and client of one session, in a world; each starts at its session's milestone, and the client is launched after the "
+    "host's 'server: HOST HALF DONE'): opens the pause menu's Settings and judges the host's rows (Hosting, "
+    "Co-op rules, Voice range): at the host every hosting row is shown and enabled, a put follows into the open screen and "
+    "stops following with the subscriber off, Reset all leaves them; at the client none is shown and the Hosting and Co-op "
+    "rules areas are hidden (the control finds them with the state function off), a direct write and a sent ServerSetting leave "
+    "the session's value, the search finds only rows of ours and the lucky button changes none; takes the pictures server-host "
+    "and server-client; ends on the client's 'rig: VERDICT mod-settings-server'. "
+    "guestrules (host and client of one session, in a world, drill_cursor on both): the guest's Settings with no right "
+    "show no rule row; the host grants the rights and the guest moves all the rules and presses Apply; a row moved under "
+    "him, a right taken and given, `multivoid.*` with three refused lines, a join again and the game's end follow; ends on "
+    "the guest's 'rig: VERDICT mod-settings-guestrules' PASS, or either peer's FAIL or INVALID. page (solo, at the main menu, "
+    "drill_cursor on): every press by the cursor -- Settings (the game's list shown), the Multiplayer button (ours), a check box "
+    "of ours, the button back and again (the staged value held), the search box (our rows filter and return), Back, Settings "
+    "once more (the game's page); takes the pictures settings-page-game and settings-page-ours; ends on 'rig: VERDICT "
+    "mod-settings-page'. refused (solo, at the main menu, posts no click): opens Settings, stages a colour that is none "
+    "and a port past the range, presses Apply and judges that the foot names both rows with what they take, in the table's "
+    "order, that both boxes and rows are as they were, and that the game's hover sentence returns when the page changes; takes "
+    "the picture settings-refused; ends on 'rig: VERDICT mod-settings-refused'. "
+    "chat (at the main menu, or in a hosted world at a peer of role host): both chat rows of Co-op rules stand; a pick "
+    "writes nothing before Apply, Apply writes the server's chat.json and in a session sets the running table, Back drops "
+    "a pick, Reset all leaves the choice, and an own table is written over an own table too; the file and the install's "
+    "rows are put back; ends on 'rig: VERDICT mod-settings-chat'. chateditor (where chat runs): [Set up...] opens the "
+    "channel editor on Role play; a channel is added, named and given a sign, the sentences are read, the picture "
+    "chat-editor is taken, a second 'Everyone' puts Done off with the fault said, the name is mended, Done stages and Apply "
+    "writes the server's chat.json; the file and the rows are put back; ends on 'rig: VERDICT mod-settings-chateditor'. closed "
+    "(solo, at the main menu, posts no click): picks what closes or hides another row (the game's sound against Speakers, the "
+    "talk mode against the activation level, the nameplate style, each of the host's Messages rules) and judges that the row "
+    "under it closed or hid, said why under the pointer and opened again; takes the pictures settings-closed-voice and "
+    "settings-closed-messages; ends on 'rig: VERDICT mod-settings-closed'. closedguest (host and guest of one session, in a "
+    "world): the host turns the skin changes rule off and on, and the guest's open page must close his Skin changes row with the "
+    "guest's sentence and open it again with his own value; ends on the guest's 'rig: VERDICT mod-settings-closed' PASS, or "
+    "either peer's FAIL or INVALID.")
+CFG_ENUM(mod_settings_drill_red, "mod_settings_drill_red", "dev", "off", "off|back|binds|escape|owned|menuline|thanks|server|headers|act_staged|meter_always|off_draws|red_forget_nothing|guest_rules_own_write|cheats_switch_wildcard|guest_rules_budget|chat_apply_off|chat_editor_check_off|page_stays|refused_silent|messages_rule_off", "VOTVCOOP_DEV_MOD_SETTINGS_DRILL_RED",
+    "Developer red arm of mod_settings_drill (never set otherwise). back (with menu): a change is written to the config at "
+    "once instead of staged, so Back leaves the changed value and the drill must FAIL at the Back event. binds (with "
+    "binds): the game's own setBind runs on our rows instead of being refused, so the game's input mappings change and "
+    "the drill must FAIL at the key event. escape (with binds or binds_pause): the hold's release on the game's Escape is "
+    "off, so the drill must FAIL with 'the hold leaked past Escape' once the page has left the Binds screen or the pause "
+    "menu has closed. owned (with binds): the Binds screen takes a key the mod already uses, so the drill must FAIL at the "
+    "ping row's refusal. menuline (with menuline): the boot returns before the menu is installed, as it did while the row hid "
+    "the line, so the drill must FAIL when Start game opens. thanks (with menuline): the roll stays shown under "
+    "ui.hide_thanks, so the drill must FAIL at that step. "
+    "server (with server): the state function is kept off for the whole run, so the client's first judgment finds "
+    "the hosting rows shown and the drill must FAIL there. headers (with headers): two neighbouring rows of the expected "
+    "order are swapped, so the drill must FAIL naming them. act_staged (with headers): the press of [Open folder] stages a "
+    "value for the act, so the drill must FAIL at the press. meter_always (with headers): the microphone row is kept up in "
+    "Push to talk, so the drill must FAIL at that row. off_draws (with nameplates): the preview draws a plate under "
+    "the style Off, so the drill must FAIL at the Off step. red_forget_nothing (with headers): the Forget dialog's Forget "
+    "clears nothing, so the drill must FAIL at that step. guest_rules_own_write (with guestrules): the guest's Apply writes "
+    "through the row's own writer with its door open, so his own file changes and the drill must FAIL right after Apply. "
+    "cheats_switch_wildcard (with guestrules): a wildcard opens the cheats switch too, so the drill must FAIL at "
+    "`multivoid.*`. guest_rules_budget (with guestrules): every line takes from one budget, so the host drops some of the "
+    "guest's Apply and the drill must FAIL on its line. page_stays (with page): a press of the page button changes nothing, "
+    "so the drill must FAIL at the first press of it. refused_silent (with refused): Apply leaves the foot alone, so the drill "
+    "must FAIL with 'the foot does not name the refused row'. "
+    "chat_apply_off (with chat): Apply writes no chat choice, so the "
+    "drill must FAIL right after Apply. chat_editor_check_off (with chateditor): Done works on a table the check "
+    "refuses, so the drill must FAIL at the two alike names. messages_rule_off (with closed): the Messages rows stay open "
+    "whatever the host's rule says, so the drill must FAIL at the first rule it turns off.")
+CFG_FLAG(drill_drop_first_press, "drill_drop_first_press", "dev", false, "VOTVCOOP_DRILL_DROP_FIRST_PRESS",
+    "Developer red arm of the posted-click press check (never set otherwise): the first button-down a drill posts in the run "
+    "is not posted, as a press Slate never took. A drill that waits for its button to read pressed (the mod-settings drills) "
+    "logs 'posted_click: press 1 did not register', aims again and still reaches its verdict; with drill_press_open_loop on "
+    "too it must end INVALID.")
+CFG_FLAG(drill_press_open_loop, "drill_press_open_loop", "dev", false, "VOTVCOOP_DRILL_PRESS_OPEN_LOOP",
+    "Developer red arm of the posted-click press check (never set otherwise): the button-up is posted a tick after the "
+    "button-down without waiting for the button to read pressed, as the drills did before the check. With "
+    "drill_drop_first_press the lost press is then not seen and the drill must end INVALID.")
+CFG_ENUM(drill_disturb_click, "drill_disturb_click", "dev", "off", "off|capture|leave|move|deactivate", "VOTVCOOP_DRILL_DISTURB_CLICK",
+    "Probe of a drill's posted clicks (never set otherwise): between the button-down and the button-up of the run's first "
+    "click that a button was read to take, the game window lets go of the mouse (capture), or gets the message of a cursor "
+    "that left it (leave), of a hand's mouse move (move), or of an application no longer in front (deactivate). A drill that "
+    "still passes shows that this loses no click, as at the main menu for all four; a lost one gets the drill's own verdict "
+    "and a click_trace line.")
 CFG_ENUM(build_probe, "build_probe", "dev", "off", "off|on", "VOTVCOOP_BUILD_PROBE",
     "Probe (BOTH peers, the same value, the peers' folder VOTVCOOP_CAN_DIR absolute): the nail, the wall and the poster "
     "measured where the Blueprint dumps stop. The host, walked by the director to the level's wall, throws a brick, "
@@ -135,6 +252,10 @@ CFG_FLAG(host_alone_wipe, "host_alone_wipe", "dev", false, "VOTVCOOP_HOST_ALONE_
     "Red switch (the HOST): when its last client leaves, the session lives on, but the teardown that runs is the "
     "session end's: everything a lane keeps for a host that is alone is dropped, as before the host-keeps rows. "
     "Every host-keeps drill's red arm sets it; it changes only which teardown runs, so it is armed per run.")
+CFG_ENUM(join_walk_red, "join_walk_red", "dev", "off", "off|nowisp", "VOTVCOOP_JOIN_WALK_RED",
+    "Red switch (the HOST) for the walk that enrols the creatures already in the world when a joiner's join is served. "
+    "nowisp: an untracked plain wisp is left out of it, so a wisp the lane did not record at its spawn never reaches the "
+    "joiner. The red of host_keep_drill=things, which then FAILs for the wisp.")
 CFG_ENUM(wa_keep_drill, "wa_keep_drill", "dev", "off", "off|green", "VOTVCOOP_WA_KEEP_DRILL",
     "Drill (BOTH peers, the same value; run on a New Game with VOTVCOOP_CAN_DIR (one absolute folder) on both, --rejoin, --rejoin-marker 'wa-keep: LIFE1 DONE' and "
     "--rejoin-env VOTVCOOP_WA_KEEP_DRILL_REJOIN=1): a host whose last client left keeps its tracked world actors, so "
@@ -144,7 +265,8 @@ CFG_ENUM(wa_keep_drill, "wa_keep_drill", "dev", "off", "off|green", "VOTVCOOP_WA
     "and the rejoiner says PASS when its mirror is materialized. green: judge it. The red is host_alone_wipe=1 on the "
     "host (--host-config): the snapshot sends none and the host "
     "FAILs. Lines tagged wa-keep; the verdict is rig: VERDICT wa-keep.")
-CFG_ENUM(host_keep_drill, "host_keep_drill", "dev", "off", "off|fixture|event_elapsed|event_alone", "VOTVCOOP_HOST_KEEP_DRILL",
+CFG_ENUM(host_keep_drill, "host_keep_drill", "dev", "off", "off|fixture|event_elapsed|event_alone|atv_seat|things",
+    "VOTVCOOP_HOST_KEEP_DRILL",
     "Drill (BOTH peers, the same value; run on a New Game with VOTVCOOP_CAN_DIR (one absolute folder) on both, --rejoin, "
     "--rejoin-marker 'host-keep: LIFE1 DONE' and --rejoin-env VOTVCOOP_HOST_KEEP_DRILL_REJOIN=1): a host whose last client "
     "left keeps what it owns, so a client that rejoins alone is told it as before. fixture: once the first client's join "
@@ -154,16 +276,31 @@ CFG_ENUM(host_keep_drill, "host_keep_drill", "dev", "off", "off|fixture|event_el
     "alien sounds and life 1 says LIFE1 DONE when it has begun; at the host's join snapshot for the rejoiner the event "
     "must carry its begin time (else FAIL), and the rejoiner says PASS when its snapshot carries an elapsed of a second or "
     "more. event_alone: the same, but the host fires the sounds after the client left (LIFE1 DONE is the host's word that "
-    "the join is over). The red is host_alone_wipe=1 on the host (--host-config): the number is given again, the begin "
-    "time is lost, and the host FAILs; event_alone's is event_begin_needs_peer=1 on the host. Lines tagged host-keep; the verdict is rig: VERDICT host-keep.")
+    "the join is over). atv_seat: once the first client's join is over the host puts an ATV beside itself, writes its "
+    "driver's row for a slot nobody holds and takes a passenger seat by the rider's own request; life 1 says LIFE1 DONE "
+    "when its copy holds that row. Once the host is alone its rider record, the ATV's row and its own sit must stand (else "
+    "FAIL), and the rejoiner says PASS when its copy holds the row. The red of these four is host_alone_wipe=1 on the host "
+    "(--host-config): the number is given again, the begin time is lost or the host is stood up, and the host FAILs; "
+    "event_alone's is event_begin_needs_peer=1 on the host. things: once the join is over "
+    "the host sets its clock to night and makes beside itself two pairs of cups joined by two anchored hooks, a fifth cup, "
+    "a pinecone, a dingus marked found, the night eyes far behind it, a wisp 160 m off (staged once it has landed) and a "
+    "whiteboard it puts a pen down on, so that it holds the board's claim, "
+    "and leaves them in its world; when the client shows them LIFE1 DONE is said and the rig kills it. Alone, the host "
+    "makes a second pair of eyes; while the rejoiner loads, it takes its second hook down. The rejoiner says which of the "
+    "seven things it shows (a rejoiner under 100 m from the wisp cannot judge it), then the host destroys its first hook and "
+    "ends its pinecone by lifespan and the rejoiner says whether its copies of those and of the second hook are gone; the "
+    "fifth cup's destroy, sent last, marks that the words are behind. PASS when all seven are shown and all three are gone, "
+    "else FAIL naming every one in one line; a thing not staged or not measured is INVALID and named. Lines tagged "
+    "host-keep; the verdict is rig: VERDICT host-keep.")
 CFG_FLAG(event_begin_needs_peer, "event_begin_needs_peer", "dev", false, "VOTVCOOP_EVENT_BEGIN_NEEDS_PEER",
     "Red switch (the HOST): the watch on the game's event registry records no begin or end while the host has no peer, as "
     "it once did, so an event that begins while the host is alone has no begin time at the next join. The host_keep_drill "
     "arm event_alone's red; it changes only that early return, so it is armed per run.")
 CFG_ENUM(building_state_drill, "building_state_drill", "dev", "off",
-    "off|green|poster|poster_case_off|birth_off|xform_off|record_off|crack_off|inert_off|destroy_off|swap_destroy_off|replay_state_off|dupe_on_rejoin|client_build_off|build_hint_off|"
+    "off|green|poster|poster_case_off|rug|rug_birth_off|rug_inert_off|rug_replay_off|rug_alone|birth_off|xform_off|record_off|crack_off|inert_off|destroy_off|swap_destroy_off|replay_state_off|dupe_on_rejoin|client_build_off|build_hint_off|"
+    "wall_hit|wall_hit_end|wall_hit_far|wall_hit_air|hit_off|"
     "nail|nail_birth_off|nail_unconstrain_off|nail_attach_off|nail_state_off|nail_inert_off|nail_dcancel_off|nail_destroy_off|"
-    "nail_pin_break|nail_hold_off|nail_replay_state_off",
+    "nail_pin_break|nail_hold_off|nail_replay_state_off|nail_hit|nail_hit_wall|nail_hit_off|nail_hit_single|nail_hit_far|nail_hit_air",
     "VOTVCOOP_BUILDING_STATE_DRILL",
     "Drill (the host and BOTH clients, the same value, the peers' folder VOTVCOOP_CAN_DIR absolute; run on a fresh host "
     "world with mp.py smoke --clients 2, the second client rejoining): the host's walls and posters are born, changed and "
@@ -176,7 +313,17 @@ CFG_ENUM(building_state_drill, "building_state_drill", "dev", "off",
     "client writes no crack, h2 FAILs. inert_off: a client's damage runs, h4 FAILs. destroy_off: the host sends no destroy, "
     "h5 FAILs. swap_destroy_off: the host sends no destroy for the replaced unfinished wall, h7 FAILs. replay_state_off: "
     "the join replay sends no state, h6 FAILs. dupe_on_rejoin: the rejoined client binds no piece of the replay, so a "
-    "state spawns a second copy, h6 FAILs. After h7 the first client calls each build tool of a client by reflection (h8: the wallbuilder press and addWall, a poster put, a held nail press, tryGetNail, a cheat wallfixer loop) and every one must cancel and ask for the hint. client_build_off: those rows run, h8 FAILs listing them. build_hint_off: no hint is asked for, h8 FAILs on the requests. poster: ONE client and the host's poster alone, of the class the level's posters have (the engine reads it back as poster_c): it must reach the client; INVALID when the level holds no poster_C or the engine spells it poster_C (the arm cannot tell). poster_case_off: the family check compares names letter for letter, as it once did, so the host does not write the poster's birth and h3 FAILs. The nail steps run in place of the wall's under nail (the green) and the nail_ "
+    "state spawns a second copy, h6 FAILs. After h7 the first client calls each build tool of a client by reflection (h8: the wallbuilder press and addWall, a poster put, a held nail press, tryGetNail, a cheat wallfixer loop) and every one must cancel and ask for the hint. client_build_off: those rows run, h8 FAILs listing them. build_hint_off: no hint is asked for, h8 FAILs on the requests. poster: ONE client and the host's poster alone, of the class the level's posters have (the engine reads it back as poster_c): it must reach the client; INVALID when the level holds no poster_C or the engine spells it poster_C (the arm cannot tell). poster_case_off: the family check compares names letter for letter, as it once did, so the host does not write the poster's birth and h3 FAILs. "
+    "rug (the host and ONE client, which rejoins; new_game_rules=customContent=1): the rugs the host lays from rolls, paints and takes up are the client's and the rejoined client's, and each of the client's own lay, take-up and picker calls is cancelled (r1..r5). rug_birth_off: the host sends no birth, r1 FAILs. rug_inert_off: the client's rug and roll calls run, r3 FAILs. rug_replay_off: the join sends no state for a rug, r5 FAILs. rug_alone: the host and no guest lays, takes up, saves, reloads and finds its rugs as they were. "
+    "The hit arms run in place of the wall's steps, "
+    "with ONE client: the host builds a long wall (scale X 6; X 10 in wall_hit_end) and the client walks to 80 cm in front of it, "
+    "takes a crowbar and swings through the player's own attack until the host serves the hit; the host's health must fall and the "
+    "client's copy must say the host's health and crack at the host's mark. wall_hit: the swing is at the wall's middle. "
+    "wall_hit_end: 40 cm in from the far end of the longer wall, further than 300 cm from the wall's origin, where the old rule "
+    "of the origin would have refused it. wall_hit_far: the client claims a point beyond the crowbar's reach and the host must refuse "
+    "it (out of reach). wall_hit_air: the client claims a point 50 cm in front of the wall and the host must refuse it (not on "
+    "target). hit_off: the client's claim is not made, and the client FAILs at its first swing. "
+    "The nail steps run in place of the wall's under nail (the green) and the nail_ "
     "reds, with VOTVCOOP_BODY_PUSH_OFF=1 on all three peers: the first client judges a pair nailed and linked to its two "
     "mirrors (n1), the host's carry (n2) and the client's carry (n3) with the pair following, the broken body (n4), the "
     "client's own addDamage and d2 (n5), an end destroyed (n6), a single nail carried and then paired (n7), a box pinned to "
@@ -186,7 +333,25 @@ CFG_ENUM(building_state_drill, "building_state_drill", "dev", "off",
     "nail bodies run, n5 FAILs. nail_dcancel_off: d1 and d2 run on a client, n6 FAILs. nail_destroy_off: no destroy for a "
     "nail, n6 FAILs. nail_pin_break: a nail pinned to the world is unconstrained too, n8 FAILs. nail_hold_off: the link "
     "does not wait for its ends, the boot selftest FAILs (no rig arm). nail_replay_state_off: the join replay sends no "
-    "state, n9 FAILs. Lines tagged building-state; the host ends on rig: VERDICT building-state PASS.")
+    "state, n9 FAILs. The nail hit arms measure what a client's swing at a nail strikes and what the host's judge says of it, with "
+    "ONE client and VOTVCOOP_BODY_PUSH_OFF=1 on both peers: nail_hit nails a pair of boxes (n1's) and nail_hit_wall nails a box to the "
+    "face of a wall the host builds (n8's); the client walks to a stand 80 cm out from the nail's head, checks that its own line "
+    "meets the nail, takes a crowbar and swings. The struck actor of the first three swings is logged on the client ('swing N "
+    "struck ... copy=1' when it is the nail); the host's first refusal that is no timing one ends the arm INVALID naming the "
+    "reason; a served swing must end the nail, send its destroy, leave a drop that reaches the client, and leave the client's "
+    "copy gone. nail_hit_single: a single nail on one box with nothing behind its tip (n7's; INVALID when the line 30 cm behind "
+    "the tip meets anything). nail_hit_off: the client's claim is not made, and the client FAILs at its first swing ('a client's "
+    "swing at a nail was not claimed'). nail_hit_far: the client claims a point beyond the crowbar's reach on the pair's nail and "
+    "the host must refuse it (out of reach). nail_hit_air: the client claims a point 30 cm to the side of the pair's nail, across "
+    "its axis, and the host must refuse it (not on target). "
+    "Lines tagged building-state; the host ends on rig: VERDICT building-state PASS.")
+CFG_FLAG(building_state_drill_force_block, "building_state_drill_force_block", "dev", false,
+    "VOTVCOOP_BUILDING_STATE_DRILL_FORCE_BLOCK",
+    "Modifier (the HOST) of building_state_drill=wall_hit, wall_hit_end, wall_hit_far and wall_hit_air, never set in play: the "
+    "first placement of the long wall counts as blocked ('blocked (forced)' in the log), so the host destroys it and places the "
+    "wall again. The host then waits for the client to say its copy of the replaced wall is gone ('wall_hit_replaced ok at the "
+    "mark of step 14' on the client) before the second placement; the leg proves the destroy of a replaced wall reaches the "
+    "client.")
 CFG_ENUM(content_drill, "content_drill", "dev", "off", "off|measure|firstdraw|formats|board|claim|cross|claimjoin|handoff|cap|share|hostile_wb|paper_draw|paper_host|paper_join|paper_join_open|paper_forced|paper_stale", "VOTVCOOP_CONTENT_DRILL",
     "Drill with the measure modes and the whiteboard's proof legs. The legs (every peer, the same value; the HOST says the "
     "verdict as rig: VERDICT content PASS|FAIL|INVALID, a bound says only INVALID): board (two clients: one draws, its "
@@ -369,3 +534,18 @@ CFG_FLAG(bury_trash_throw_refuse, "bury_trash_throw_refuse", "dev", false, "VOTV
     "Developer red arm of the bury drill's pile_fill arm: never set; the host. The host denies every client's throw of a carried trash "
     "clump as it denies one from a sender that does not hold the clump (the clump stays in the hold), so the hole stands and the "
     "client says 'rig: VERDICT bury-drill FAIL' at the host's mark of the refused throw.")
+CFG_FLAG(mirror_sim_census, "mirror_sim_census", "dev", false, "VOTVCOOP_MIRROR_SIM_CENSUS",
+    "Diagnostic census (both roles): the client counts the prop copies that do not simulate, at its settled world "
+    "and 60 s later, and names by class those with no reason to: not static, frozen or asleep by its own flag, not "
+    "parked, not under a drive, not attached. The host, before any peer is connected, stands a backpack and night "
+    "glasses by the KPP gate and tells a world-ready guest their keys. Ends with 'mirror_sim: DONE PASS|FAIL|INVALID'.")
+CFG_FLAG(opening_drill, "opening_drill", "dev", false, "VOTVCOOP_OPENING_DRILL",
+    "Drill (the host and one client, both set): a guest's opening of a loose order box and a burger is the host's. The "
+    "host opens one box itself, then the client taps the use key on boxes and burgers the host lays; each check is an "
+    "[OPENING] line. While set, no burgerFinder achievement is given on either machine. Ends on 'rig: VERDICT opening "
+    "PASS|FAIL|INVALID'. Reds: opening_red.")
+CFG_ENUM(opening_red, "opening_red", "dev", "off", "off|ask|alt|twice|count|award", "VOTVCOOP_OPENING_RED",
+    "Developer red arms of the opening drill (a guest opens an order box and a burger): never set. ask: a guest's "
+    "opening is not asked of the host and runs on its own copy. alt: a press on a box without Alt is asked too. twice: "
+    "a second press while an ask is on its way sends another. count: the host does not count the burger advancement. "
+    "award: the guest drops the host's word that the burger completed it.")

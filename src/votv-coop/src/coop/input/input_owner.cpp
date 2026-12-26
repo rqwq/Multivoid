@@ -1,5 +1,5 @@
 // coop/input/input_owner.cpp -- who owns a typed key: the game (an open interface, or a focused
-// menu field), the overlay, or a hotkey. See coop/input/input_owner.h.
+// menu field), a text field of ours, or a hotkey. See coop/input/input_owner.h.
 
 #include "coop/input/input_owner.h"
 
@@ -9,15 +9,19 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/dev/perf_probe.h"
 #include "coop/player/players_registry.h"
 #include "ue_wrap/core/cached_obj_ref.h"
-#include "ue_wrap/engine/engine.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/ufunction_hook.h"
+#include "ue_wrap/engine/widget_focus.h"
 #include "ue_wrap/engine/world_identity.h"
 #include "ue_wrap/facts/function_row.h"
 
@@ -35,7 +39,9 @@ namespace {
 // found.
 std::atomic<bool> g_ifaceOwnsText{false};
 std::atomic<bool> g_scanOwnsText{false};
-std::atomic<bool> g_overlayOwnsText{false};
+std::atomic<bool> g_nativeOwnsText{false};
+std::atomic<bool> g_coverUp{false};   // a join's cover is held: it owns every key
+std::atomic<BoxProbe> g_boxProbe{nullptr};   // ui/native_text_field's question, once it has built a box
 // The game thread has not been observed yet, so nothing is known and MayTakeKey says no.
 std::atomic<bool> g_everTicked{false};
 
@@ -68,10 +74,8 @@ ue_wrap::CachedObjRef g_lastOwner;
 
 void* g_clsUserWidget = nullptr;
 void* g_fnHasKeyboardFocus = nullptr;
-// Resolved once; rejects widget templates (IsLiveWidgetInstance).
-void* g_clsWidgetBPGC = nullptr;
 void* g_fnHasUserFocusedDescendants = nullptr;
-// The local PlayerController, resolved once per full scan (a UFunction call). Null means the
+// The local PlayerController, read once per full scan. Null means the
 // descendant question cannot be asked, and then no ownership is claimed rather than falling
 // back to an all-users test.
 void* g_pcForScan = nullptr;
@@ -119,12 +123,11 @@ bool UiInputModeUp() {
 
 // The seam has to exist BEFORE the game enters a world, or the game-only verb that world entry
 // issues is spoken to nobody and the latch stays armed for the session -- measured: a host whose
-// level came up three seconds before the overlay's first present scanned for the whole run while
-// the client, which joined later, parked immediately. So it installs from Init on the first
+// level came up before the seam was in scanned for the whole run while the client, which joined
+// later, parked immediately. So it installs from Init on the first
 // posted task, and the 1 Hz tick retries a BOUNDED number of times.
 //
-// Bounded, and on the slow cadence: a seam that has not taken in ten tries is not going to, and a
-// class that is not found costs a whole-array walk per try (FindClass caches only a hit).
+// Bounded, and on the slow cadence: a seam that has not taken in ten tries is not going to.
 enum class SeamState { Pending, Installed, GaveUp };
 SeamState g_seam = SeamState::Pending;
 int  g_seamTries = 0;
@@ -208,7 +211,6 @@ void ResolveOnce() {
     void* widgetCls = R::FindClass(L"Widget");
     if (widgetCls) {
         g_fnHasKeyboardFocus = R::FindFunction(widgetCls, L"HasKeyboardFocus");
-        g_clsWidgetBPGC = R::FindClass(L"WidgetBlueprintGeneratedClass");
         g_fnHasUserFocusedDescendants =
             R::FindFunction(widgetCls, L"HasUserFocusedDescendants");
     }
@@ -273,7 +275,7 @@ void* ActiveInterfaceCached() {
 // The drill (VOTVCOOP_INPUT_OWNER_DRILL=1) forces the term true: the yes branch needs a person
 // at a terminal, so without it the path would ship having only ever said no. Pass: the yes edge
 // logs with activeInterface=1 and every text-consumable hotkey (T, V, tilde) goes dead; F-keys
-// stay alive, since KeyCouldBeConsumedByText exempts them before this term is consulted, and
+// stay alive, since CanType exempts them before this term is consulted, and
 // that exemption is the tested behaviour.
 bool DrillForcesInterface() {
     static int sDrill = -1;
@@ -299,25 +301,6 @@ bool CallBoolNoArgs(void* widget, void* fn) {
     return ret;
 }
 
-// Whether a widget is a live instance rather than a template. Every
-// WidgetBlueprintGeneratedClass stores a template tree, and templates dominate the UserWidget
-// population; the Default__ test does not catch them, since a template's immediate Outer is a
-// UWidgetTree like a live instance's. The discriminator is further up: a template's chain
-// reaches its generated class, a live widget's a UUserWidget or the World. Without this the
-// 1 Hz scan issued about 9,300 reflected HasKeyboardFocus dispatches per pass, in one frame; with
-// it, 3,733 -- and since a widget that answers no is then asked the second question, the pass
-// still costs 7,466 dispatches and 9-15 ms in that one frame, measured on an idle two-peer
-// session whose own frame is 8.6 ms. The filter is a reduction, not a fix. The cached class is
-// pointer-compared; ClassNameOf allocates.
-bool IsLiveWidgetInstance(void* o) {
-    void* outer = R::OuterOf(o);
-    for (int d = 0; outer && d < 8; ++d) {
-        if (R::NameStartsWith(R::NameOf(outer), L"Default__")) return false;
-        if (g_clsWidgetBPGC && R::ClassOf(outer) == g_clsWidgetBPGC) return false;
-        outer = R::OuterOf(outer);
-    }
-    return true;
-}
 // User-0 Slate focus, on the widget itself or on anything inside it; both terms are
 // user-0-scoped. HasKeyboardFocus is an exact-widget test, true only while focus sits on the
 // user widget itself, which is what SetInputMode_GameAndUIEx leaves when a menu opens; the
@@ -382,22 +365,20 @@ void LogOwnerEdge() {
 
 void Init() {
     // Posted, not called: InstallPostHook patches a UFunction's native slot and is game-thread
-    // only, and this runs from the mod's boot thread. The pump drains at the first top-level
-    // dispatch, which is many seconds before a world exists.
+    // only, and this runs from the mod's boot thread. The task runs in the mod's first frame, after
+    // the startup world's first tick, before any save loads; until it does the mode reads as UI.
     ue_wrap::game_thread::Post([] { InstallInputModeSeam(); });
 }
 
 // Two cadences. The fast path is a pointer read plus one UFunction call and covers every
 // surface reached through Enter Interface (the console, the notebook, the laptop, the
-// inventory). The full path walks GUObjectArray and catches the menu-only fields (the
-// save-slot rename, the settings search); at 10 Hz that would be a per-frame full-array scan,
-// so it runs at 1 Hz -- and only while a widget can hold focus at all. A field in one of those
-// surfaces can be focused for up to a second
-// before a hotkey stops taking its key.
+// inventory). The full path asks every live widget and catches the menu-only fields (the
+// save-slot rename, the settings search); two dispatches a widget is too much for 10 Hz, so it
+// runs at 1 Hz -- and only while a widget can hold focus at all. A field in one of those
+// surfaces can be focused for up to a second before a hotkey stops taking its key.
 void TickGameThread(bool doFullScan) {
     // Both cadences ride one bucket. The fast path is two field reads, so the bucket's ms/second
-    // is what ONE full scan costs -- the number the scan's own array walk and its two reflected
-    // calls per widget were never measured against.
+    // is what ONE full scan costs, its two reflected calls per widget among it.
     coop::dev::perf_probe::Scope perfScope(coop::dev::perf_probe::Bucket::InputOwner);
     // The refresh floor for world_identity, and it comes first. CurrentWorld memoises on a 100 ms
     // timer and is refreshed by whoever calls it, which is not a floor; this tick is one: 10 Hz,
@@ -406,8 +387,8 @@ void TickGameThread(bool doFullScan) {
     // after it resumes must already know the new world, or it resolves the pawn against the
     // previous one, the dead-pawn read this term exists to refuse.
     (void)ue_wrap::world_identity::CurrentWorld();
-    // On the slow cadence only: once installed this is one compare, but a retry walks the object
-    // array, so it may not ride the 10 Hz path.
+    // On the slow cadence only: once installed this is one compare, but a retry looks six verbs up
+    // by name, so it may not ride the 10 Hz path.
     if (doFullScan) InstallInputModeSeam();
     ResolveOnce();
     if (!g_fnHasKeyboardFocus || !g_clsUserWidget) {
@@ -462,16 +443,13 @@ void TickGameThread(bool doFullScan) {
     // interface-driving owner.
     bool owns = false;
     g_scanTerm = "-";
-    // The local PlayerController scopes the descendant test to user 0. One UFunction call per scan,
-    // not per widget.
-    {
-        void* lp = coop::players::Registry::Get().Local();
-        g_pcForScan = lp ? ue_wrap::engine::GetController(lp) : nullptr;
-    }
+    // The local PlayerController scopes the descendant test to user 0. Not asked with no local player: at the main
+    // menu the test would be one more call per widget.
+    g_pcForScan = coop::players::Registry::Get().Local() ? ue_wrap::world_identity::LocalController() : nullptr;
 
     // The pass instrument. The bucket above accumulates, so it can only say what the two cadences
     // cost per second together; this says what ONE pass costs in the one frame it runs in, which
-    // is what a walk of every UObject has to be judged against. The call count is the reflected
+    // is what that frame has to be judged against. The call count is the reflected
     // counter's own delta, not two per widget: the sticky-owner check below pays calls too, and a
     // widget that answers the first question never gets asked the second.
     const unsigned long long passT0 = PP::Armed() ? PP::NowTicks() : 0;
@@ -486,23 +464,27 @@ void TickGameThread(bool doFullScan) {
         Remember(lastOwner);
     }
 
-    const int32_t n = R::NumObjects();
-    for (int32_t i = 0; i < n && !owns; ++i) {
-        void* o = R::ObjectAt(i);
-        if (!o || o == g_lastOwner.Raw()) continue;  // already asked (identity compare only)
-        void* cls = R::ClassOf(o);
-        if (!DerivesFromUserWidget(cls)) continue;
-        // NameStartsWith: a ToString per widget per scan allocated.
-        if (R::NameStartsWith(R::NameOf(o), L"Default__")) continue;
+    // The widgets, from the object index, listed only when the sticky owner did not answer.
+    std::vector<void*> widgets;
+    if (!owns)
+        widgets = ue_wrap::object_index::InstancesWhere(
+            [](void* cls, void*) { return DerivesFromUserWidget(cls); });
+    for (void* o : widgets) {
+        if (owns) break;
+        if (o == g_lastOwner.Raw()) continue;  // already asked (identity compare only)
         if (!R::IsLive(o)) continue;
-        if (!IsLiveWidgetInstance(o)) continue;
+        // Without the template test the 1 Hz scan issued about 9,300 reflected HasKeyboardFocus dispatches per pass, in
+        // one frame; with it, 3,733 -- and since a widget that answers no is then asked the second question, the pass still
+        // costs 7,466 dispatches and 9-15 ms in that one frame, measured on an idle two-peer session whose own frame is
+        // 8.6 ms. The filter is a reduction, not a fix.
+        if (!ue_wrap::umg::IsLiveWidgetInstance(o)) continue;
         ++asked;
         if (OwnsUserZeroFocus(o)) { owns = true; Remember(o); g_lastOwner.Set(o); }
     }
     if (passT0) {
-        UE_LOGI("[perf] input_owner scan: %d of %d objects asked, %llu reflected calls, %.2f ms "
+        UE_LOGI("[perf] input_owner scan: %d of %zu widgets asked, %llu reflected calls, %.2f ms "
                 "(one frame, once a second)",
-                asked, n, R::CoopCallCountTotal() - passCalls0,
+                asked, widgets.size(), R::CoopCallCountTotal() - passCalls0,
                 PP::TicksToMs(PP::NowTicks() - passT0));
     }
     if (!owns) g_lastOwner.Reset();
@@ -525,31 +507,50 @@ void TickGameThread(bool doFullScan) {
 }
 
 
-void PublishOverlayOwnsText(bool owns) {
-    g_overlayOwnsText.store(owns, std::memory_order_relaxed);
+void PublishNativeOwnsText(bool owns) {
+    g_nativeOwnsText.store(owns, std::memory_order_relaxed);
+}
+
+void PublishCoverUp(bool up) { g_coverUp.store(up, std::memory_order_relaxed); }
+bool CoverUp() { return g_coverUp.load(std::memory_order_relaxed); }
+
+void SetBoxProbe(BoxProbe probe) { g_boxProbe.store(probe, std::memory_order_relaxed); }
+
+bool BoxHoldsKeyboard() {
+    const BoxProbe probe = g_boxProbe.load(std::memory_order_relaxed);
+    return probe && probe();
 }
 
 bool GameOwnsText() {
     return g_ifaceOwnsText.load(std::memory_order_relaxed) ||
            g_scanOwnsText.load(std::memory_order_relaxed);
 }
-bool OverlayOwnsText() { return g_overlayOwnsText.load(std::memory_order_relaxed); }
-
-bool IsForeground() {
-    HWND fg = ::GetForegroundWindow();
-    if (!fg) return true;  // cannot tell -> do not break the hotkey
-    DWORD pid = 0;
-    ::GetWindowThreadProcessId(fg, &pid);
-    return pid == ::GetCurrentProcessId();
+bool OverlayOwnsText() {
+    return g_nativeOwnsText.load(std::memory_order_relaxed) || g_coverUp.load(std::memory_order_relaxed);
 }
 
-// Could `vk` do something inside a focused text widget? Conservative in the game's favour:
-// everything is text-consuming except the function keys and the bare modifiers. A text field
-// uses letters, digits, punctuation, space, Enter, Backspace, Delete, Tab and the navigation
-// keys, and the only family it provably ignores is F1 to F24; enumerating the consumed set
-// would mis-answer the first layout not thought of, enumerating the ignored set fails toward
-// the game.
-bool KeyCouldBeConsumedByText(unsigned vk) {
+bool InterfaceOwnsInput() { return ActiveInterfaceCached() != nullptr; }
+
+bool GameInputModeSeen(bool& gameOnly) {
+    gameOnly = !g_uiInputMode.load(std::memory_order_relaxed);
+    return g_seamComplete.load(std::memory_order_relaxed);
+}
+
+Front ForegroundNow() {
+    HWND fg = ::GetForegroundWindow();
+    if (!fg) return Front::None;
+    DWORD pid = 0;
+    ::GetWindowThreadProcessId(fg, &pid);
+    return pid == ::GetCurrentProcessId() ? Front::Ours : Front::Other;
+}
+
+bool IsForeground() { return ForegroundNow() != Front::Other; }  // None cannot be told -> do not break the hotkey
+
+// Conservative in the game's favour: everything is text-consuming except the function keys and the bare modifiers. A text
+// field uses letters, digits, punctuation, space, Enter, Backspace, Delete, Tab and the navigation keys, and the only family
+// it provably ignores is F1 to F24; enumerating the consumed set would mis-answer the first layout not thought of,
+// enumerating the ignored set fails toward the game.
+bool CanType(unsigned vk) {
     if (vk >= VK_F1 && vk <= VK_F24) return false;
     switch (vk) {
         case VK_SHIFT: case VK_CONTROL: case VK_MENU:
@@ -568,9 +569,12 @@ bool KeyCouldBeConsumedByText(unsigned vk) {
 bool MayTakeKey(unsigned vk) { return IsForeground() && KeyFreeOfTextOwner(vk); }
 
 bool KeyFreeOfTextOwner(unsigned vk) {
+    if (g_coverUp.load(std::memory_order_relaxed)) return false;   // no hotkey acts under a join's cover
     // A key the game cannot turn into text is ours whoever owns the keyboard; F1 works inside the
     // console.
-    if (!KeyCouldBeConsumedByText(vk)) return true;
+    if (!CanType(vk)) return true;
+    // A native field of ours is up: the key is its text, on either path below.
+    if (g_nativeOwnsText.load(std::memory_order_relaxed)) return false;
     // Not yet observed from the game thread: unknown, so fail open toward the game.
     if (!g_everTicked.load(std::memory_order_relaxed)) return false;
 
@@ -580,12 +584,30 @@ bool KeyFreeOfTextOwner(unsigned vk) {
     // entering an interface, and every hotkey dead for up to a second after leaving one. Checked,
     // not assumed: off the game thread the published atomic is used.
     if (ue_wrap::game_thread::IsGameThread()) {
-        // The interface term live; the scan term as published, since it walks GUObjectArray and
+        // The interface term live; the scan term as published, since it sweeps every widget and
         // covers menu-only surfaces whose staleness costs a hotkey, never a character.
         if (InterfaceOwnsTextLive(/*resolving=*/false)) return false;
         return !g_scanOwnsText.load(std::memory_order_relaxed);
     }
     return !GameOwnsText();
+}
+
+bool TextFieldTakes(unsigned vk) {
+    if (OverlayOwnsText()) return true;   // a field of ours or a join's cover holds every key, the mute on a mouse button too
+    switch (vk) {
+        case VK_LBUTTON: case VK_RBUTTON: case VK_MBUTTON: case VK_XBUTTON1: case VK_XBUTTON2:
+            return false;   // a mouse button types nothing
+        default:
+            break;
+    }
+    if (!CanType(vk)) return false;
+    // In game-only input the engine holds the focus on the viewport: with no interface up there is no field to ask.
+    void* const iface = ActiveInterfaceCached();
+    bool gameOnly = false;
+    if (GameInputModeSeen(gameOnly) && gameOnly && !iface) return false;
+    static const bool s_off = coop::config::ResolveFlag(coop::config_registry::rows::voice_text_gate_off);   // [dev] red
+    if (s_off) return false;
+    return ue_wrap::umg::TextFieldFocused(iface);
 }
 
 }  // namespace coop::input::input_owner

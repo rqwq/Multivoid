@@ -6,7 +6,7 @@
 
 #include "bootstrap/boot.h"
 
-#include "bootstrap/refuse_dialog.h"  // the stand-down modal (never the overlay's dialog)
+#include "bootstrap/refuse_dialog.h"  // the stand-down modal (never a dialog of ours)
 // Per-developer local boot hook: a gitignored header on this box, found only when its include
 // root is on the build; the public build has none and the seam below compiles to nothing.
 #if defined(__has_include)
@@ -15,8 +15,10 @@
 #    define VOTVCOOP_HAS_LOCAL_BOOT_HOOK 1
 #  endif
 #endif
+#include "ui/browser_input_screens.h"  // the input windows' table check
 #include "ui/game_build_dialog.h"    // the popup naming a game this Multivoid was not made for
-#include "ui/native_text_field.h"   // its un-gated editing selftest
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/build_trust/build_trust.h"  // ComputeSelf -- this DLL's hash and type
 #include "coop/dev/rig_window.h"           // [dev] the rig's games open off screen
 #include "coop/game_build/game_build.h"    // which game build runs, and what it means for us
@@ -24,8 +26,11 @@
 #include "coop/version.h"
 #include "harness/compat_boot.h"  // the compat report's boot sections
 #include "harness/harness.h"
+#include "ue_wrap/core/call_decode.h"
 #include "ue_wrap/core/caller_locals.h"
+#include "ue_wrap/core/class_ready.h"
 #include "ue_wrap/core/game_build.h"
+#include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/hook.h"
 #include "ue_wrap/core/log.h"
@@ -34,7 +39,13 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/sdk_profile.h"
+#include "ue_wrap/core/wine_cpp_error.h"
+#include "ue_wrap/core/ufunction_hook.h"
+#include "ue_wrap/core/uobject_listeners.h"
+#include "ue_wrap/core/world_tick.h"
 #include "ue_wrap/engine/actor_end_play.h"
+#include "ue_wrap/engine/particle_collision.h"
+#include "ue_wrap/engine/save_to_slot_hook.h"
 
 #include <windows.h>
 
@@ -145,7 +156,7 @@ std::wstring BuildsSentence() {
 }
 
 // The stand-down: the mod cannot run safely on this game, found before anything was hooked. Said on the
-// loader's own Win32 modal, never an overlay this path must not install; it names both builds, the one
+// loader's own Win32 modal, since this path installs nothing; it names both builds, the one
 // the mod is made for and the one running (docs/versioning.md, "Which game is running").
 void StandDownUnsupportedBuild() {
     ue_wrap::log::Flush();
@@ -158,6 +169,40 @@ void StandDownUnsupportedBuild() {
         L"(look for 'STANDING DOWN') and multivoid-compat-report.txt.");
 }
 
+// The stand-down every refusal ends in: the compat report's reason, then the modal.
+void StandDown(const std::string& why) {
+    harness::compat_boot::WriteStandDown(why);
+    StandDownUnsupportedBuild();
+}
+
+// The boot's wait for the engine object (the first non-default GameEngine instance): once it exists, every compiled-in class has
+// its functions built (measured on the rig, the engine source unread). True: born, the boot goes on. False: the boot ends,
+// either quietly (the process is exiting, no report, no modal) or as a stand-down with its own line.
+bool WaitForEngineObject() {
+    namespace UL = ue_wrap::uobject_listeners;
+    void* engine = ue_wrap::reflection::FindClass(ue_wrap::profile::name::GameEngineClass);
+    if (!engine) {
+        UE_LOGE("boot: STANDING DOWN -- the class %ls was not found in the object array, so the engine object cannot be waited "
+                "for and no function can be looked up.", ue_wrap::profile::name::GameEngineClass);
+        StandDown("the engine's class GameEngine was not found.");
+        return false;
+    }
+    switch (UL::WaitForBirthOf(engine)) {
+        case UL::BirthWait::Born:
+            UE_LOGI("boot: the engine object is born (%llu ms after the process started)", MsSinceProcessStart());
+            return true;
+        case UL::BirthWait::ShutDown:
+            UE_LOGI("boot: the process is exiting before the engine object was born; the boot ends without a stand-down");
+            return false;
+        case UL::BirthWait::NotArmed:
+            break;
+    }
+    UE_LOGE("boot: STANDING DOWN -- the engine's object listeners are not registered, so the engine object cannot be waited "
+            "for and no function can be looked up.");
+    StandDown("the engine's object listeners were not registered, so the boot could not wait for the engine object.");
+    return false;
+}
+
 DWORD WINAPI BootThread(LPVOID rawTag) {
     const char* entryTag = static_cast<const char*>(rawTag);
     WriteMarker(entryTag);
@@ -165,7 +210,7 @@ DWORD WINAPI BootThread(LPVOID rawTag) {
     // The Paper-pair identity line: game target + build number (= kProtocolVersion).
     UE_LOGI("boot: Multivoid %s %s", coop::version::kGameTarget, coop::net::OurBuildTag().c_str());
     // Build triage lines: the compile time below, then build_trust's line with this DLL's own hash
-    // and its type (official, signed by the test key, or unofficial and why). The exe identity
+    // and its type (release, signed by the test key, or unsigned and why). The exe identity
     // beside kGameTarget makes an install-skew report (mod built for cook X running on exe Y)
     // one-look diagnosable from the log.
     UE_LOGI("boot: compiled %s %s", __DATE__, __TIME__);
@@ -181,18 +226,21 @@ DWORD WINAPI BootThread(LPVOID rawTag) {
     // now, so a boot that stands down or never reaches a world still leaves the file a bug report attaches.
     coop::game_build::Running();
     harness::compat_boot::WriteBuild();
-    // THE NATIVE TEXT FIELD'S EDITING RULES, checked at BOOT and not at session start. The field
-    // lives at the MENU -- the server browser's address box -- so a player can use it without a
-    // session ever existing, and a check gated on a session start would never run at all.
-    // Un-gated, pure logic, microseconds.
-    ui::native_text_field::RunSelftest();
-    // The build reader's pure halves (the pak footer, the key, the rows), un-gated for the same reason.
+    // The build reader's pure halves (the pak footer, the key, the rows), un-gated: pure logic, microseconds.
     ue_wrap::game_build::RunSelftest();
     // A caller's local edited in place (an actor array, a hit result), on buffers of its own.
     ue_wrap::caller_locals::RunSelftest();
     // A class's listing identity (a class unloaded, or loaded again at its address, answers another), on fakes.
     ue_wrap::object_index::RunSelftest();
+    // The wait for a class to load (an immediate call, a deferred one, a repeat, a reload, the bound), on fake classes.
+    ue_wrap::class_ready::RunSelftest();
+    // The call and jump targets of a stretch of code (the byte decoder a native resolve walks), on a byte array of its own.
+    ue_wrap::call_decode::RunSelftest();
+    // Our hook over a jump another mod could have laid at the world tick's entry, on functions of our own.
+    ue_wrap::world_tick::RunSelftest();
     ui::game_build_dialog::RunSelftest();  // every variant of the popup's text formats
+    // The input windows' table: each confirm's door, what prefills, what masks, the code window's label per list.
+    ui::browser_input_screens::RunSelftest();
 
     // THE VERDICT IS A DECISION, NOT A LOG LINE.
     //
@@ -203,8 +251,10 @@ DWORD WINAPI BootThread(LPVOID rawTag) {
     // into a live game corrupts the save. The patches made at the loader's call stay unarmed: each
     // guard forwards to the function it covers and runs nothing of ours. So we stand down and SAY
     // SO on a surface that exists -- the Win32 modal shared with the loader, never
-    // `ui::boot_warning_dialog`, which renders from an overlay this path must not install.
+    // `ui::boot_warning_dialog`, which draws on the game's own viewport, where this path installs nothing.
     int healthFails = ue_wrap::reflection::RunHealthCheck();
+    // The mod's frame hangs on the world's tick: a game where it was not patched would run nothing of it.
+    if (!ue_wrap::world_tick::IsPatched()) ++healthFails;
     {
         // DRILL ARM. A refusal path that never executes is a claim, not a behaviour, and this one
         // can only fire on a game build we do not have. `VOTVCOOP_FORCE_HEALTH_FAIL=<n>` makes boot
@@ -245,8 +295,35 @@ DWORD WINAPI BootThread(LPVOID rawTag) {
         StandDownUnsupportedBuild();
         return 0;
     }
+    ue_wrap::object_index::AnswerFinders();  // reflection's finders by class name ask the index once it is seeded
+    // Every function lookup below waits for the engine object: the boot thread races the engine's PreInit, where a class object
+    // exists before its functions are built.
+    if (!WaitForEngineObject()) return 0;
+    if (ue_wrap::reflection::RunFunctionCheck() > 0) {
+        UE_LOGE("boot: STANDING DOWN -- the SDK function check failed after the engine object was born. The mod targets "
+                "VOTV %s and the game running is %s. Re-derive sdk_profile.h (docs/versioning.md).",
+                coop::version::kGameTarget, coop::game_build::Describe().c_str());
+        StandDown("the SDK function check failed after the engine object was born.");
+        return 0;
+    }
+    // The engine's FName constructor, found by the code under Conv_StringToName and proven by its selftest, with the object
+    // array populated and before any of our installs. Every name the mod makes from a string goes through it, in the menu's
+    // own features as in a session, so a build without it stands the whole mod down and the game runs as it ships.
+    if (!ue_wrap::fname_utils::ResolveNative(MsSinceProcessStart(), harness::compat_boot::RedArm("FNameCtor"))) {
+        UE_LOGE("boot: STANDING DOWN -- the engine's native FName constructor was not found (the fname_utils lines above say "
+                "why). A name cannot be made from a string without it, so nothing of the mod can run.");
+        harness::compat_boot::WriteStandDown("the engine's native FName constructor was not found.");
+        StandDownUnsupportedBuild();
+        return 0;
+    }
+    // Past the last stand-down, which promises an unchanged game, and as early as that allows: a particle system asks its
+    // modules once, at its first tick, and nothing here waits for that tick.
+    if (coop::config::ResolveFlag(::coop::config_registry::rows::particle_workers_red))
+        UE_LOGW("boot: RED ARM particle_workers_red -- the colliding particles stay on the engine's workers");
+    else
+        ue_wrap::particle_collision::KeepOnGameThread();  // logs its own failure
     // The boot passed: the world checks are owed, and the report says so until they write. The popup that names
-    // a game this Multivoid was not made for is armed now, so it shows on the overlay's first frame.
+    // a game this Multivoid was not made for is armed now, so it shows with the first native screen.
     harness::compat_boot::WritePassed();
     ui::game_build_dialog::Arm();
 
@@ -266,6 +343,7 @@ DWORD WINAPI BootThread(LPVOID rawTag) {
                     tid, bootTid, tid != bootTid ? "DIFFERENT thread -- OK" : "SAME -- WRONG",
                     n);
             UE_LOGI("==== GAME-THREAD CONTEXT: LIVE ====");
+            ue_wrap::game_thread::RunOffThreadSelftest(&ue_wrap::ufunction_hook::SelftestCall);
             // The local boot hook, when this box has one; nothing in the public build.
 #ifdef VOTVCOOP_HAS_LOCAL_BOOT_HOOK
             coop::local_boot::OnGameThreadLive();
@@ -299,10 +377,14 @@ DWORD WINAPI BootThread(LPVOID rawTag) {
 // our relays. Made later, from the boot thread, both sides patched the same entries at once, and a
 // patch that landed between our read of an entry and our write left our trampoline returning into it:
 // every Blueprint call faulted. The detours stay inert until the boot thread's health check arms them.
+// UE4SS leaves SaveGameToSlot alone; it is patched here because a patch stops every other thread of the process, which in a
+// world has lasted long enough to cost a joining client its connection.
 // Under the proxy the game's start waits for this, so the line reports how long it took.
 void PatchEngine() {
-    LARGE_INTEGER freq{}, t0{}, t1{}, t2{}, t3{};
+    LARGE_INTEGER freq{}, t0{}, t1{}, t2{}, t3{}, t4{};
     ::QueryPerformanceFrequency(&freq);
+    // Under Wine, before anything can call it: the C++ library's thread errors throw, as on Windows.
+    ue_wrap::wine_cpp_error::Install();
     ::QueryPerformanceCounter(&t0);
     ue_wrap::game_thread::Patch();
     ::QueryPerformanceCounter(&t1);
@@ -311,11 +393,13 @@ void PatchEngine() {
     ue_wrap::actor_end_play::Patch();
     ::QueryPerformanceCounter(&t3);
     coop::dev::rig_window::PatchIfAsked();   // [dev] before the game makes its window
+    ue_wrap::save_to_slot_hook::Patch();  // logs its own failure
+    ::QueryPerformanceCounter(&t4);
     const auto ms = [&freq](const LARGE_INTEGER& a, const LARGE_INTEGER& b) {
         return static_cast<double>(b.QuadPart - a.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
     };
-    UE_LOGI("boot: the engine patches took %.1f ms on the loader's call (ProcessEvent %.1f, the script "
-            "loop %.1f, EndPlay %.1f)", ms(t0, t3), ms(t0, t1), ms(t1, t2), ms(t2, t3));
+    UE_LOGI("boot: the engine patches took %.1f ms on the loader's call (ProcessEvent and UWorld::Tick %.1f, "
+            "the script loop %.1f, EndPlay %.1f, SaveGameToSlot %.1f)", ms(t0, t4), ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4));
 }
 
 }  // namespace

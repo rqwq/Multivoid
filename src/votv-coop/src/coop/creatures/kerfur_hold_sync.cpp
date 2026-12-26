@@ -14,6 +14,9 @@
 #include "coop/element/registry.h"
 #include "coop/items/save_record_wire.h"
 #include "coop/net/blob_chunks.h"
+#include "coop/net/intent_bucket.h"
+#include "coop/net/net_clock.h"
+#include "coop/net/refusal_tally.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
@@ -26,6 +29,8 @@
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/script_gate.h"
+#include "ue_wrap/facts/function_row.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_attach.h"
 #include "ue_wrap/engine/engine_mainplayer.h"
@@ -52,12 +57,27 @@ namespace W  = coop::save_record_wire;
 constexpr uint8_t kOpGive = 1, kOpTake = 2;
 constexpr uint8_t kAnsRefused = 0, kAnsTaken = 1, kAnsReturned = 2;
 constexpr float kReachCm = 800.f;
-constexpr uint64_t kPollMs = 500;
+namespace sg = ue_wrap::script_gate;
+
+// The Omega's own writers of what this lane names: holdObject_kerf (a take or a give), dropObject and Dest clear its
+// holdObject, startKill sets `kill`, sitOnCar and getOffCar its animation's isOnATV. After each, that Omega's state.
+UE_FACT_FN(kRowHold, "kerfur_hold_sync", L"kerfurOmega_C", L"holdObject_kerf", Declared);
+UE_FACT_FN(kRowDrop, "kerfur_hold_sync", L"kerfurOmega_C", L"dropObject", Declared);
+UE_FACT_FN(kRowDest, "kerfur_hold_sync", L"kerfurOmega_C", L"Dest", Declared);
+UE_FACT_FN(kRowKill, "kerfur_hold_sync", L"kerfurOmega_C", L"startKill", Declared);
+UE_FACT_FN(kRowSit, "kerfur_hold_sync", L"kerfurOmega_C", L"sitOnCar", Declared);
+UE_FACT_FN(kRowGetOff, "kerfur_hold_sync", L"kerfurOmega_C", L"getOffCar", Declared);
+constexpr int kTag = 0x4B484C44;   // 'KHLD'
+bool g_watched = false;
 
 N::Session* g_session = nullptr;
 coop::blob_chunks::Assembler g_asmAsk, g_asmAnswer;
 uint32_t g_seq = 0;
 uint32_t g_asked = 0, g_done = 0, g_refused = 0, g_applied = 0;
+// HOST: each sender's take and give asks at a hand's pace; refusals summed per window.
+constexpr N::IntentBudget kBudget{4.0f, 2.0f};
+N::IntentBucket g_bucket[N::kMaxPeers];
+N::RefusalTally g_refusals{"kerfur_hold"};
 
 bool IsHost() { return g_session && g_session->running() && g_session->role() == N::Role::Host; }
 bool IsClient() { return g_session && g_session->connected() && g_session->role() == N::Role::Client; }
@@ -132,8 +152,6 @@ void WriteOnAtv(void* omega, bool on) {
     b = on ? static_cast<uint8_t>(b | mask) : static_cast<uint8_t>(b & ~mask);
 }
 std::unordered_map<uint32_t, Told> g_told;
-bool g_ready[N::kMaxPeers] = {};
-uint64_t g_nextPoll = 0;
 
 N::KerfurHoldStatePayload StateOf(void* omega, uint32_t eid) {
     N::KerfurHoldStatePayload p{};
@@ -144,34 +162,21 @@ N::KerfurHoldStatePayload StateOf(void* omega, uint32_t eid) {
     return p;
 }
 
-void HostPoll() {
-    const uint64_t now = ::GetTickCount64();
-    bool joiner[N::kMaxPeers] = {};
-    bool any = false;
-    for (int slot = 1; slot < static_cast<int>(N::kMaxPeers); ++slot) {
-        const bool ready = g_session->connected() && g_session->IsSlotWorldReady(slot);
-        if (ready && !g_ready[slot]) any = joiner[slot] = true;
-        g_ready[slot] = ready;
-    }
-    if (!any && now < g_nextPoll) return;
-    g_nextPoll = now + kPollMs;
-    static std::vector<void*> s_omegas;
-    for (void* o : Omegas(s_omegas)) {
-        const uint32_t eid = EidOf(o);
-        if (!eid) continue;
-        const N::KerfurHoldStatePayload p = StateOf(o, eid);
-        for (int slot = 1; slot < static_cast<int>(N::kMaxPeers); ++slot)
-            if (joiner[slot] && (p.held || p.kill || p.onAtv))
-                g_session->SendReliableToSlot(slot, N::ReliableKind::KerfurHoldState, &p, sizeof(p));
-        Told& t = g_told[eid];
-        if (t.held == p.held && t.kill == p.kill && t.onAtv == p.onAtv) continue;
-        if (g_session->connected() && g_session->SendReliable(N::ReliableKind::KerfurHoldState, &p, sizeof(p))) {
-            UE_LOGI("kerfur_hold: HOST Omega eid %u holds %u, murder mode %u, on an ATV %u -- named to every client", eid,
-                    p.held, p.kill, p.onAtv);
-            t.held = p.held;
-            t.kill = p.kill;
-            t.onAtv = p.onAtv;
-        }
+// HOST: one Omega's state after one of its writers ran, sent when it changed.
+void OnWriterPost(const sg::Call& c) {
+    if (c.tag != kTag || !IsHost() || !c.object) return;
+    void* const o = c.object;
+    const uint32_t eid = EidOf(o);
+    if (!eid) return;
+    const N::KerfurHoldStatePayload p = StateOf(o, eid);
+    Told& t = g_told[eid];
+    if (t.held == p.held && t.kill == p.kill && t.onAtv == p.onAtv) return;
+    if (g_session->connected() && g_session->SendReliable(N::ReliableKind::KerfurHoldState, &p, sizeof(p))) {
+        UE_LOGI("kerfur_hold: HOST Omega eid %u holds %u, murder mode %u, on an ATV %u -- named to every client", eid,
+                p.held, p.kill, p.onAtv);
+        t.held = p.held;
+        t.kill = p.kill;
+        t.onAtv = p.onAtv;
     }
 }
 
@@ -305,9 +310,17 @@ void ClientReturned(const SR::SaveRecord& rec) {
 
 }  // namespace
 
-void Install(N::Session* session) { g_session = session; }
+void Install(N::Session* session) {
+    g_session = session;
+    if (g_watched) return;
+    g_watched = sg::WatchName(kRowHold, kTag, nullptr, &OnWriterPost) && sg::WatchName(kRowDrop, kTag, nullptr, &OnWriterPost) &&
+                sg::WatchName(kRowDest, kTag, nullptr, &OnWriterPost) && sg::WatchName(kRowKill, kTag, nullptr, &OnWriterPost) &&
+                sg::WatchName(kRowSit, kTag, nullptr, &OnWriterPost) && sg::WatchName(kRowGetOff, kTag, nullptr, &OnWriterPost);
+    if (!g_watched) UE_LOGE("kerfur_hold: the gate took no watch on an Omega's hold, drop, kill or ATV seat");
+}
 
 void Tick() {
+    g_refusals.Flush(N::RefusalTally::Clock::now());
     if (!g_session || !g_session->running()) return;
     static auto s_sweep = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
@@ -316,8 +329,7 @@ void Tick() {
         g_asmAsk.Sweep(now, std::chrono::seconds(20));
         g_asmAnswer.Sweep(now, std::chrono::seconds(20));
     }
-    if (IsHost()) HostPoll();
-    else if (IsClient()) ClientApply();
+    if (IsClient()) ClientApply();
 }
 
 bool OnClientTakeObject(void* omega) {
@@ -364,13 +376,20 @@ void OnAskChunk(const N::BlobChunkPayload& p, int senderSlot) {
     SR::SaveRecord rec;
     const bool ok = W::RdU8(b, o, op) && W::RdU32(b, o, eid) && (op == kOpTake || (op == kOpGive && W::DeSave(b, o, rec))) &&
                     o == b.size();
+    const auto tnow = N::RefusalTally::Clock::now();
+    if (ok && !g_bucket[senderSlot].Take(kBudget, N::NowMs())) {
+        ++g_refused;
+        g_refusals.Note(static_cast<uint8_t>(senderSlot), "past the slot's budget", tnow);
+        Answer(senderSlot, kAnsRefused, nullptr);
+        return;
+    }
     void* const omega = ok ? EL::LiveActorOfType(static_cast<EL::ElementId>(eid), EL::ElementType::Npc) : nullptr;
     const auto reach = EL::IntentTarget::ForClientIntent(*g_session, static_cast<uint8_t>(senderSlot), kReachCm);
     if (!omega || !ue_wrap::object_index::ClassByName(L"kerfurOmega_C") || !reach.Authorize(omega) ||
         ReadFlag(omega, L"kill")) {
         ++g_refused;
-        UE_LOGW("kerfur_hold: HOST slot %d's take_object refused (%s)", senderSlot,
-                !ok ? "malformed" : !omega ? "no such Omega" : "out of reach or in murder mode");
+        g_refusals.Note(static_cast<uint8_t>(senderSlot),
+                        !ok ? "malformed" : !omega ? "no such Omega" : "out of reach or in murder mode", tnow);
         if (ok) Answer(senderSlot, kAnsRefused, nullptr);
         return;
     }
@@ -400,10 +419,23 @@ void OnAnswerChunk(const N::BlobChunkPayload& p) {
     g_pending.item.Set(nullptr);
 }
 
+void OnPeerWorldReady(int slot) {
+    if (!IsHost() || slot < 1 || slot >= static_cast<int>(N::kMaxPeers)) return;
+    std::vector<void*> omegas;
+    size_t sent = 0;
+    for (void* o : Omegas(omegas)) {
+        const uint32_t eid = EidOf(o);
+        if (!eid) continue;
+        const N::KerfurHoldStatePayload p = StateOf(o, eid);
+        if ((p.held || p.kill || p.onAtv) && g_session->SendReliableToSlot(slot, N::ReliableKind::KerfurHoldState, &p, sizeof(p)))
+            ++sent;
+    }
+    if (sent) UE_LOGI("kerfur_hold: HOST slot %d's world is ready -- %zu Omega state(s) sent to it", slot, sent);
+}
+
 void OnPeerLeftSlot(int slot) {
     if (slot > 0 && slot < static_cast<int>(N::kMaxPeers)) {
         g_asmAsk.ClearSlot(static_cast<uint8_t>(slot));
-        g_ready[slot] = false;
     }
 }
 
@@ -412,9 +444,10 @@ void OnDisconnect() {
         UE_LOGI("kerfur_hold: session end -- asked %u, done %u, refused %u, states applied %u", g_asked, g_done, g_refused,
                 g_applied);
     g_asked = g_done = g_refused = g_applied = 0;
+    for (N::IntentBucket& b : g_bucket) b.Reset();
+    g_refusals.Clear();
     g_told.clear();
     g_wanted.clear();
-    for (bool& r : g_ready) r = false;
     g_asmAsk.Clear();
     g_asmAnswer.Clear();
     g_pending.item.Set(nullptr);

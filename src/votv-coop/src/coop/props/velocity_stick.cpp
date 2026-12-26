@@ -6,12 +6,19 @@
 #include "coop/config/config.h"
 #include "coop/element/element.h"
 #include "coop/element/registry.h"
+#include "coop/element/intent_authority.h"
+#include "coop/net/intent_bucket.h"
+#include "coop/net/net_clock.h"
 #include "coop/net/protocol.h"
+#include "coop/net/refusal_tally.h"
 #include "coop/net/session.h"
 #include "coop/net/wire_key_util.h"
 #include "coop/props/prop_key_index.h"
+#include "coop/props/prop_sound.h"
 #include "coop/props/prop_syncer.h"
 #include "coop/props/remote_prop.h"
+#include "ue_wrap/core/cached_obj_ref.h"
+#include "ue_wrap/core/object_index.h"
 #include "ue_wrap/actors/prop.h"
 #include "ue_wrap/actors/prop_events.h"
 #include "ue_wrap/actors/prop_flags.h"
@@ -33,6 +40,10 @@ namespace coop::velocity_stick {
 namespace {
 
 namespace N  = coop::net;
+// HOST: a driver's stick asks at a throw's pace. No tick of its own: flushed at each ask.
+constexpr N::IntentBudget kBudget{4.0f, 2.0f};
+N::IntentBucket g_bucket[N::kMaxPeers];
+N::RefusalTally g_refusals{"velocity_stick"};
 namespace R  = ue_wrap::reflection;
 namespace E  = ue_wrap::engine;
 namespace SG = ue_wrap::script_gate;
@@ -53,7 +64,7 @@ std::unordered_set<void*> g_stuck;        // props stuck by velocityStuck, as th
 // Components whose Hit ran here and has not committed yet: only their ubergraph's frozen prop is a stick made here. A
 // prop loaded stuck from the save is frozen too (measured: the host told nine sticks at load, a client asked of them).
 std::unordered_set<void*> g_hitRan;
-void* g_stickCue = nullptr;               // the component's stick_cue, found once
+ue_wrap::CachedObjRef g_stickCue;               // the component's stick_cue, found once
 
 bool IsHost() { return g_session && g_session->role() == N::Role::Host; }
 
@@ -67,11 +78,11 @@ void* ObjectField(void* obj, const wchar_t* name) {
 }
 
 void* StickCue() {
-    if (g_stickCue && R::IsLive(g_stickCue)) return g_stickCue;
-    g_stickCue = nullptr;
-    for (void* o : R::FindObjectsByClass(L"SoundCue"))
-        if (o && R::IsLive(o) && R::ToString(R::NameOf(o)) == L"stick_cue") { g_stickCue = o; break; }
-    return g_stickCue;
+    if (void* const held = g_stickCue.Get()) return held;
+    g_stickCue.Reset();
+    for (void* o : ue_wrap::object_index::InstancesOf(L"SoundCue"))
+        if (o && R::IsLive(o) && R::ToString(R::NameOf(o)) == L"stick_cue") { g_stickCue.Set(o); break; }
+    return g_stickCue.Get();
 }
 
 N::VelocityStickPayload Build(void* prop, bool stuck, void* struck) {
@@ -112,7 +123,8 @@ void Apply(void* prop, const N::VelocityStickPayload& p) {
         const std::wstring sk = N::StringFromWireKey(p.struckKey);
         if (void* const struck = sk.empty() ? nullptr : coop::prop_key_index::Find(sk))
             E::AttachActorToActorKeepWorld(prop, struck, false);
-        if (void* const cue = StickCue()) E::PlaySoundAtLocation(prop, cue, ue_wrap::FVector{p.x, p.y, p.z}, nullptr);
+        if (void* const cue = StickCue()) E::PlaySoundAtLocation(prop, cue, ue_wrap::FVector{p.x, p.y, p.z},
+                                                                 coop::prop_sound::NearFieldAttenuation());
         g_stuck.insert(prop);
     } else {
         if (ue_wrap::prop::IsFrozen(prop)) ue_wrap::prop::CallAwakeUnfreeze(prop);
@@ -203,13 +215,18 @@ void OnStick(const N::VelocityStickPayload& p, uint8_t senderSlot, bool ask) {
         Apply(prop, p);
         return;
     }
-    // HOST: a client's stick, taken when that client drives the prop and its stick lies near the host's copy.
+    // HOST: a client's stick, taken when that client drives the prop and its stick lies near the host's copy. No reach
+    // to the sender's body: a thrown prop sticks where it lands, far from its thrower.
+    const auto tnow = N::RefusalTally::Clock::now();
+    g_refusals.Flush(tnow);
+    if (senderSlot < 1 || senderSlot >= N::kMaxPeers) return;
     ue_wrap::FVector at{};
     E::TryGetActorLocation(prop, at);
     const float dx = p.x - at.X, dy = p.y - at.Y, dz = p.z - at.Z;
     const bool drives = ClientDriverOf(prop) == senderSlot;
     const bool isNear = dx * dx + dy * dy + dz * dz <= kAskNearCm * kAskNearCm;
-    if (p.stuck && drives && isNear && !ue_wrap::prop::IsFrozen(prop)) {
+    const bool paced = p.stuck && drives && isNear && g_bucket[senderSlot].Take(kBudget, N::NowMs());
+    if (paced && !ue_wrap::prop::IsFrozen(prop)) {
         Apply(prop, p);
         g_session->SendReliable(N::ReliableKind::VelocityStick, &p, sizeof(p), senderSlot);
         UE_LOGI("[VSTICK] host: eid=%u stuck as slot %u asked", p.eid, static_cast<unsigned>(senderSlot));
@@ -218,14 +235,17 @@ void OnStick(const N::VelocityStickPayload& p, uint8_t senderSlot, bool ask) {
     // Refused: the asker is answered with the host's own state of the prop.
     const N::VelocityStickPayload mine = Build(prop, ue_wrap::prop::IsFrozen(prop), nullptr);
     g_session->SendReliableToSlot(senderSlot, N::ReliableKind::VelocityStick, &mine, sizeof(mine));
-    UE_LOGI("[VSTICK] host: eid=%u slot %u's stick refused (drives %d, near %d); the host's state sent", p.eid,
-            static_cast<unsigned>(senderSlot), drives ? 1 : 0, isNear ? 1 : 0);
+    g_refusals.Note(senderSlot, !p.stuck ? "an unstick asked" : !drives ? "the sender does not drive it"
+                                  : !isNear ? "the stick lies far from the host's copy"
+                                  : !paced ? "past the slot's budget" : "the prop is frozen", tnow);
 }
 
 void OnDisconnect() {
+    for (N::IntentBucket& b : g_bucket) b.Reset();
+    g_refusals.Clear();
     g_stuck.clear();
     g_hitRan.clear();
-    g_stickCue = nullptr;
+    g_stickCue.Reset();
 }
 
 }  // namespace coop::velocity_stick

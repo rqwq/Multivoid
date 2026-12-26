@@ -23,6 +23,21 @@ CFG_FLAG(body_push_drill, "body_push_drill", "dev", false, "VOTVCOOP_BODY_PUSH_D
     "climbs; the client's director walks it into the woodchipper five times. At each push's rest the client says its copy's "
     "pose and the host compares it with its own, within 1 cm and 1 degree. The host says rig: VERDICT body-push PASS, FAIL "
     "(a push rested apart: said at that push) or INVALID.")
+CFG_FLAG(body_push_lean, "body_push_lean", "dev", false, "VOTVCOOP_BODY_PUSH_LEAN",
+    "The body-push drill's lean arm (BOTH peers, with body_push_drill): the client's body walks into the prop, walks up "
+    "against it again as the host's row takes it, stays there for 1200 ticks and then pushes it on, five times. FAIL: the "
+    "prop stands still under the press and the host's row on it stays open, so the client could not push it.")
+CFG_FLAG(setdown_drill, "setdown_drill", "dev", false, "VOTVCOOP_SETDOWN_DRILL",
+    "Drill (BOTH peers, default off): a heavy prop a client lets go and walks into. The host spawns one taller than a step "
+    "on measured open ground; the client takes it and lets it go twice (it steps back, measured only; it walks into it). "
+    "PASS: the host's row on the second let-go ends with the body awake. FAIL: it stays open while the guest stands against "
+    "it. Red: still_end_off (host). The host says rig: VERDICT setdown PASS, FAIL or INVALID. With setdown_held the run is "
+    "instead the one held case, where the host moves its copy under the client's still hand and it must come back.")
+CFG_FLAG(setdown_held, "setdown_held", "dev", false, "VOTVCOOP_SETDOWN_HELD",
+    "The set-down drill's held case alone (BOTH peers, with setdown_drill): the client takes the heavy prop and keeps it "
+    "still in its hand; once the host's copy has lain still under it for 60 ticks, the host writes the copy 100 cm up, as "
+    "the game itself can. PASS: the copy is back within 1 cm and 1 degree. FAIL: it is still away after 60 ticks. INVALID: "
+    "a step could not run, the hand never held still, the copy did not take the write, or the hand let go.")
 CFG_FLAG(body_push_off, "body_push_off", "dev", false, "VOTVCOOP_BODY_PUSH_OFF",
     "Developer red arm of the body-push drill: never set outside a drill's run (the constraint-join drill requires it, so a "
     "body's push never gives a member its row). The host sees a body's push and streams nothing for it, so in the "
@@ -42,6 +57,19 @@ CFG_FLAG(coast_letgo_off, "coast_letgo_off", "dev", false, "VOTVCOOP_COAST_LETGO
     "peer's own physics and no End reaches the client's copy, so the drill must say FAIL at the copies' gap. Run it with "
     "body_push_off set too, or the host's own body flies the crate in the let-go's place (the drill then says FAIL by "
     "the cause). The coast drill's join arm has no red: its snapshot carries the host's pose whatever flew the crate.")
+CFG_FLAG(client_end_coast_off, "client_end_coast_off", "dev", false, "VOTVCOOP_CLIENT_END_COAST_OFF",
+    "Developer red arm (host): never set. The host opens no row of its own on a prop a client brought to rest, so a move "
+    "of the host's copy reaches nobody, and the body-push drill must say FAIL at the push it shoves the copy after.")
+CFG_FLAG(still_end_off, "still_end_off", "dev", false, "VOTVCOOP_STILL_END_OFF",
+    "Developer red arm (host): never set. A still, awake prop's coast waits for the body's sleep even with a player beside it, "
+    "which a figure against it can prevent, so the set-down drill, and the body-push drill with body_push_lean, must say "
+    "FAIL.")
+CFG_FLAG(still_again_off, "still_again_off", "dev", false, "VOTVCOOP_STILL_AGAIN_OFF",
+    "Developer red arm (host): never set. An open row on a still, awake body says its pose once and not again each second, so "
+    "a client that lost that one pose keeps a copy no row moves. With prop_drive_lose_first the parts' rest drill must FAIL.")
+CFG_FLAG(prop_drive_lose_first, "prop_drive_lose_first", "dev", false, "VOTVCOOP_PROP_DRIVE_LOSE_FIRST",
+    "Developer knob (a client): never set. The first pose of each driven prop's generation is thrown away on arrival, as the "
+    "network can lose it, so a drill shows that a prop which stands still is still taken over.")
 CFG_INT(letgo_release_delay_ms, "letgo_release_delay_ms", "dev", 0, 0, 400, "VOTVCOOP_LETGO_RELEASE_DELAY_MS",
     "Developer knob of the coast drill's letgo arm (a client; 0 = off): the client holds each reliable prop release it "
     "receives for this many milliseconds before applying it, so the host's let-go row reaches the copy while the hand "
@@ -85,6 +113,10 @@ CFG_FLAG(collision_probe, "collision_probe", "dev", false, "VOTVCOOP_COLLISION_P
     "flag, object type and responses to PhysicsBody, Pawn, WorldDynamic, WorldStatic and Vehicle, when first seen and two "
     "seconds later; the body-push drill adds the woodchipper's root and, per push, each pawn component against it (the pair's "
     "mutual response, the engine's overlap flag, the distance). Lines start [COLLISION-PROBE]; no verdict reads them.")
+CFG_FLAG(copy_lock_off, "copy_lock_off", "dev", false, "VOTVCOOP_COPY_LOCK_OFF",
+    "Developer red arm (a client): never set. A copy a drive's row moves is parked, its simulation off, in place of the "
+    "body's axis lock, and no part of the base computer or other resting prop is locked, so a drill in which the guest takes a "
+    "thing under an open row must say FAIL.")
 CFG_FLAG(end_trace, "end_trace", "dev", false, "VOTVCOOP_END_TRACE",
     "Measure (either peer, default off): on the receiver of a prop's drive End, for the two ticks after the End put the copy "
     "to sleep, logs whether the body reads awake, its linear and angular velocity and its penetration (the lowest point of "
@@ -116,6 +148,10 @@ CFG_ENUM(fireext_drill, "fireext_drill", "dev", "off", "off|carry|short|client|j
     "running away before the client is launched (the rig's client-after), and the joiner must show both once its join is "
     "done and show the spray's end: rig: VERDICT fireext-spray-join PASS, FAIL or INVALID. Both peers print every "
     "extinguisher they have and every move of one.")
+CFG_INT(fireext_carry_laps, "fireext_carry_laps", "dev", 0, 0, 40, "VOTVCOOP_FIREEXT_CARRY_LAPS",
+    "With fireext_drill=carry, on the host: after its first walk the host goes <n> more times between the mount and that walk's "
+    "end with the extinguisher in its hand, so that a watching peer has a long carry to measure. After an "
+    "odd <n> it lets go at the mount.")
 CFG_ENUM(miner_drill, "miner_drill", "dev", "off", "off|use|claim|record|join", "VOTVCOOP_MINER_DRILL",
     "Drill (BOTH peers): a GPU mining rig, each arm ending on rig: VERDICT miner-<arm> PASS, FAIL or INVALID, said by the host. "
     "use: a client uses a GPU on a rig and the host grants it; a forged use with an empty hand is refused and the client's "
@@ -135,6 +171,13 @@ CFG_FLAG(miner_hold_judge_off, "miner_hold_judge_off", "dev", false, "VOTVCOOP_M
 CFG_FLAG(miner_bucket_off, "miner_bucket_off", "dev", false, "VOTVCOOP_MINER_BUCKET_OFF",
     "Developer red arm of the mining rig drill (host): never set. A client's uses and claims have no budget, so a flood of asks "
     "is all granted and the drill must say FAIL at the flood's count.")
+CFG_FLAG(miner_drill_plain_gpu, "miner_drill_plain_gpu", "dev", false, "VOTVCOOP_MINER_DRILL_PLAIN_GPU",
+    "Developer variant of the mining rig drill's use arm (the CLIENT): never set. Leg 1's GPU is a plain prop_C named miner_gpu, as "
+    "a GPU bought from the store or spawned is, not the prop_gpu_C class; the host must still grant the use.")
+CFG_FLAG(miner_spend_item_class, "miner_spend_item_class", "dev", false, "VOTVCOOP_MINER_SPEND_ITEM_CLASS",
+    "Developer red arm of the mining rig drill's plain GPU leg (the HOST): never set. The host spends a client's use from the "
+    "item's own class (prop_gpu_C) instead of the class the hand holds, so a plain prop_C GPU is refused as no hold after the "
+    "client's copy took it, and the drill with miner_drill_plain_gpu must say FAIL at leg 1.")
 CFG_FLAG(miner_refusal_state_off, "miner_refusal_state_off", "dev", false, "VOTVCOOP_MINER_REFUSAL_STATE_OFF",
     "Developer red arm of the mining rig drill (host): never set. A refused ask is answered but the host's state of the rig is "
     "not sent to the asker, so the asker's copy keeps what its own use or edit did and the drill must say FAIL at that copy.")

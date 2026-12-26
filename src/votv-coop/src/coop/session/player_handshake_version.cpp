@@ -14,13 +14,16 @@
 
 #include "coop/build_trust/build_trust.h"
 #include "coop/comms/chat_feed.h"
+#include "coop/notice/hint_feed.h"
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
+#include "coop/dev/buildmark_red.h"
 #include "coop/game_build/game_build.h"
 #include "coop/net/join_wire.h"
 #include "coop/net/session.h"
 #include "coop/player/roster_ledger.h"
 #include "coop/session/join_progress.h"
+#include "coop/session/player_prefs_wire.h"
 #include "coop/version.h"
 #include "l10n/l10n.h"
 #include "ue_wrap/core/log.h"
@@ -38,7 +41,7 @@ namespace {
 // verdict is also the wire reason, the dedup key and the log line, so the host's feed line is
 // composed from this in the player's language and never from translating the verdict.
 // GameMismatch: arg1 the server's game, arg2 the client's. The build kinds: arg1 the hash prefix.
-enum class RefuseKind : uint8_t { Malformed, GameMismatch, UnofficialBuild, OfficialBuild };
+enum class RefuseKind : uint8_t { Malformed, MalformedPrefs, GameMismatch, UnsignedBuild, ReleaseBuild };
 struct RefuseLine {
     RefuseKind  kind = RefuseKind::Malformed;
     std::string arg1;
@@ -103,12 +106,16 @@ int FormatRefuseLine(char* buf, size_t size, const std::string& nickUtf8, const 
                          l10n::T("%1$s was turned away: Game version mismatch: server plays VOTV %2$s, "
                                  "client has VOTV %3$s. [%4$s]"),
                          nickUtf8.c_str(), r.arg1.c_str(), r.arg2.c_str(), code);
-    case RefuseKind::UnofficialBuild:
-        return l10n::Fmt(buf, size, l10n::T("%1$s was turned away: unofficial build %2$s [%3$s]"),
+    case RefuseKind::UnsignedBuild:
+        return l10n::Fmt(buf, size, l10n::T("%1$s was turned away: unsigned build %2$s [%3$s]"),
                          nickUtf8.c_str(), r.arg1.c_str(), code);
-    case RefuseKind::OfficialBuild:
-        return l10n::Fmt(buf, size, l10n::T("%1$s was turned away: official build %2$s [%3$s]"),
+    case RefuseKind::ReleaseBuild:
+        return l10n::Fmt(buf, size, l10n::T("%1$s was turned away: release build %2$s [%3$s]"),
                          nickUtf8.c_str(), r.arg1.c_str(), code);
+    case RefuseKind::MalformedPrefs:
+        return l10n::Fmt(buf, size,
+                         l10n::T("%1$s was turned away: malformed join (a player choice out of range) [%2$s]"),
+                         nickUtf8.c_str(), code);
     case RefuseKind::Malformed:
         break;
     }
@@ -128,8 +135,11 @@ void PushRefuseFeedLineDeduped(const std::wstring& nick, const std::string& reas
     g_lastRefuseFeedMs = now;
     char text[256];
     if (FormatRefuseLine(text, sizeof(text), nickUtf8, line, code) < 0) return;
-    // History: a refused join is an EVENT in this lobby, not a passing notice.
-    coop::chat_feed::Push(std::string(text), coop::chat_feed::Keep::History);
+    // A warning of the host's own: a refused join is an EVENT in this lobby, so it keeps the chat's History tier when it goes there.
+    coop::hint_feed::Style st;
+    st.level = 1;
+    st.keep = coop::hint_feed::Keep::History;
+    coop::hint_feed::Say(std::string(text), coop::hint_feed::Kind::HostNotice, st);
 }
 
 }  // namespace
@@ -141,23 +151,34 @@ bool ValidateJoinVersionOrRefuse(coop::net::Session& session, int senderSlot,
     std::wstring refuseNick = L"A player";
     bool nickGiven = false;
     const uint8_t* peerSha = nullptr;
-    bool peerOfficial = false;
     std::string verdict;
     RefuseLine feedLine;
     net::EndReason code = net::EndReason::GameVersionRefused;
+    bool unreadable = false;  // the chain or a value in it is malformed, which no game version explains
     // The walk is coop::net's, the one reader of the chain beside the handshake's own apply of its first
     // fields. A fail-closed refusal also covers a key that has not a key's shape, before anything compares
     // or shows it.
     std::string joinNickBytes;
+    uint8_t peerPrefs = 0;
+    uint8_t peerColorHas = 0;
     const bool walked = coop::net::ExtractJoinVersionFields(payload, payloadLen, &peerGame, &joinNickBytes,
-                                                            &nickGiven, &peerSha, &peerOfficial,
-                                                            &peerGameBuild);
+                                                            &nickGiven, &peerSha,
+                                                            &peerGameBuild, &peerPrefs, &peerColorHas);
     if (nickGiven) refuseNick = FromUtf8(reinterpret_cast<const uint8_t*>(joinNickBytes.data()),
                                          static_cast<int>(joinNickBytes.size()));
     if (!walked || !coop::game_build::KeyShapeOk(peerGameBuild)) {
         peerGameBuild.clear();
         verdict = "malformed join (version field missing)";
         feedLine.kind = RefuseKind::Malformed;
+        unreadable = true;
+    } else if (coop::player_prefs_wire::CheckJoinPrefsByte(peerPrefs, PrefsCheckMode()) != nullptr ||
+               coop::player_prefs_wire::CheckColorHas(peerColorHas, PrefsCheckMode()) != nullptr) {
+        // A flags byte with a bit this build does not know, or a colour flag over 1, is a malformed Join, refused with the
+        // chain's other malformed cases (the same close code), not read with its unknown values ignored. A Join from
+        // another build never gets here: the header's protocol version already cut it.
+        verdict = "malformed join (a player choice out of range)";
+        feedLine.kind = RefuseKind::MalformedPrefs;
+        unreadable = true;
     } else {
         verdict = WireVersionVerdict(peerGame, peerGameBuild,
                                      session.role() == net::Role::Host, &feedLine);
@@ -169,46 +190,57 @@ bool ValidateJoinVersionOrRefuse(coop::net::Session& session, int senderSlot,
     // kind differs in the branch and is refused as DIFFERENT_BRANCH (CGame.cpp:2036-2039). Here the
     // host holds the branch rule. net.allow_other_builds is a deliberate divergence: no MTA setting
     // relaxes its kind check (the nearest is minclientversion, a version floor); kept so a self-built
-    // host can host friends on the official build. A client judges no host.
+    // host can host friends on the release build. A client judges no host.
     bool admittedOther = false;
+    bool peerSigned = false;  // the signature this connection sent ahead of its Join verifies
+    bool markSigned = false;  // what the host marks this player's build as
     if (verdict.empty() && session.role() == net::Role::Host) {
+        peerSigned = PeerSignatureVerifies(session, senderSlot, peerSha);
         const bool sameBytes =
-            std::memcmp(peerSha, coop::build_trust::Self().sha256, coop::build_trust::kShaBytes) == 0;
-        // The signature check runs only for a differing hash: a same-build join cannot change the
-        // verdict. An official host refuses any other hash, a modified host an official client.
-        bool hostOfficial = false;
+            std::memcmp(peerSha, coop::build_trust::Claim().sha256, coop::build_trust::kShaBytes) == 0;
+        // [dev] The hash red marks by an equal hash instead of by the signature.
+        markSigned = coop::dev::buildmark_red::Is(coop::dev::buildmark_red::Arm::Hash) ? sameBytes : peerSigned;
+        // The kinds are compared only for a differing hash: a same-build join cannot change the
+        // verdict. A release host refuses any other hash, an unsigned host a release client.
+        bool hostSigned = false;
         bool refusedKind = false;
         if (!sameBytes) {
-            hostOfficial = coop::build_trust::SelfIsOfficial();
-            refusedKind = hostOfficial || peerOfficial;
+            hostSigned = coop::build_trust::ClaimIsSigned();
+            refusedKind = hostSigned || peerSigned;
         }
         if (refusedKind) {
             if (coop::config::ResolveFlag(coop::config_registry::rows::net_allow_other_builds)) {
                 admittedOther = true;
-            } else if (hostOfficial) {
-                verdict = "unofficial build " + ShaPrefixHex(peerSha);
-                feedLine = {RefuseKind::UnofficialBuild, ShaPrefixHex(peerSha), {}};
-                code = net::EndReason::UnofficialClientRefused;
+            } else if (hostSigned) {
+                verdict = "unsigned build " + ShaPrefixHex(peerSha);
+                feedLine = {RefuseKind::UnsignedBuild, ShaPrefixHex(peerSha), {}};
+                code = net::EndReason::UnsignedClientRefused;
             } else {
-                verdict = "official build " + ShaPrefixHex(peerSha);
-                feedLine = {RefuseKind::OfficialBuild, ShaPrefixHex(peerSha), {}};
-                code = net::EndReason::OfficialClientRefused;
+                verdict = "release build " + ShaPrefixHex(peerSha);
+                feedLine = {RefuseKind::ReleaseBuild, ShaPrefixHex(peerSha), {}};
+                code = net::EndReason::ReleaseClientRefused;
             }
         }
     }
     if (verdict.empty()) {
         if (admittedOther) {
-            UE_LOGI("player_handshake: admitted another build (slot=%d nick='%ls' sha=%s): "
+            UE_LOGI("player_handshake: admitted another build (slot=%d nick='%s' sha=%s): "
                     "net.allow_other_builds is on",
-                    senderSlot, SanitizeNickname(refuseNick).c_str(), ShaPrefixHex(peerSha).c_str());
-            coop::roster_ledger::SetOtherBuild(senderSlot);
+                    senderSlot, ue_wrap::log::Name(SanitizeNickname(refuseNick)).c_str(),
+                    ShaPrefixHex(peerSha).c_str());
         }
+        // The host's own mark on this player, set ahead of the rows that carry it (HandleJoinMessage).
+        if (session.role() == net::Role::Host)
+            coop::roster_ledger::SetBuildMark(senderSlot, markSigned ? coop::roster_ledger::BuildMark::Signed
+                                                                     : coop::roster_ledger::BuildMark::Unsigned);
         return false;
     }
     refuseNick = SanitizeNickname(refuseNick);
+    if (unreadable) code = net::EndReason::MalformedJoin;
     if (session.role() == net::Role::Host) {
-        UE_LOGW("player_handshake: Join REFUSED (slot=%d nick='%ls' game='%s' build='%s'): %s",
-                senderSlot, refuseNick.c_str(), peerGame.c_str(), peerGameBuild.c_str(), verdict.c_str());
+        UE_LOGW("player_handshake: Join REFUSED (slot=%d nick='%s' game='%s' build='%s'): %s",
+                senderSlot, ue_wrap::log::Name(refuseNick).c_str(), ue_wrap::log::Text(peerGame).c_str(), ue_wrap::log::Text(peerGameBuild).c_str(),
+                ue_wrap::log::Text(verdict).c_str());
         const std::string nickUtf8 =
             nickGiven ? coop::chat_feed::ToUtf8(refuseNick) : std::string(l10n::T("A player"));
         PushRefuseFeedLineDeduped(refuseNick, verdict + " [" + net::Describe(code).id + "]", nickUtf8,
@@ -222,8 +254,10 @@ bool ValidateJoinVersionOrRefuse(coop::net::Session& session, int senderSlot,
         // is Active, so Fail pops the dialog and aborts, while an env boot is log-only -- and let
         // the host's SYMMETRIC gate close the wire, since the mismatch is byte-symmetric.
         UE_LOGW("player_handshake: host's Join REFUSED (game='%s' build='%s'): %s",
-                peerGame.c_str(), peerGameBuild.c_str(), verdict.c_str());
-        coop::join_progress::Fail(net::EndReason::GameVersionMismatch, verdict);
+                ue_wrap::log::Text(peerGame).c_str(), ue_wrap::log::Text(peerGameBuild).c_str(), ue_wrap::log::Text(verdict).c_str());
+        coop::join_progress::Fail(unreadable ? net::EndReason::HostJoinUnreadable
+                                             : net::EndReason::GameVersionMismatch,
+                                  verdict);
     }
     return true;
 }

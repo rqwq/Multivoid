@@ -85,7 +85,12 @@ bool SameClassName(const std::wstring& a, const wchar_t* b);
 inline constexpr size_t kFamilyCount = 20;
 const wchar_t* FamilyName(size_t index);  // the names above, in order; null past kFamilyCount
 
-// The seven nail classes of the family (the last seven names): a record of one carries the nail's suffix.
+// The laid rug's classes: rug_C and the custom picture's rug_c_C. The plain one may read back as rug_c (SameClassName).
+inline constexpr const wchar_t* kRugClasses[2] = {L"rug_C", L"rug_c_C"};
+bool IsRugName(const std::wstring& name);
+
+// Whether `name` is one of the seven nail classes (kNailClasses, the family's last seven names): a record of one carries the
+// nail's suffix.
 bool IsNailName(const std::wstring& name);
 
 // Whether a nail record's end key can be named on the wire: empty or "None" (a pin to the world records one of them), or a
@@ -97,7 +102,12 @@ bool NailEndKeyCarriable(const std::wstring& key);
 bool NailBroken(const ue_wrap::save_record::SaveRecord& rec);
 
 // The wall classes that carry health (a negative one is refused).
+inline constexpr const wchar_t* kHealthWallClasses[3] = {L"customWall_C", L"customWall_wetConcrete_C", L"customWall_rad_C"};
 bool IsHealthWallName(const std::wstring& name);
+
+// The nail classes: nail_C and its six subclasses. The family's tail reads this list, and so does the hit lane's class table.
+inline constexpr const wchar_t* kNailClasses[7] = {L"nail_C",       L"nail_ax_C",    L"nail_ax_super_C", L"nail_ball_C",
+                                                    L"nail_long_C", L"nail_super_C", L"nail_pin_C"};
 
 // ---- the host's encoders ----
 // False when the op cannot be written: a key or class a wire field cannot hold, a class outside the family, or a suffix
@@ -119,7 +129,9 @@ bool EncodeNailMark(const NailMark& mark, std::vector<uint8_t>& out);
 // at most 512, a sticker's surface key is one a piece can carry, and no byte is left over. A nail's record
 // holds exactly the four groups its getData writes (two end names, three flags, two pin locations, two pin rotations) and
 // is followed by a suffix whose element ids are 0 or in the host's range and whose numbers are finite and in the world; a
-// suffix after any other class, or a nail without one, is refused. The sender, and the marks only while the drill is on,
+// suffix after any other class, or a nail without one, is refused. A rug's record holds exactly the ints {type, skin} and
+// the strings {an empty group, {name, file name}}, each text at most 255 units with no control character, and no other
+// group. The sender, and the marks only while the drill is on,
 // are judged by OnChunk. False, and `why` naming the first bound missed; otherwise `out` is the op.
 bool Decode(const std::vector<uint8_t>& blob, Decoded& out, const char*& why);
 

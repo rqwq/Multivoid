@@ -47,10 +47,10 @@ bool    SwitcherSetIndex(void* switcher, int32_t index);
 // reading is the switcher's own index, which may be negative when the game leaves none active.
 std::optional<int32_t> SwitcherIndex(void* switcher);
 
-// UWidget::GetIsEnabled, through the UFunction. GAME THREAD. nullopt when the widget is null, the function
-// unresolved or the dispatch refused (said once), so "no reading" is never mistaken for "disabled". (The visibility
-// read is WidgetVisibility, below.)
-std::optional<bool> WidgetIsEnabled(void* widget);
+// UWidget::SetIsEnabled(bInIsEnabled), through the UFunction: a disabled button takes no click and
+// draws as the donor's disabled style. GAME THREAD. False when the widget is null, the function
+// unresolved or the dispatch refused (said once).
+bool SetWidgetEnabled(void* widget, bool enabled);
 
 // Slate style cloning. FSlateBrush is 0x88 bytes and carries an unreflected shared-pointer
 // resource handle in the gap between its reflected members and its trailing bitfield bools,
@@ -75,9 +75,20 @@ void ZeroBrushHandles(void* styleBase, const size_t* brushOffsets, int brushCoun
 // wrong on the next edit.
 void CloneButtonStyle(void* dstButton, void* srcButton);
 
+// A UButton made a bare hit area around `content` (already attached to nothing else): the button draws nothing of its
+// own (background tint alpha 0, no style padding), the content fills it with no slot padding, and the click, hover and
+// unhover events of the whole area are the button's. It is not focusable (a click on it leaves the keyboard where it was, and
+// Space or Enter never press it). Written before the button is first built by Slate, as the style
+// clone is. False when either is null or SetContent refused.
+bool WrapFlat(void* button, void* content);
+
 // Widget setters. The image tint through the SetBrushTintColor UFunction rather than a raw
 // write: an image already attached to Slate would not repaint.
 bool SetImageTint(void* image, const FLinearColor& tint);
+
+// UButton::SetBackgroundColor through the UFunction: the tint the button's style brushes are drawn in, which lands on a
+// button already attached to Slate. A button cloned from a donor starts at the donor's own tint.
+bool SetButtonBackground(void* button, const FLinearColor& tint);
 
 // A UImage with no resource object and only a tint draws a solid rect (the game's own save-slot
 // scrim is exactly that), so a scrim needs no donor and no art. A raw write; call before
@@ -121,19 +132,28 @@ bool SetSizeBoxWidth(void* sizeBox, float width);
 // that should hug what it holds and still never grow past a bound.
 bool SetSizeBoxMaxWidth(void* sizeBox, float width);
 
-// UScaleBox::SetStretch and SetStretchDirection, through the UFunctions (EStretch: ScaleToFit 2;
-// EStretchDirection: DownOnly 1, in Slate_enums). ScaleToFit with DownOnly is the engine's own fit
-// for a label whose room its neighbours set: drawn at its size while it fits, shrunk whole when it
-// does not, never cut.
-bool SetScaleBoxFit(void* scaleBox, uint8_t stretch, uint8_t direction);
-
 // Style a freshly spawned UTextBlock as one of the game's own menu labels: its UI font at the
-// given size, the colour with the slate colour rule forced to specified, no outline, and the
-// native drop shadow (the constants the button inject sets, which clones no donor text style,
-// since that donor is null at some inject timings). `justify` is ETextJustify: Left 0, Center
-// 1, Right 2. Raw writes: before the block is attached, or follow with a dispatch setter.
+// given size, the colour with the slate colour rule forced to specified, no outline, and no
+// shadow: the game draws no shadow on text inside a
+// window (a caller on the main menu clones the menu's own shadow after this call). `justify` is
+// ETextJustify: Left 0, Center 1, Right 2. Raw writes: before the block is attached, or follow
+// with a dispatch setter. `face` is the font: Ui the game's menu font, Terminal the HUD's stat font (FSEX300), taken from the
+// loaded fonts or loaded by path where the HUD is not resident (the main menu), and the UI font when it cannot be had.
+enum class FontFace : uint8_t { Ui, Terminal };
 bool StyleTextBlock(void* textBlock, int32_t fontSize, const FLinearColor& color,
-                    uint8_t justify);
+                    uint8_t justify, FontFace face = FontFace::Ui);
+
+// The font object of a face other than Ui, or null (Ui, or a Terminal font that could not be had: found among the loaded
+// fonts, else loaded by path once, the failure latched and said once). GAME THREAD.
+void* FaceFont(FontFace face);
+
+// UTextBlock::SetShadowOffset and SetShadowColorAndOpacity: a drop shadow of `dx`, `dy` Slate units in `colour`, through the
+// UFunctions, so it lands on a block already in a tree. False when the block is null or a function does not resolve.
+bool SetTextShadow(void* textBlock, float dx, float dy, const FLinearColor& colour);
+
+// The colour a text block holds (its ColorAndOpacity property, found by reflection), as SetColorAndOpacity last stored it: the
+// property and not the pixels. False when the block is null or the property does not resolve.
+bool TextColour(void* textBlock, FLinearColor& out);
 
 // A raw colour write cannot recolour an already-attached block: UMG bakes properties into the
 // Slate widget at attach. engine::SetTextBlockColorDispatch (the setter UFunction) is for
@@ -141,8 +161,14 @@ bool StyleTextBlock(void* textBlock, int32_t fontSize, const FLinearColor& color
 
 // UTextBlock::SetAutoWrapText: wrap a line instead of cutting it off. Clipping is right for a
 // table cell, wrong for prose, where a truncated sentence reads as a rendering fault. Through
-// the UFunction, so it lands on a constructed tree too.
+// the UFunction, so it lands on a constructed tree too. A word longer than the whole line (a folder's path) breaks inside
+// itself: a field the Slate text reads when it is made, so that part is for a block not yet on the screen.
 bool SetAutoWrapText(void* textBlock, bool wrap);
+
+// UScrollBox::SetAlwaysShowScrollbar: the bar's track is drawn, and its width taken from the content, whether or not the content
+// overflows. A table whose header strip keeps the bar's width clear needs it, or its columns shift by the bar's width when the
+// list grows past one screen. Through the UFunction, so it lands on a constructed tree; false when the function is absent.
+bool SetScrollBoxAlwaysShowBar(void* scrollBox, bool always);
 
 // UWidget::SetClipping (Inherit 0, ClipToBounds 1). A text block in a weighted HorizontalBox
 // slot overflows its column by default, since the slot bounds the layout, not the painting.
@@ -157,12 +183,19 @@ bool SetScrollOffset(void* scrollBox, float offset);
 bool ScrollOffset(void* scrollBox, float& out);
 bool ScrollOffsetOfEnd(void* scrollBox, float& out);
 
+// UScrollBox::ScrollToEnd: the box goes to the end of its content at its next layout, when the end is known. No
+// OnUserScrolled is raised.
+bool ScrollToEnd(void* scrollBox);
+
 // UScrollBox::ScrollWidgetIntoView: the box scrolls so that `widget`, one of its descendants, is in its view, by the
 // geometry the box arranged (not the one last painted). A row outside the view is never painted, so its cached geometry
 // is a zero rect and a caller that computes an offset from the row's rect has nothing to compute from; this is the way
 // to bring such a row in. The request is held by the box until it can be honoured, so the move shows a frame or two
 // later. GAME THREAD. False when the function or a parameter name did not resolve, or the call was refused.
-bool ScrollWidgetIntoView(void* scrollBox, void* widget, bool animate = false);
+// `where` is the engine's EDescendantScrollDestination: IntoView scrolls the least that shows the widget, TopOrLeft puts it at
+// the top of the view (a widget with a list that opens below it needs the room under it).
+enum class ScrollWhere : uint8_t { IntoView = 0, TopOrLeft = 1, Center = 2, BottomOrRight = 3 };
+bool ScrollWidgetIntoView(void* scrollBox, void* widget, bool animate = false, ScrollWhere where = ScrollWhere::IntoView);
 
 // Where the view is, as a share of the CONTENT: 0 at the top, travel/content at the bottom
 // (0.4945 on a list about twice its viewport), never 1. Read this, not ScrollOffset, whenever the
@@ -192,15 +225,10 @@ bool WidgetScreenRect(void* widget, FVector2D& outTopLeft, FVector2D& outSize,
 bool WidgetLocalSize(void* widget, FVector2D& outSize);
 
 
-// The OS cursor converted into the space WidgetScreenRect reports in, by Slate's own inverse
-// transform rather than arithmetic here. `screenPos` is client pixels. False when unavailable,
-// `out` untouched.
+// The OS cursor converted into the space WidgetScreenRect reports in (desktop pixels: client pixels plus the client origin),
+// by Slate's own inverse transform rather than arithmetic here. `screenPos` is client pixels. False when unavailable, `out`
+// untouched.
 bool CursorToWidgetAbsolute(const FVector2D& screenPos, FVector2D& out);
-
-// The widget's own live ESlateVisibility (UWidget::GetVisibility, read from the built SWidget): Visible 0,
-// Collapsed 1, Hidden 2, HitTestInvisible 3, SelfHitTestInvisible 4. nullopt when the read failed. Not
-// the effective visibility: a collapsed parent leaves the child's own value as it was.
-std::optional<uint8_t> WidgetVisibility(void* widget);
 
 // Why a widget takes no hits: the chain to the root, each link's live visibility logged
 // (GetVisibility reads the built SWidget). One HitTestInvisible anywhere removes the whole
@@ -212,15 +240,7 @@ void LogVisibilityChain(const char* tag, void* widget);
 // Center 2, Right 3; vertical: Fill 0, Top 1, Center 2, Bottom 3.
 bool SetSlotAlign(void* slot, size_t hAlignOff, size_t vAlignOff, uint8_t h, uint8_t v);
 
-// The same alignment after the tree is live, through the slot's own SetHorizontalAlignment: the
-// raw write is a no-op once the panel has constructed (UMG copies slot properties into the
-// Slate slot then). Every slot type declares its own setter, and FindFunction does no
-// super-walk, so this resolves against the slot's runtime class and caches per class. The
-// consumer is the text field's overflow fix, which flips a slot to Right while the player
-// types, so Slate clips the head and keeps the tail and the caret visible.
-bool SetSlotHAlignLive(void* slot, uint8_t h);
-
-// A slot's padding the same way, through its own SetPadding. UMG builds the Slate slot inside
+// A slot's padding after the tree is live, through its own SetPadding. UMG builds the Slate slot inside
 // AddChild from the values the slot holds then, so a raw padding write after AddChild on a live
 // panel never reaches the screen: the browser's rows lost their 2 px gap exactly so.
 bool SetSlotPaddingLive(void* slot, float left, float top, float right, float bottom);

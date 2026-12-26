@@ -22,7 +22,7 @@ inline constexpr int kRoleDeskComp = 1;
 inline constexpr int kRoleEraser   = 2;
 inline constexpr int kRoleCount    = 3;
 
-// Resolve classes + offsets + UFunctions (throttled lazy retry; idempotent).
+// Classes + offsets + UFunctions, resolved by class_ready when each class loads (and again when it loads again).
 // True once the core set (slot class, drive class, data_0 offset, slot fns)
 // resolved. Game thread.
 bool EnsureResolved();
@@ -34,7 +34,7 @@ bool IsDriveClass(void* cls);
 bool IsRackClass(void* cls);
 
 // The resolved prop_drive_C class (null pre-resolve) -- spawn/refund callers
-// skip a FindClass walk.
+// skip a lookup by name.
 void* DriveClass();
 
 // The live slot ACTOR for a role (desk slots via the cached desk actor's

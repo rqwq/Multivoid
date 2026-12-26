@@ -302,7 +302,7 @@ sg::Verdict OnWakeupPre(const sg::Call& c) {
 // never goes live. The class it filters on is looked up once per world.
 void EnsureWakeWatch() {
     if (ArmOf() != Arm::Asleep || g_wakeRefused || !sg::IsInstalled()) return;
-    // A lookup that misses walks the object array, so a miss waits for the next world.
+    // Looked up once per world, a miss included.
     const uint32_t gen = WI::Generation();
     if (gen != g_gmClassGen) {
         g_gmClass = R::FindClass(L"mainGamemode_C");
@@ -321,12 +321,9 @@ void EnsureWakeWatch() {
     const auto now = std::chrono::steady_clock::now();
     if (now < g_nextLiveCheck) return;
     g_nextLiveCheck = now + std::chrono::seconds(1);
-    sg::ResolvePendingNames();
     if (!sg::NameWatchLive(kRowWakeup, kWakeupTag)) {
-        if (sg::PendingNameCount() == 0) {
-            g_wakeRefused = true;  // resolved into a full table: it will never go live
-            UE_LOGW("midnight_drill: the wakeup watch is dead in a full gate table -- a wake names no caller this run");
-        }
+        g_wakeRefused = true;  // dead at its registration: it will never go live
+        UE_LOGW("midnight_drill: the wakeup watch is dead -- a wake names no caller this run");
         return;
     }
     g_wakeLive = true;

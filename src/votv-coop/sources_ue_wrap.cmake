@@ -10,30 +10,42 @@ set(VOTVCOOP_SOURCES_UE_WRAP_1
     src/ue_wrap/core/scan_ledger.cpp
     src/ue_wrap/core/sig_scan.cpp
     src/ue_wrap/core/safe_read.cpp
+    src/ue_wrap/core/call_decode.cpp
     src/ue_wrap/core/gc_pin.cpp
     src/ue_wrap/core/reflection.cpp
     src/ue_wrap/core/reflection_call.cpp
+    src/ue_wrap/core/reflection_find.cpp
+    src/ue_wrap/core/reflection_health.cpp
     src/ue_wrap/core/uobject_listeners.cpp
     src/ue_wrap/core/object_index.cpp
+    src/ue_wrap/core/object_index_find.cpp
+    src/ue_wrap/core/object_index_selftest.cpp
     src/ue_wrap/core/class_cache.cpp
-    src/ue_wrap/core/class_reask.cpp
+    src/ue_wrap/core/class_ready.cpp
     src/ue_wrap/core/reflection_dispatch.cpp
     src/ue_wrap/core/reflection_props.cpp
     src/ue_wrap/core/asset_load.cpp
+    src/ue_wrap/core/asset_registry.cpp
     src/ue_wrap/core/object_path.cpp
     src/ue_wrap/core/class_resolve.cpp
+    src/ue_wrap/core/world_provider.cpp
     src/ue_wrap/core/engine_heap.cpp
     src/ue_wrap/core/hook.cpp
     src/ue_wrap/core/hook_drill.cpp
+    src/ue_wrap/core/hook_unwind.cpp
+    src/ue_wrap/core/hook_unwind_probe.asm
+    src/ue_wrap/core/wine_cpp_error.cpp
     src/ue_wrap/core/game_thread.cpp
     src/ue_wrap/core/game_thread_wait.cpp
     src/ue_wrap/core/walk_census.cpp
     src/ue_wrap/core/pe_detour.cpp
     src/ue_wrap/core/pe_diag.cpp
-    src/ue_wrap/engine/spawn_gate.cpp
+    src/ue_wrap/core/world_tick.cpp
+    src/ue_wrap/core/late_class.cpp
     src/ue_wrap/engine/ui_menu.cpp
     src/ue_wrap/engine/actor_end_play.cpp
     src/ue_wrap/engine/vulkan_rhi.cpp
+    src/ue_wrap/engine/present_seam.cpp
     src/ue_wrap/core/ufunction_hook.cpp
     src/ue_wrap/facts/function_row.cpp
     src/ue_wrap/core/script_bytecode.cpp
@@ -44,6 +56,7 @@ set(VOTVCOOP_SOURCES_UE_WRAP_1
     src/ue_wrap/engine/engine.cpp
     src/ue_wrap/engine/engine_lifespan.cpp
     src/ue_wrap/engine/engine_save.cpp
+    src/ue_wrap/engine/save_level.cpp
     src/ue_wrap/engine/data_table.cpp
     src/ue_wrap/actors/begin_equipment.cpp
     src/ue_wrap/actors/container_box.cpp
@@ -68,10 +81,12 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/engine/engine_audio_stream.cpp
     src/ue_wrap/engine/engine_bones.cpp
     src/ue_wrap/engine/engine_component.cpp
+    src/ue_wrap/engine/engine_pose_follower.cpp
     src/ue_wrap/engine/component_template.cpp
     src/ue_wrap/engine/emitter_attach.cpp
     src/ue_wrap/devices/fun_gun.cpp
     src/ue_wrap/devices/rpg.cpp
+    src/ue_wrap/engine/creature_presenter.cpp
     src/ue_wrap/engine/engine_anim.cpp
     src/ue_wrap/engine/engine_procmesh.cpp
     src/ue_wrap/engine/engine_timeline.cpp
@@ -79,14 +94,18 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/engine/engine_hurt_flash.cpp
     src/ue_wrap/engine/input_settings.cpp
     src/ue_wrap/engine/screen_state.cpp
+    src/ue_wrap/engine/camera_fade.cpp
     src/ue_wrap/engine/engine_mainplayer.cpp
     src/ue_wrap/engine/engine_player_verbs.cpp
     src/ue_wrap/engine/scs_rig.cpp
     src/ue_wrap/engine/engine_playerragdoll.cpp
     src/ue_wrap/engine/engine_attach.cpp
     src/ue_wrap/engine/engine_physics_asset.cpp
+    src/ue_wrap/engine/static_mesh_asset.cpp
     src/ue_wrap/engine/engine_skel_physics.cpp
     src/ue_wrap/devices/door.cpp
+    src/ue_wrap/devices/asset_folder_scope.cpp
+    src/ue_wrap/devices/printed_model.cpp
     src/ue_wrap/devices/cord.cpp
     src/ue_wrap/devices/kitchen.cpp
     src/ue_wrap/devices/base_window.cpp
@@ -104,7 +123,9 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/world/jellyfish_path.cpp
     src/ue_wrap/world/spline.cpp
     src/ue_wrap/world/bad_sun.cpp
+    src/ue_wrap/world/flesh_rain.cpp
     src/ue_wrap/world/red_sky.cpp
+    src/ue_wrap/world/lightning_strike.cpp
     src/ue_wrap/world/explosion.cpp
     src/ue_wrap/world/explosion_source.cpp
     src/ue_wrap/world/skysphere.cpp
@@ -126,6 +147,7 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/devices/atv_condition.cpp
     src/ue_wrap/devices/atv_engine.cpp
     src/ue_wrap/devices/atv_parts.cpp
+    src/ue_wrap/devices/atv_rig.cpp
     src/ue_wrap/devices/drone.cpp
     src/ue_wrap/devices/drone_console.cpp
     src/ue_wrap/devices/windturbine.cpp
@@ -136,6 +158,8 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/desk/space_renderer.cpp
     src/ue_wrap/desk/analog_desk.cpp
     src/ue_wrap/desk/console_desk.cpp
+    src/ue_wrap/desk/desk_signal_io.cpp
+    src/ue_wrap/desk/desk_effects.cpp
     src/ue_wrap/desk/desk_short.cpp
     src/ue_wrap/desk/comp_pane.cpp
     src/ue_wrap/desk/coords_panel.cpp
@@ -146,7 +170,6 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/devices/floppy_slot.cpp
     src/ue_wrap/devices/atm.cpp
     src/ue_wrap/devices/laptop.cpp
-    src/ue_wrap/devices/laptop_equipment.cpp
     src/ue_wrap/devices/portable_pc.cpp
     src/ue_wrap/devices/floppybox.cpp
     src/ue_wrap/devices/serverbox.cpp
@@ -167,6 +190,7 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/actors/wisp.cpp
     src/ue_wrap/actors/swinger.cpp
     src/ue_wrap/actors/broom.cpp
+    src/ue_wrap/actors/toolgun.cpp
     src/ue_wrap/actors/fire_extinguisher.cpp
     src/ue_wrap/actors/miner.cpp
     src/ue_wrap/actors/bucket.cpp
@@ -177,15 +201,37 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/actors/gas_can.cpp
     src/ue_wrap/actors/chip_pile.cpp
     src/ue_wrap/engine/engine_pawn.cpp
+    src/ue_wrap/engine/engine_spawn.cpp
     src/ue_wrap/engine/engine_physics.cpp
+    src/ue_wrap/engine/body_contacts.cpp
+    src/ue_wrap/engine/body_lock.cpp
     src/ue_wrap/engine/world_identity.cpp
     src/ue_wrap/engine/engine_nav.cpp
     src/ue_wrap/engine/engine_cvar.cpp
+    src/ue_wrap/engine/particle_collision.cpp
     src/ue_wrap/engine/engine_widget.cpp
+    src/ue_wrap/engine/widget_click.cpp
+    src/ue_wrap/engine/bound_event.cpp
+    src/ue_wrap/engine/save_slots_screen.cpp
+    src/ue_wrap/engine/level_name.cpp
     src/ue_wrap/engine/umg_build.cpp
+    src/ue_wrap/engine/umg_text_face.cpp
+    src/ue_wrap/engine/widget_values.cpp
+    src/ue_wrap/engine/slate_brush.cpp
+    src/ue_wrap/engine/input_mode.cpp
+    src/ue_wrap/engine/size_box_limits.cpp
+    src/ue_wrap/engine/widget_pixels.cpp
+    src/ue_wrap/engine/widget_state.cpp
+    src/ue_wrap/engine/widget_focus.cpp
+    src/ue_wrap/engine/text_box_style.cpp
+    src/ue_wrap/engine/object_spawn.cpp
+    src/ue_wrap/engine/font_letters.cpp
+    src/ue_wrap/engine/game_language.cpp
     src/ue_wrap/engine/save_browser.cpp
     src/ue_wrap/engine/gvas_meta.cpp
     src/ue_wrap/engine/image_header.cpp
+    src/ue_wrap/engine/scene_capture.cpp
+    src/ue_wrap/engine/png_codec.cpp
     src/ue_wrap/core/reflected_offset.cpp
     src/ue_wrap/core/call.cpp
     src/ue_wrap/core/fname_utils.cpp
@@ -204,7 +250,16 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/actors/kerfur_dress.cpp
     src/ue_wrap/actors/kerfus.cpp
     src/ue_wrap/actors/zombie.cpp
+    src/ue_wrap/actors/creature_body.cpp
     src/ue_wrap/actors/krampus.cpp
+    src/ue_wrap/actors/arir_follower.cpp
+    src/ue_wrap/actors/gun_thief.cpp
+    src/ue_wrap/actors/funguy.cpp
+    src/ue_wrap/actors/gore_slither.cpp
+    src/ue_wrap/actors/antibreather.cpp
+    src/ue_wrap/actors/creature_look.cpp
+    src/ue_wrap/actors/rufus.cpp
+    src/ue_wrap/actors/wisp_zap.cpp
     src/ue_wrap/actors/ground_fire.cpp
     src/ue_wrap/actors/lake_glow.cpp
     src/ue_wrap/actors/sleep_event_actors.cpp
@@ -218,6 +273,7 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/actors/int_objects.cpp
     src/ue_wrap/world/votv_lib.cpp
     src/ue_wrap/world/awards.cpp
+    src/ue_wrap/world/hint_rows.cpp
     src/ue_wrap/world/economy.cpp
     src/ue_wrap/world/profile.cpp
     src/ue_wrap/world/save_refusal.cpp
@@ -227,6 +283,8 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/world/weapon_catalog.cpp
     src/ue_wrap/world/physsound_table.cpp
     src/ue_wrap/actors/prop.cpp
+    src/ue_wrap/actors/player_grab.cpp
+    src/ue_wrap/actors/trash_pile.cpp
     src/ue_wrap/actors/ambient_creature.cpp
     src/ue_wrap/actors/prop_keys.cpp
     src/ue_wrap/actors/prop_flags.cpp
@@ -241,14 +299,20 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/actors/vitals.cpp
     src/ue_wrap/actors/effects.cpp
     src/ue_wrap/world/game_mode.cpp
+    src/ue_wrap/world/map_assets.cpp
     src/ue_wrap/world/world_singleton.cpp
     src/ue_wrap/world/world_instances.cpp
     src/ue_wrap/world/game_rules.cpp
     src/ue_wrap/world/upgrades.cpp
     src/ue_wrap/world/game_rules_pane.cpp
+    src/ue_wrap/world/game_rules_list.cpp
     src/ue_wrap/engine/spawn_menu.cpp
     src/ue_wrap/actors/whiteboard.cpp
-    src/ue_wrap/chat/emoji_sheet.cpp
+    src/ue_wrap/chat/emoji_brush.cpp
     src/ue_wrap/actors/main_gamemode_pictures.cpp
     src/ue_wrap/actors/picture_pieces.cpp
+    src/ue_wrap/cooked/package_bytes.cpp
+    src/ue_wrap/cooked/skeletal_mesh_export.cpp
+    src/ue_wrap/cooked/skeletal_mesh_package.cpp
+    src/ue_wrap/cooked/pak_file.cpp
 )

@@ -2,6 +2,8 @@
 
 #include "coop/permissions/permission_files.h"
 
+#include "coop/permissions/home_seal.h"
+
 #include <nlohmann/json.hpp>
 
 #define WIN32_LEAN_AND_MEAN
@@ -355,8 +357,10 @@ bool ReadStoreTexts(const fs::path& dir, std::vector<HolderText>* texts, LoadRep
     }
     if (!exists) return true;
 
+    const auto groupFiles = ListHolders(dir / "groups", "groups", *report);
+    const auto userFiles = ListHolders(dir / "users", "users", *report);
     for (const bool groups : {true, false}) {
-        for (const auto& [stem, path] : ListHolders(dir / (groups ? "groups" : "users"), groups ? "groups" : "users", *report)) {
+        for (const auto& [stem, path] : groups ? groupFiles : userFiles) {
             if (groups ? !IsValidGroupName(stem) : !IsPlayerIdStem(stem)) {
                 report->problems.push_back(stem + (groups ? ": not a valid group name, file skipped"
                                                           : ": not a 32 hex player id, file skipped"));
@@ -466,6 +470,34 @@ atomic_file::Result WriteHolderFile(const fs::path& dir, bool group, std::string
     fs::create_directories(folder, ec);
     if (ec) return atomic_file::Result{atomic_file::Step::Open, static_cast<unsigned long>(ec.value())};
     return atomic_file::Write(path, *text, atomic_file::Mode::Replace, atomic_file::Sync::ToDisk);
+}
+
+LoadReport LoadAtStart(const fs::path& serverDir, const std::string& mine, Model& m) {
+    const HomeClaim claim = ClaimHome(serverDir, mine);
+    LoadReport report;
+    if (!claim.ok) {
+        report.problems.push_back(claim.why);
+    } else {
+        report = LoadStore(serverDir / L"permissions", m);
+        report.unmarked = claim.why;
+    }
+    report.aside = claim.aside;
+    report.unjudged = claim.unjudged;
+    return report;
+}
+
+std::vector<std::string> ReadForChange(const fs::path& dir, const std::string& mine, std::vector<HolderText>* texts,
+                                       LoadReport* report) {
+    const HomeClaim claim = ClaimHome(dir.parent_path(), mine);
+    report->aside = claim.aside;
+    report->unjudged = claim.unjudged;
+    if (!claim.marked) {
+        texts->clear();
+        report->problems.push_back(claim.why);
+        return {std::string(claim.unjudged ? kSealUnjudgedRefusal : kSealFailedRefusal)};
+    }
+    if (!ReadStoreTexts(dir, texts, report)) return {"Could not read the permission files."};
+    return {};
 }
 
 bool ShouldLoad(const LoadReport& report) { return report.problems.empty(); }

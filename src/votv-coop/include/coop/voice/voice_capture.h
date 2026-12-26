@@ -27,11 +27,9 @@ namespace coop::voice {
 
 struct CaptureConfig {
     bool        activationMode = false;  // false = PTT (SVC default), true = voice-activation
-    int         pttVk = 'G';             // matches the voice.ptt_key default; always overwritten
-                                         // by voice_chat's config read before capture opens
-    int         whisperVk = 0;           // 0 = whisper disabled
-    int         radioVk = 'H';           // the radio key; 0 = no radio. Overwritten by voice_chat's config read
-    bool        radioHold = false;       // dev: the radio key counts as held (the radio drill, with the test tone)
+    bool        radioHold = false;       // dev: the radio key counts as held (voice_radio_hold: the camcorder arm's speaker on the radio)
+    bool        radioFlagOff = false;    // dev red: the radio key sends its frames unflagged (voice_radio_flag_off)
+    bool        radioRuleIgnored = false;  // dev red: the radio key marks whatever voice.radio_reach_all says (radio_rule_red=mark)
     float       thresholdDb = -50.0f;    // activation-mode peak threshold
     float       gainDb = 0.0f;           // manual mic gain (-40..+24)
     std::string device;                  // capture device name substring ("" = system default)
@@ -48,6 +46,9 @@ struct EncodedFrame {
     uint16_t len = 0;     // 0 for the stop marker
     uint8_t  opus[coop::net::kVoiceMaxOpusBytes];
 };
+
+// [dev] Which talk key a developer burst holds: push-to-talk, the whisper key or the radio key.
+enum class Burst : uint8_t { Talk, Whisper, Radio };
 
 class Capture {
 public:
@@ -67,20 +68,28 @@ public:
     // UI surface (any thread; atomics).
     bool  IsTransmitting() const { return transmitting_.load(std::memory_order_relaxed); }
     bool  IsWhispering() const { return whispering_.load(std::memory_order_relaxed); }
-    // The radio key is held (whether or not anything is sent), and what is sent goes over the radio.
-    bool  IsRadioHeld() const { return radioHeld_.load(std::memory_order_relaxed); }
+    // What is sent now goes over the radio: the radio key is held while the radio reaches everyone, or its release hangover is
+    // still sending.
     bool  IsOnRadio() const { return onRadio_.load(std::memory_order_relaxed); }
-    // While jammed, the radio key sends nothing. Any thread.
-    void  SetRadioJammed(bool j) { radioJammed_.store(j, std::memory_order_relaxed); }
+    // [dev] The voice drills: the next `frames` frames are sent as if `kind`'s key were held, exactly that many with no release
+    // hangover, and then the stop marker. Any thread.
+    void  BurstFrames(int frames, Burst kind);
+    // The last burst's frames are all made and its stop marker is too (true before any burst).
+    bool  BurstIdle() const { return burstLeft_.load(std::memory_order_acquire) == 0 && !transmitting_.load(std::memory_order_relaxed); }
+    // Any of the three talk keys is held now (coop/voice/voice_keys), behind the same gates a frame reads them through,
+    // or a developer burst waits. Answers with no device open. Any thread.
+    bool  TalkKeyHeld() const;
+    // The last frame's peak in dB after the gain, muted or not; kept while no frame comes. Any thread.
     float MicLevelDb() const { return levelDb_.load(std::memory_order_relaxed); }
     void  SetMuted(bool m) { muted_.store(m, std::memory_order_relaxed); }
     bool  Muted() const { return muted_.load(std::memory_order_relaxed); }
 
-    // Live-tunable from the voice panel (atomics; the callback reads per frame).
+    // Live-tunable from the settings rows' subscribers (atomics; the callback reads per frame).
     void SetGainDb(float db) { gainDb_.store(db, std::memory_order_relaxed); }
     void SetThresholdDb(float db) { thresholdDb_.store(db, std::memory_order_relaxed); }
-    float GainDb() const { return gainDb_.load(std::memory_order_relaxed); }
-    float ThresholdDb() const { return thresholdDb_.load(std::memory_order_relaxed); }
+    // The server rule voice.radio_reach_all: off, the radio key opens the voice and no frame is marked radio.
+    void SetRadioReaches(bool all) { radioReaches_.store(all, std::memory_order_relaxed); }
+    bool RadioReaches() const { return radioReaches_.load(std::memory_order_relaxed); }
     bool  ActivationMode() const { return cfg_.activationMode; }
 
     // Capture-device names for the menu picker (one-shot enumeration; safe
@@ -88,6 +97,12 @@ public:
     static std::vector<std::string> EnumerateDevices();
 
 private:
+    // The talk keys as they read now.
+    struct TalkKeys {
+        bool foreground = false;  // our window has the focus (always, in tone mode): the whole voice stands behind it
+        bool ptt = false, whisper = false, radio = false;  // taken and held, and no text field of ours owns the keys
+    };
+    TalkKeys ReadTalkKeys() const;
     void ProcessFrame(const int16_t* samples);  // one 960-sample frame through the state machine
     void EmitStop();
     void PushFrame(const EncodedFrame& f);
@@ -119,14 +134,15 @@ private:
 
     std::atomic<bool>  transmitting_{false};
     std::atomic<bool>  whispering_{false};
-    std::atomic<bool>  radioHeld_{false};
     std::atomic<bool>  onRadio_{false};
-    std::atomic<bool>  radioJammed_{false};
     bool radioBurst_ = false;   // the burst going out (its release frames too) is the radio's
+    std::atomic<int>  burstLeft_{0};      // BurstFrames: frames still to make
+    std::atomic<Burst> burstKind_{Burst::Talk};  // and the key they hold
     std::atomic<bool>  muted_{false};
     std::atomic<float> levelDb_{-127.0f};
     std::atomic<float> gainDb_{0.0f};
     std::atomic<float> thresholdDb_{-50.0f};
+    std::atomic<bool>  radioReaches_{true};
 
     CaptureConfig cfg_{};
     bool running_ = false;

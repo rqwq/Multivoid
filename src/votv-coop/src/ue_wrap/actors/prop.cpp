@@ -8,6 +8,7 @@
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/game_thread.h"  // IsDefinitelyOffGameThread: where a base may resolve
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/core/late_class.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/object_index.h"  // the fuzzy dedupe: one class and its instances
@@ -29,7 +30,7 @@ namespace P = profile;
 namespace R = reflection;
 
 // One class test asked off the game thread while its class is unresolved says so once per lookup,
-// so the rig learns whether a worker ever reaches the path. `tail` says what the answer was built
+// so the rig learns whether another thread ever reaches the path. `tail` says what the answer was built
 // from: a base is answered from what is published, a verdict is never read off the game thread.
 void SayAskedOffThread(std::atomic<bool>& said, const char* tail) {
     if (said.load(std::memory_order_relaxed)) return;
@@ -100,9 +101,8 @@ namespace {
 // Per-class sticky resolution: each pointer is set once on the first successful lookup and
 // never asked again. A class not loaded yet is asked again on each call, at one class-index lookup
 // per base; the index can trail the object array while a world loads. A base is resolved on the
-// game thread (or before the game thread's id is known); another thread (a ProcessEvent observer
-// on an animation worker) reads the published pointers only, and says so once while a base is
-// still missing.
+// game thread (or before the game thread's id is known); another thread reads the published pointers
+// only, and says so once while a base is still missing.
 std::atomic<void*> g_trashBitsPileCls{nullptr};
 std::atomic<void*> g_garbageClumpCls{nullptr};
 std::atomic<void*> g_actorChipPileCls{nullptr};
@@ -125,7 +125,7 @@ void ResolveExtraBases() {
     void* chip  = g_actorChipPileCls.load(std::memory_order_acquire);
     // Only the classes not yet found are asked for. A stored pointer is never asked again even if
     // liveness later says otherwise; no level reload covers these classes. The class index answers a
-    // class that is not loaded in one lookup, where FindClass would walk the object array.
+    // class that is not loaded in one lookup.
     if (!trash) {
         trash = object_index::ClassByName(L"trashBitsPile_C");
         if (trash) g_trashBitsPileCls.store(trash, std::memory_order_release);
@@ -144,6 +144,14 @@ void ResolveExtraBases() {
 inline void* TrashBitsPileCls() { return g_trashBitsPileCls.load(std::memory_order_acquire); }
 inline void* GarbageClumpCls()  { return g_garbageClumpCls.load(std::memory_order_acquire); }
 inline void* ActorChipPileCls() { return g_actorChipPileCls.load(std::memory_order_acquire); }
+
+// Whether `cls` descends from the clump class. While that class is not listed the answer is no.
+bool DescendsFromClump(void* cls) {
+    void* const clump = GarbageClumpCls();
+    if (!clump && late_class::Counting())
+        late_class::Note(late_class::Reader::Clump, cls, L"prop_garbageClump_C", 16);
+    return WalksToBase(cls, clump);
+}
 
 // The per-class-name trash kind: a spawn burst asks this once per prop, so each distinct class
 // name resolves once the verdict is kept; a name the resolver does not hold is asked again (the
@@ -175,7 +183,7 @@ TrashClassKind ResolveTrashClassKind(const std::wstring& className, class_resolv
     // the base resolves, which are their own class-index lookups while a trash base is unloaded.
     ResolveExtraBases();
     TrashClassKind k;
-    k.isClump = WalksToBase(cls, GarbageClumpCls());
+    k.isClump = DescendsFromClump(cls);
     k.isTrash = k.isClump || WalksToBase(cls, ActorChipPileCls());
     // A clump match cannot turn false; any other verdict stands only when both bases it was judged
     // against are known, since the class index can trail FindClass during a world load.
@@ -225,7 +233,7 @@ bool IsClassKeyedInteractable(void* cls) {
     if (IsClassDescendantOfProp(cls)) return true;
     ResolveExtraBases();
     return WalksToBase(cls, TrashBitsPileCls())
-        || WalksToBase(cls, GarbageClumpCls())
+        || DescendsFromClump(cls)
         || WalksToBase(cls, ActorChipPileCls());
 }
 
@@ -250,7 +258,7 @@ bool IsChipPile(void* obj) {
 bool IsGarbageClump(void* obj) {
     if (!obj) return false;
     ResolveExtraBases();
-    return WalksToBase(R::ClassOf(obj), GarbageClumpCls());
+    return DescendsFromClump(R::ClassOf(obj));
 }
 
 bool IsTrashActor(void* obj) {
@@ -263,33 +271,9 @@ bool IsTrashBitsPile(void* obj) {
     return WalksToBase(R::ClassOf(obj), TrashBitsPileCls());
 }
 
-bool EnsureTrashBitsPileResolved() {
-    // One resolve attempt per call; cheap once latched.
-    ResolveExtraBases();
-    return TrashBitsPileCls() != nullptr;
-}
-
 bool EnsurePropBaseResolved() {
     // The reseed hub consumer's resolve.
     return PropBaseClass() != nullptr;
-}
-
-// The trash pile's collect counters, raw int32 fields per the header dump; the displayed uses
-// count is their sum, formatted live by the look-at, so no refresh verb is needed.
-bool ReadTrashPileAmounts(void* actor, int32_t& a, int32_t& b) {
-    if (!actor || !IsTrashBitsPile(actor)) return false;
-    const uint8_t* base = reinterpret_cast<const uint8_t*>(actor);
-    a = *reinterpret_cast<const int32_t*>(base + 0x0260);
-    b = *reinterpret_cast<const int32_t*>(base + 0x0264);
-    return true;
-}
-
-bool WriteTrashPileAmounts(void* actor, int32_t a, int32_t b) {
-    if (!actor || !IsTrashBitsPile(actor)) return false;
-    uint8_t* base = reinterpret_cast<uint8_t*>(actor);
-    *reinterpret_cast<int32_t*>(base + 0x0260) = a;
-    *reinterpret_cast<int32_t*>(base + 0x0264) = b;
-    return true;
 }
 
 R::FName GetPropName(void* prop) {

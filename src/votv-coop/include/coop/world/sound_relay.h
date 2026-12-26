@@ -1,14 +1,14 @@
 // coop/world/sound_relay.h -- a sound the game plays at a place on one machine alone, played there on every peer.
 //
 // GameplayStatics::PlaySoundAtLocation is a local one-shot. A player's melee hit (mainPlayer_C::attack, the struck
-// material's impact sound) is heard only by the hitter, and the vent knocker (kocker_C::knock) and the wandering church's
-// bells (church_C), the host's world, only by the host (Ghezra/Multivoid#41, #39). A pre hook on that call finds the Sound
-// in the sound table (coop/world/sound_catalog) when the calling Blueprint function is on this lane's list -- a player's
-// own (its object this machine's player, either role) or the host's world (sent by the host) -- and sends its index, its
-// place, volume and pitch (SoundAt): a client to the host, which judges it (coop/world/sound_judge), plays it and sends
-// it to the other clients; the host to all. A client's own copy of a host-world actor plays nothing: the host's sound is
-// the one it hears. A receiver plays the table's sound at the same place with the table's attenuation. The relayed play
-// has no Blueprint caller, so it is never sent again. Game thread.
+// material's impact sound) is heard only by the hitter, and the vent knocker (kocker_C::knock), the wandering church's
+// bells (church_C) and a lightning analyzer's sparks, the host's world, only by the host (Ghezra/Multivoid#41, #39). A
+// pre hook on that call finds the Sound in the sound table (coop/world/sound_catalog) when the calling Blueprint function
+// is on this lane's list -- a player's own (its object this machine's player, either role) or the host's world (sent by
+// the host) -- and sends its index, its place, volume and pitch (SoundAt): a client to the host, which judges it
+// (coop/world/sound_judge), plays it and sends it to the other clients; the host to all. A client's own copy of a
+// host-world actor plays nothing: the host's sound is the one it hears. A receiver plays the table's sound at the same
+// place with the table's attenuation. The relayed play has no Blueprint caller, so it is never sent again. Game thread.
 
 #pragma once
 
@@ -26,7 +26,7 @@ enum class Refusal : uint8_t {
     NotReady,   // this peer's sound table is not built
     Digest,     // the sender's table is not this one
     Index,      // the index names no sound
-    Caller,     // the host: the sound's entry is not one a client's player plays (a knock, a bell)
+    Caller,     // the host: the sound's entry is not one a client's player plays (a knock, a bell, a spark)
     NoBody,     // the host: the sender has no body here that took a pose
     Reach,      // the host: the place is beyond a melee swing's reach of the sender's body
     Budget,     // the host: the sender has asked too often
@@ -41,6 +41,7 @@ struct Counts {
     uint32_t notCatalogued = 0;   // a listed caller's sound the table does not hold for that caller
     uint32_t notReadyHere = 0;    // a listed caller's sound this peer's table was not built for: nothing sent
     uint32_t played = 0;          // a peer's sound played here
+    uint32_t playedSparks = 0;    // of those, a lightning analyzer's spark
     uint16_t lastPlayedHere = 0;  // the index of the last of the first
     uint16_t lastPlayed = 0;      // the index of the last of the fourth
     uint32_t ownImpacts = 0;      // a client: a prop's impact its own simulating copy played here
@@ -51,6 +52,9 @@ struct Counts {
     uint32_t refused[static_cast<int>(Refusal::kCount)] = {};
 };
 Counts GetCounts();
+
+// [dev] How often a peer's sound at this table index played here, since the process began.
+uint32_t PlayedOf(uint16_t index);
 
 // Store the session, put the hook on once and arm it while a session is connected. Called every load tick. Game thread.
 void Install(coop::net::Session* session);
@@ -65,6 +69,15 @@ void OnDisconnect();
 // here it would play at full volume wherever the listener stands. PlaceAt plays the kept sounds at an actor instead, with
 // the near falloff (prop_sound::NearFieldAttenuation), so they are heard near it and nowhere else. Only a replay of
 // another peer's action holds one; the sounds of this player's own action are never cancelled.
+// The 2D sounds `actor` plays (its PlaySound2D world context) are not heard here from now on, while the hook is armed (a
+// connected session): the flesh rain the host runs for a far client plays its intro's 2D sounds on the host, which only
+// that client should hear (coop/world/flesh_rain_sync). Eight at once; a dead one's place is reused. Game thread.
+void Mute2DFrom(void* actor);
+
+// HOST: a verb run for the client in `slot` played `sound` in 2D from `source`; that client is sent it (requester_feedback).
+// An act's sound (coop/world/act_sounds) is also played here at `source` and sent to the other clients. Game thread.
+void OnFeedbackSound(void* source, void* sound, float volume, float pitch, uint8_t slot);
+
 class ScopedSuppress2D {
 public:
     ScopedSuppress2D();
@@ -74,6 +87,9 @@ public:
     int Cancelled() const;
     // Plays the sounds cancelled under this scope at `actor`; returns how many played.
     int PlaceAt(void* actor);
+    // HOST, a verb run for a client: plays the kept `sound`, an act's (coop/world/act_sounds), at `actor` and sends it to
+    // every client. The others kept are dropped: the asker's own copy plays and sends them.
+    int PlaceForAll(void* actor, const wchar_t* sound);
 
 private:
     int m_before;

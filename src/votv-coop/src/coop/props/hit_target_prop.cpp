@@ -9,13 +9,21 @@
 #include "coop/net/protocol.h"
 #include "coop/player/hit_intent.h"
 #include "coop/props/active_drive.h"
+#include "coop/props/child_prop_break.h"
+#include "coop/props/copy_lock.h"
 #include "coop/props/prop_damage_gate.h"
 #include "coop/props/prop_drive_host.h"
+#include "coop/props/prop_drive_stream.h"   // IsParked: a row moves the copy
 #include "coop/props/prop_syncer_host.h"
 #include "coop/props/prop_throw.h"
+#include "coop/player/players_registry.h"
+#include "coop/player/remote_player.h"
 
+#include "ue_wrap/actors/int_objects.h"
 #include "ue_wrap/actors/prop.h"
+#include "ue_wrap/actors/prop_pry.h"
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/engine/engine.h"
@@ -44,6 +52,12 @@ bool RefusesProps() {
     return s;
 }
 
+// Developer red arm: a client's swing at a level building's own prop asks the host nothing.
+bool WithholdsChildAsk() {
+    static const bool s = coop::config::ResolveFlag(::coop::config_registry::rows::child_prop_swing_ask_off);
+    return s;
+}
+
 // The live prop an element id names, whatever the developer red arm says.
 void* LiveProp(uint32_t eid) {
     void* actor = EL::LivePropActor(static_cast<EL::ElementId>(eid));
@@ -52,7 +66,7 @@ void* LiveProp(uint32_t eid) {
 
 }  // namespace
 
-uint32_t ClientClaim(const sg::Call& c, coop::hit_intent::Swing& swing) {
+uint32_t ClientClaim(const sg::Call& c, coop::hit_intent::Swing& swing, bool swung) {
     if (!c.object || !ue_wrap::prop::IsDescendantOfProp(c.object)) return EL::kInvalidId;
 
     if (!coop::hit_intent::ReadLocalSwing(c, swing)) return EL::kInvalidId;
@@ -62,12 +76,19 @@ uint32_t ClientClaim(const sg::Call& c, coop::hit_intent::Swing& swing) {
     // type check.
     const EL::ElementId eid = EL::Registry::Get().EidForActor(c.object);
     if (eid == EL::kInvalidId) {
+        // A level building's own prop has no element on any machine: a swing at one is asked of the host by its class and
+        // portable key. A shot's call is not: the host judges the ask as a swing of the held item.
+        if (swung && !WithholdsChildAsk() && coop::child_prop_break::AskHit(c.object, swing.damage, swing.hitLoc))
+            return coop::hit_intent::kClaimedUnsent;
         if (!g_unboundSaid) {
             g_unboundSaid = true;
             UE_LOGI("hit_target_prop: a swing at a prop not yet bound to the host's is lost");
         }
         return coop::hit_intent::kClaimedUnsent;
     }
+    // The hit's own call runs next, on a free body. Under a row that moves the copy a hit moves nothing, as with a parked
+    // copy, and the row keeps its lock.
+    if (!coop::prop_drive_stream::IsParked(c.object)) coop::copy_lock::Unlock(c.object, "a hit of this player's");
     swing.seq = coop::prop_throw::MintFor(c.object, /*swing=*/true);
     return static_cast<uint32_t>(eid);
 }
@@ -80,6 +101,17 @@ void NoteSent(uint32_t eid, float damage, uint16_t seq) {
 }
 
 void NoteUnsent(void* actor) { coop::prop_throw::Abandon(actor); }
+
+bool HostDamages(void* prop) {
+    static const bool off = coop::config::ResolveFlag(coop::config_registry::rows::fixture_damage_host_off);  // the red
+    if (off || !prop) return false;
+    if (ue_wrap::prop_pry::HasJoints(ue_wrap::prop_pry::KindOf(prop))) return true;
+    for (void* c = ue_wrap::reflection::ClassOf(prop); c; c = ue_wrap::reflection::SuperStructOf(c)) {
+        const auto n = ue_wrap::reflection::NameOf(c);
+        if (ue_wrap::reflection::NameEquals(n, L"prop_fish_C")) return true;
+    }
+    return false;
+}
 
 void* HostTarget(uint32_t eid) {
     return LiveProp(eid);
@@ -103,6 +135,25 @@ bool HostApply(uint32_t eid, uint8_t slot, const coop::net::HitIntentPayload& ju
     if (!(dx * dx + dy * dy + dz * dz <= kPropTargetRadiusCm * kPropTargetRadiusCm)) {   // false for a NaN too
         why = "the struck point is off the prop";
         return false;
+    }
+    // A prop that breaks or dies by its health (a radiator, a TV, the secret wall; a fish): the swing's damage runs on the
+    // host's copy, whose result reaches every copy (its joints, its death). No copy is elected.
+    if (HostDamages(prop)) {
+        bool ran = false;
+        if (ue_wrap::prop_pry::HasJoints(ue_wrap::prop_pry::KindOf(prop))) {
+            ran = ue_wrap::prop_pry::CallDoDamage(prop, judged.damage);
+        } else {
+            coop::RemotePlayer* const rp = coop::players::Registry::Get().Puppet(slot);
+            void* const swinger = rp && rp->valid() ? rp->GetActor() : nullptr;
+            const FVector hit{judged.hitLoc[0], judged.hitLoc[1], judged.hitLoc[2]};
+            const FVector impact{judged.impact[0], judged.impact[1], judged.impact[2]};
+            ran = ue_wrap::int_objects::InvokeAddDamage(prop, swinger, judged.damage, hit, impact);
+        }
+        UE_LOGI("hit_target_prop: slot %u's swing at eid=%u (%ls): %.1f damage on the host's copy (ran=%d)",
+                static_cast<unsigned>(slot), static_cast<unsigned>(eid), ue_wrap::reflection::ClassNameOf(prop).c_str(),
+                judged.damage, ran ? 1 : 0);
+        why = "the host's copy took no damage";
+        return ran;
     }
     // The copy starts from the host's own place for the prop, as a throw's mark does, never from a point the client named.
     const float loc[3] = {at.X, at.Y, at.Z};

@@ -19,6 +19,8 @@
 #include "coop/atomic_file/atomic_file.h"
 #include "coop/config/config_registry.h"
 #include "coop/config/config_selftest.h"
+#include "coop/net/endpoint_log.h"   // the retired-value migration's log line
+#include "coop/net/master_slots.h"   // how the retired net.masters list reads
 #include "coop/net/protocol.h"   // kDefaultDirectAddr (the retired-value migration)
 #include "coop/version.h"
 #include "ue_wrap/core/log.h"
@@ -55,14 +57,15 @@ std::string FormatDouble(double v) {
     return buf;
 }
 
-// Word-wrap `text` into `;; ` prose lines of <= ~100 cols.
+// Word-wrap `text` into `;; ` prose lines of <= ~100 cols. A line break in the text (a paragraph of a description) starts a
+// new prose line, so no part of it lands in the file without its `;; `.
 void EmitProse(std::vector<std::string>& out, const std::string& text, const char* indent = "") {
     const size_t cap = 100;
     std::string line = std::string(";; ") + indent;
     const size_t prefixLen = line.size();
     size_t pos = 0;
     while (pos < text.size()) {
-        size_t sp = text.find(' ', pos);
+        const size_t sp = text.find_first_of(" \n", pos);
         const std::string word =
             text.substr(pos, (sp == std::string::npos ? text.size() : sp) - pos);
         if (line.size() > prefixLen && line.size() + 1 + word.size() > cap) {
@@ -71,6 +74,10 @@ void EmitProse(std::vector<std::string>& out, const std::string& text, const cha
         }
         if (line.size() > prefixLen) line += " ";
         line += word;
+        if (sp != std::string::npos && text[sp] == '\n' && line.size() > prefixLen) {
+            out.push_back(line + "\n");
+            line = std::string(";; ") + indent;
+        }
         pos = (sp == std::string::npos) ? text.size() : sp + 1;
     }
     if (line.size() > prefixLen) out.push_back(line + "\n");
@@ -111,9 +118,10 @@ std::vector<std::string> BuildExampleLines() {
         out.push_back(std::string("[") + sec + "]\n");
         for (size_t i = 0; i < count; ++i) {
             const config_registry::Row& r = rows[i];
-            if (std::strcmp(r.section, sec) != 0) continue;
+            if (std::strcmp(r.section, sec) != 0 || config_registry::IsResultRow(&r)) continue;   // no line sets one
             out.push_back("\n");
             EmitProse(out, r.desc);
+            if (const char* note = config_registry::RowFileNote(&r)) EmitProse(out, note);
             if (r.kind == Kind::Enum && r.tokens)
                 EmitProse(out, "allowed: " + SpacedTokens(r.tokens), "  ");
             if (r.kind == Kind::Int || r.kind == Kind::Float)
@@ -180,6 +188,7 @@ std::string DefaultText(const config_registry::Row& r) {
 }  // namespace internal
 
 void GenerateExampleCatalog() {
+    // Beside the settings it describes, wherever they live.
     const std::wstring dir = ue_wrap::paths::ModDataDir();
     if (dir.empty()) return;
     const std::wstring path = dir + L"\\multivoid.ini.example";
@@ -223,11 +232,12 @@ ExampleGen ExampleGenStatus(int* keyCountOut) {
 
 // ---- the catalog verifier: six checks and the round-trip ---------------------
 
-int SelftestExampleVerify(const std::wstring& examplePath, const std::wstring& scratchPath) {
+int SelftestExampleVerify(const std::wstring& examplePath, const std::wstring& scratchPath, bool control) {
     using config_registry::Kind;
     int fail = 0;
     auto failLog = [&](const std::string& what) {
-        UE_LOGW("config-selftest: catalog FAIL %s", what.c_str());
+        if (control) UE_LOGI("config-selftest: catalog control refused, %s", what.c_str());
+        else UE_LOGW("config-selftest: catalog FAIL %s", what.c_str());
         ++fail;
     };
     std::vector<std::string> lines;
@@ -295,9 +305,13 @@ int SelftestExampleVerify(const std::wstring& examplePath, const std::wstring& s
     if (headerIdx != config_registry::kSectionCount)
         failLog("not all section headers present (" + std::to_string(headerIdx) + "/" +
                 std::to_string(config_registry::kSectionCount) + ")");
-    // Presence: every registry row appears exactly once. The duplicate half of the same check is
-    // above, on the seen[] increment.
+    // Presence: every registry row appears exactly once, but a result row, which no line sets. The duplicate half of the
+    // same check is above, on the seen[] increment.
     for (size_t i = 0; i < count; ++i) {
+        if (config_registry::IsResultRow(&rows[i])) {
+            if (seen[i] != 0) failLog(std::string("a result row is in the catalog: ") + rows[i].key);
+            continue;
+        }
         if (seen[i] == 0) failLog(std::string("registry key missing from the catalog: ") + rows[i].key);
         if (seen[i] > 1)
             failLog(std::string("registry key appears ") + std::to_string(seen[i]) + "x: " +
@@ -315,7 +329,7 @@ int SelftestExampleVerify(const std::wstring& examplePath, const std::wstring& s
         }
         for (size_t i = 0; i < count; ++i) {
             const config_registry::Row& r = rows[i];
-            if (r.kind == Kind::Identity) continue;  // no default to equal
+            if (r.kind == Kind::Identity || config_registry::IsResultRow(&r)) continue;  // no default to equal, or no line
             IniScan rs = IniScan::Ok;
             static const char* kAbsent = "\x01<absent>";
             const std::string rawv =
@@ -349,6 +363,20 @@ int SelftestExampleVerify(const std::wstring& examplePath, const std::wstring& s
 }
 
 // ---- retired stored values (see config.h) ----------------------------------
+namespace internal {
+const char* CheatRowWordFor(const std::string& stored) {
+    if (ValueValidForKey(config_registry::rows::net_allow_player_cheats.row->key, stored, nullptr)) return nullptr;
+    const int flag = FlagVerdict(stored);
+    return flag > 0 ? "yes" : flag < 0 ? "no" : nullptr;
+}
+
+bool UnlockedLine(const std::string& stored) { return FlagVerdict(stored) <= 0; }
+
+bool StoredOpenPort(bool have, const std::string& stored) {
+    return EnumFromRaw(config_registry::rows::net_lobby_hosting.row, have, stored) == "direct";
+}
+}  // namespace internal
+
 void MigrateRetiredIniValues() {
     // `browser.lastdirect` = "127.0.0.1:7777" is a retired stored value. That is Unreal's default
     // port and never ours -- a host listens on kDefaultPort -- so the box offered a port nothing in
@@ -358,7 +386,7 @@ void MigrateRetiredIniValues() {
     // is absent, so comparing a resolved value would rewrite nothing on the installs that need it
     // and would match on the ones that do not.
     // The live read, under the ini lock like every other one, so an unreadable file is recorded
-    // for the census and the panel; it has nothing to migrate.
+    // for the census and the boot sweep; it has nothing to migrate.
     static const char* kAbsent = "\x01<absent>";
     const std::string cur = internal::ReadLiveIniValue(
         config_registry::rows::browser_lastdirect.row->key, kAbsent, nullptr, nullptr);
@@ -375,6 +403,77 @@ void MigrateRetiredIniValues() {
             UE_LOGW("config: could not migrate browser.lastdirect (the writer's line above says "
                     "why) -- the direct-connect box will still offer the retired port");
         }
+    }
+
+    // `net.allow_player_cheats` was a flag: its words are rewritten once as the row's tokens, so a host who had it on
+    // keeps it on and one who had it off keeps it off. An environment value is not rewritten: it must be a token.
+    const char* const cheatKey = config_registry::rows::net_allow_player_cheats.row->key;
+    const std::string cheat = internal::ReadLiveIniValue(cheatKey, kAbsent, nullptr, nullptr);
+    if (const char* word = cheat != kAbsent ? internal::CheatRowWordFor(cheat) : nullptr) {
+        if (internal::WriteIniKeyAtPath(internal::LiveIniPath(), cheatKey, word))
+            UE_LOGI("config: migrated net.allow_player_cheats to %s (it was an on or off setting)", word);
+        else
+            UE_LOGW("config: could not rewrite net.allow_player_cheats (the writer's line above says why) -- it "
+                    "reads as no until it is a token");
+    }
+
+    // `net.lobby_locked` said whether the password beside it was asked for. A password now is asked whenever there is one, so one
+    // remembered with the lock off goes with the line, or the player's next game would be locked unasked. The password first:
+    // while the lock's line stands the step runs again. An Automatic game was shown whatever net.lobby_listed held, so an "off"
+    // kept from an Open port game goes too, or the player's next game would be hidden unasked.
+    const std::string lock = internal::ReadLiveIniValue("net.lobby_locked", kAbsent, nullptr, nullptr);
+    if (lock != kAbsent) {
+        int removed = 0;
+        const bool cleared = !internal::UnlockedLine(lock) ||
+                             internal::RemoveIniKeyAtPath(internal::LiveIniPath(), config_registry::rows::net_lobby_password.row->key, removed);
+        int lines = 0;
+        const std::string how = internal::ReadLiveIniValue(config_registry::rows::net_lobby_hosting.row->key, kAbsent, nullptr, nullptr);
+        // The file's line, in any case; an environment value is ignored on purpose.
+        const bool shown = internal::StoredOpenPort(how != kAbsent, how) ||
+                           internal::RemoveIniKeyAtPath(internal::LiveIniPath(), config_registry::rows::net_lobby_listed.row->key, lines);
+        if (cleared && shown && internal::RemoveIniKeyAtPath(internal::LiveIniPath(), "net.lobby_locked", lines))
+            UE_LOGI("config: the retired net.lobby_locked is gone; %s", removed > 0 ? "the password it kept unused went with it"
+                                                                                    : "the password, if any, stands");
+        else
+            UE_LOGW("config: could not retire net.lobby_locked (the writer's line above says why) -- a remembered password may be asked for");
+    }
+
+    // How an old ini is read: `net.masters` was a list of masters, and a player who put one of
+    // their own in it keeps it as the Custom master. Once: only while net.master_custom has no line
+    // of its own, and the retired line stays in the file (it reads as retired from then on).
+    const std::string oldList = internal::ReadLiveIniValue("net.masters", kAbsent, nullptr, nullptr);
+    if (oldList != kAbsent &&
+        internal::ReadLiveIniValue(config_registry::rows::net_master_custom.row->key, kAbsent,
+                                   nullptr, nullptr) == kAbsent) {
+        std::string customLabel;
+        const std::string custom = ::coop::net::master_slots::FirstCustomOfOldList(oldList, &customLabel);
+        if (!custom.empty()) {
+            if (internal::WriteIniKeyAtPath(internal::LiveIniPath(),
+                                            config_registry::rows::net_master_custom.row->key,
+                                            custom.c_str())) {
+                // The player who had chosen that master keeps choosing it: the old choice named
+                // its label, which is no slot now.
+                const std::string chosen = internal::ReadLiveIniValue(
+                    config_registry::rows::net_master.row->key, kAbsent, nullptr, nullptr);
+                if (!customLabel.empty() && chosen != kAbsent && _stricmp(chosen.c_str(), customLabel.c_str()) == 0)
+                    internal::WriteIniKeyAtPath(internal::LiveIniPath(),
+                                                config_registry::rows::net_master.row->key,
+                                                ::coop::net::master_slots::kCustomLabel);
+                UE_LOGI("config: carried the custom master of the retired net.masters into "
+                        "net.master_custom (%s)", ::coop::net::endpoint_log::LogEndpoint(custom).c_str());
+            } else {
+                UE_LOGW("config: could not carry net.masters into net.master_custom (the writer's "
+                        "line above says why) -- the Custom tab has no address this launch");
+            }
+        }
+    }
+
+    // A retired preference's line goes: it does nothing, and the settings check would open over it at
+    // every launch. A file that cannot be rewritten keeps the line, and the check then names it.
+    for (const char* key : config_registry::RetiredKeysToDrop()) {
+        int removed = 0;
+        if (internal::RemoveIniKeyAtPath(internal::LiveIniPath(), key, removed) && removed > 0)
+            UE_LOGI("config: removed %d line(s) of the retired setting %s", removed, key);
     }
 }
 

@@ -38,6 +38,15 @@ constexpr int   kMarkTicks      = 180;
 constexpr int   kWalkDeadlineS  = 300;   // a walk from a New Game start to the measured spot (the fireext drill's bound)
 constexpr int   kMinPushes      = 3;      // the pushes with contact that moved a copy, at least, for a PASS
 
+// The lean arm (body_push_lean): the walk ends against the prop, the client's player stays there and pushes on from there.
+bool Lean();
+constexpr float kLeanReachCm    = 90.f;   // the walk's stop from where the prop's middle stood: short of it, so against the prop
+constexpr float kLeanGapCm      = 10.f;   // against it: the woodchipper's collision reads 7.8 cm off a figure pressed on its side
+constexpr int   kPressS         = 4;      // how long the player walks up against the copy again once the host's row has it
+constexpr int   kPresses        = 3;      // ... and how many times a push
+constexpr int   kLeanTicks      = 1200;   // the copy is free to push for this long, the player against it
+constexpr int   kLeanStuckTicks = 120;    // the prop still for this long under the press with the host's row open: held by it
+
 // Time bounds say INVALID and nothing else: a verdict is decided by the copies resting, never by a clock.
 constexpr uint64_t kBindBoundMs = 240000;  // a spawn to its ids and its rest, a find of the copies: the drill family's step bound
 constexpr uint64_t kPushBoundMs = 360000;  // a leg's wait for the other peer's line: the longest walk and its rest

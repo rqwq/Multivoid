@@ -1,0 +1,34 @@
+// coop/creatures/follower_host.h -- the following Ariral robs and spares a guest as it does the host.
+//
+// Its graph takes what a player beside it holds and punches who holds nothing, and it sees a guest as a puppet, whose
+// hand holds nothing of its own. So the host decides its rob pass for a puppet before the graph runs it: a guest whose
+// slot holds a thing is asked to let go of it (coop/creatures/let_go_request), the dropped thing is handed to the
+// graph's own `pickup`, and only a guest with nothing to give, or one who let a request pass, is punched. Nothing is
+// written into a puppet and nothing of the graph runs on one. A thing any such creature carries goes on the driven-prop
+// channel while it is carried (coop/creatures/creature_carry), and what its shove moved until it rests
+// (coop/creatures/creature_shove). On a guest, a body of the class that no element has claimed takes and punches
+// nothing.
+//
+// Coop layer; game thread.
+
+#pragma once
+
+#include <cstdint>
+
+namespace coop::net { class Session; }
+
+namespace coop::follower_host {
+
+// The graph and `pickup` watches, once per process; called every pump tick. Game thread.
+void Install(coop::net::Session* session);
+
+// The mark of a shove run now in its body is dropped. Game thread.
+void OnDisconnect();
+
+// How many rob passes met a guest who lay down and were skipped for it, this process. For a drill.
+uint32_t LyingPasses();
+// How many rob passes of a creature that is the host's own met a guest and were skipped for it, this process.
+// For a drill.
+uint32_t OwnPasses();
+
+}  // namespace coop::follower_host

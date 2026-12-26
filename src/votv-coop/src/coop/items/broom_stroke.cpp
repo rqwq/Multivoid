@@ -2,6 +2,9 @@
 
 #include "coop/items/broom_stroke.h"
 
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
+
 #include "coop/element/intent_authority.h"   // may this sender aim there
 #include "coop/items/broom_push.h"           // the dispense window a `broomed` body opens
 #include "coop/net/intent_bucket.h"
@@ -11,11 +14,9 @@
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
 #include "coop/props/active_drive.h"         // NowMs
-#include "coop/props/trash_pile_sync.h"      // NoteAuthoredDeath
 
 #include "ue_wrap/actors/broom.h"
 #include "ue_wrap/actors/prop.h"             // IsTrashBitsPile / GetInteractableKeyString
-#include "ue_wrap/core/game_thread.h"      // IsGameThread
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/sdk_profile.h"
@@ -91,10 +92,8 @@ std::deque<coop::net::BroomStrokePayload> g_pending[coop::net::kMaxPeers];
 enum class Reg : uint8_t { Pending, Registered, Refused };
 Reg  g_regStroke = Reg::Pending, g_regArm = Reg::Pending, g_regBroomed = Reg::Pending;
 bool g_live = false;              // the stroke and arm watches have resolved their names
-bool g_liveAbsent = false;        // registered, and the gate never made them live
-int  g_nameTries = 0, g_liveTries = 0;
-bool g_namesAbsent = false;
-constexpr int kMaxTries = 600;    // ten seconds of pump ticks: a name the engine can build resolves at once
+bool g_liveAbsent = false;        // registered, and the gate answered that they are not live
+bool g_namesAbsent = false;       // a name could not be made: said once, and no stroke is judged this process
 
 // The native seams on a holder's heading and velocity reads, installed disarmed on the first stroke
 // a host runs for a client and armed only for the length of each such run.
@@ -135,6 +134,9 @@ sg::Verdict OnStrokeNotify(const sg::Call& call) {
     if (!s || !s->connected() || !ue_wrap::broom::IsBroom(call.object)) return sg::Verdict::Run;
     const bool layout = ue_wrap::broom::ResolveLayout(call.object);
     if (!IsClientSession(s)) return sg::Verdict::Run;
+    // Dev red of the broom drill, never set: the client's stroke runs here, as before the refusal existed.
+    static const bool refuseOff = coop::config::ResolveFlag(::coop::config_registry::rows::broom_stroke_refuse_off);
+    if (refuseOff) return sg::Verdict::Run;
     // With no layout the stroke cannot be told from the other names, and running it would author
     // the host's world; the resolve has said why once.
     if (!layout || !ue_wrap::broom::IsStrokeNotify(call.locals)) return sg::Verdict::Cancel;
@@ -192,8 +194,6 @@ sg::Verdict OnArm(const sg::Call& call) {
 // The host's answers to the push's reads of its holder: the client's heading and velocity, written
 // into the result the broom's graph reads when the call returns.
 void OnHolderForward(void* context, void* source, void* /*result*/) {
-    // A worker thread's animation update reaches these natives too, and is never the stroke.
-    if (!ue_wrap::game_thread::IsGameThread()) return;
     if (!g_sub.open || context != g_sub.holder || source != g_sub.broom) return;
     if (void* r = UH::CurrentResult()) {
         std::memcpy(r, &g_sub.heading, sizeof(g_sub.heading));
@@ -202,7 +202,6 @@ void OnHolderForward(void* context, void* source, void* /*result*/) {
 }
 
 void OnHolderVelocity(void* context, void* source, void* /*result*/) {
-    if (!ue_wrap::game_thread::IsGameThread()) return;
     if (!g_sub.open || context != g_sub.holder || source != g_sub.broom) return;
     if (void* r = UH::CurrentResult()) {
         std::memcpy(r, &g_sub.velocity, sizeof(g_sub.velocity));
@@ -210,15 +209,10 @@ void OnHolderVelocity(void* context, void* source, void* /*result*/) {
     }
 }
 
-// A dispenser pile the host strikes may be the pile's last stroke, and when the stroke is a
-// client's the pile dies beside that client, wherever the host's camera is. The depletion watch
-// judges a death it cannot see by that camera, so the host names the pile first. The trash the body
-// then knocks out of the pile is caught while it runs.
+// The trash the body knocks out of a dispenser pile is caught while it runs.
 sg::Verdict OnBroomed(const sg::Call& call) {
     if (!IsHostSession(g_session.load(std::memory_order_acquire)) || !UP::IsTrashBitsPile(call.object))
         return sg::Verdict::Run;
-    const std::wstring key = UP::GetInteractableKeyString(call.object);   // a raw field read
-    if (!key.empty() && key != L"None") coop::trash_pile_sync::NoteAuthoredDeath(key);
     coop::broom_push::OnDispenseBegin(call.object);
     return sg::Verdict::Run;
 }
@@ -336,11 +330,9 @@ void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);  // re-cache every call (reconnect)
     if (g_namesAbsent || g_liveAbsent || (g_live && g_regBroomed != Reg::Pending)) return;
     if (!ue_wrap::broom::ResolveNames()) {
-        if (++g_nameTries >= kMaxTries) {
-            g_namesAbsent = true;
-            UE_LOGE("[BROOM-STROKE] the broom's names did not resolve after %d tries -- for the rest of "
-                    "this process no stroke is refused or run for a remote player", g_nameTries);
-        }
+        g_namesAbsent = true;
+        UE_LOGE("[BROOM-STROKE] the broom's names did not resolve -- for the rest of this process no stroke is "
+                "refused or run for a remote player");
         return;
     }
     RegisterOnce(g_regStroke, kRowStrokeNotify, kTagStroke, &OnStrokeNotify);
@@ -348,18 +340,17 @@ void Install(coop::net::Session* session) {
     RegisterOnce(g_regBroomed, kRowBroomed, kTagBroomed, &OnBroomed, &OnBroomedDone);
     if (g_live || g_regStroke != Reg::Registered || g_regArm != Reg::Registered) return;
     // A name watch is inert until the gate turns its literal into a name, and the resolve is shared,
-    // so this lane drives it rather than waiting on another consumer's tick.
-    sg::ResolvePendingNames();
+    // so this lane drives it rather than waiting on another consumer's tick. The rows are class-less
+    // and the name is made in this call, so the answer is final: live now, or refused for good.
     if (sg::NameWatchLive(kRowStrokeNotify, kTagStroke) &&
         sg::NameWatchLive(kRowArm, kTagArm)) {
         g_live = true;
         UE_LOGI("[BROOM-STROKE] watching the stroke, arm and '%ls' by name -- on a client every "
                 "stroke is the host's", kRowBroomed.Name());
-    } else if (++g_liveTries >= kMaxTries) {
+    } else {
         g_liveAbsent = true;
-        UE_LOGE("[BROOM-STROKE] the stroke and arm watches registered and never went live after %d "
-                "tries -- for the rest of this process no stroke is refused or run for a remote player",
-                g_liveTries);
+        UE_LOGE("[BROOM-STROKE] the stroke and arm watches registered and are not live -- for the rest of "
+                "this process no stroke is refused or run for a remote player");
     }
 }
 

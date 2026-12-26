@@ -35,6 +35,11 @@ namespace E  = ue_wrap::engine;
 namespace R  = ue_wrap::reflection;
 namespace OI = ue_wrap::object_index;
 
+bool ClientMayStart() {
+    return coop::net_pump::HasAnnouncedWorldReady() &&
+           coop::join_progress::CurrentPhase() == coop::join_progress::Phase::Idle;
+}
+
 namespace {
 
 enum class CS { WaitReady, WaitGo, Walk, WaitPress, WaitReply, Follow, WaitProduct, WaitJoin };
@@ -49,11 +54,6 @@ unsigned g_endProduct = 0;
 void CGo(CS s) {
     g_c = s;
     Go();
-}
-
-bool ClientMayStart() {
-    return coop::net_pump::HasAnnouncedWorldReady() &&
-           coop::join_progress::CurrentPhase() == coop::join_progress::Phase::Idle;
 }
 
 const char* ReasonName(uint8_t r) {
@@ -89,8 +89,8 @@ int JudgeSample(const char* what, unsigned job, unsigned seq, float hostS, bool 
             return -1;
         }
         if (mv.real == StandIn(ArmOf())) {
-            Fail("%s: the client's mirror is %s, this arm wants %s", what, mv.real ? "built from its own file" : "a box",
-                 mv.real ? "a box" : "its own file");
+            Fail("%s: the client's mirror is %s, this arm wants %s", what, mv.real ? "built from a model" : "a box",
+                 mv.real ? "a box" : "a model");
             return -1;
         }
     }
@@ -295,20 +295,20 @@ void ClientWaitReply() {
     }
     if (r.reason != N::kPrintReplyPrinting) {
         if (ArmOf() != Arm::ClientPrintRevoked) {
-            Fail("the host answered the client's ask '%s' (hint shown %d): no job runs for it", ReasonName(r.reason), r.hintShown ? 1 : 0);
-        } else if (r.reason == N::kPrintReplyNodeRefused && r.hintShown) {
+            Fail("the host answered the client's ask '%s' (hint told %d): no job runs for it", ReasonName(r.reason), r.hintTold ? 1 : 0);
+        } else if (r.reason == N::kPrintReplyNodeRefused && r.hintTold) {
             // The red's one expected ending: the node refused and the player was told.
             Fail("the host refused the client's ask by the node and its hint was shown: no job runs for it");
         } else {
             // Another reason refused the ask: the node was never the cause, so the red proves nothing.
             char why[160];
-            std::snprintf(why, sizeof(why), "the revoked arm wanted 'node-refused' with its hint, and the host answered '%s' (hint shown %d)",
-                          ReasonName(r.reason), r.hintShown ? 1 : 0);
+            std::snprintf(why, sizeof(why), "the revoked arm wanted 'node-refused' with its hint, and the host answered '%s' (hint told %d)",
+                          ReasonName(r.reason), r.hintTold ? 1 : 0);
             Invalid(why);
         }
         return;
     }
-    Fact("the host answered: printing (hint shown %d)", r.hintShown ? 1 : 0);
+    Fact("the host answered: printing (hint told %d)", r.hintTold ? 1 : 0);
     CGo(CS::Follow);
 }
 

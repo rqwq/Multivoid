@@ -6,19 +6,20 @@
 #include "coop/element/mirror_managers.h"
 #include "coop/element/npc.h"
 #include "coop/element/player.h"
-#include "coop/net/net_clock.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 
-#include "ue_wrap/core/class_reask.h"
+#include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/obj_keyed_cache.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/engine/engine_audio.h"
+#include "ue_wrap/engine/engine_mainplayer.h"
 #include "ue_wrap/engine/engine_player_verbs.h"
+#include "ue_wrap/engine/world_identity.h"
 
 #include <atomic>
 #include <cmath>
@@ -50,7 +51,6 @@ uint32_t g_droppedNoBody = 0;
 uint32_t g_droppedSource = 0;
 uint32_t g_failedApplies = 0;
 uint32_t g_refusedSends = 0;
-uint32_t g_cuesLost = 0;
 bool g_boneSaid = false;
 bool g_noneSaid = false;                          // the first hit with no source creature has been said
 ue_wrap::ObjKeyedCache<bool, 24> g_appliedSaid;   // the source classes whose first applied hit has been said
@@ -95,7 +95,7 @@ bool FiniteWithin(const float (&v)[3]) {
 // The format check of OnReceived: the host authors the hit, so nothing here weighs its size.
 bool WellFormed(const coop::net::PlayerHitPayload& p) {
     return (p.verb == coop::net::kPlayerHitVerbAddDamage || p.verb == coop::net::kPlayerHitVerbPunch ||
-            p.verb == coop::net::kPlayerHitVerbIgnite) &&
+            p.verb == coop::net::kPlayerHitVerbForceDrop || p.verb == coop::net::kPlayerHitVerbIgnite) &&
            p.bone < coop::net::kPlayerHitBoneCount && p.cue < coop::net::kPlayerHitCueCount && std::isfinite(p.damage) &&
            p.damage >= 0.f &&
            FiniteWithin(p.v0) && FiniteWithin(p.v1) && FiniteWithin(p.v2);
@@ -103,40 +103,74 @@ bool WellFormed(const coop::net::PlayerHitPayload& p) {
 
 ue_wrap::FVector Vec(const float (&v)[3]) { return ue_wrap::FVector{v[0], v[1], v[2]}; }
 
-// The hit's 2D sound, as its maker's own call plays it: the walker's timer_damage plays break_flesh_3 at full volume and pitch,
-// as a UI sound. Its class is loaded wherever a walker stands, as one must for its hit.
-void PlayCue(void* body, uint8_t cue) {
-    if (cue != coop::net::kPlayerHitCueWalker) return;
-    // The asset is found once and held. A miss walks the whole object table, and an asset finishing its load moves no
-    // object-index number (the reasoning of object_index.h:55-58, which states it of a class), so no class-set move announces
-    // it: a miss is asked again on each call for the load window after a move, and besides at most once per kAssetReaskMs.
-    constexpr uint64_t                 kAssetReaskMs = 1000;
-    static void*                       sSound = nullptr;
-    static ue_wrap::class_reask::Latch sAsk;
-    static uint64_t                    sNextAskMs = 0;
-    if (sSound && !R::IsLive(sSound)) {
-        sSound = nullptr;
-        sAsk.Reset();
+// A hit's 2D sound, as its maker's own call plays it, as a UI sound: the asset, at what volume and pitch, and what has
+// become of it here. Each asset's class is loaded wherever its maker stands, as one must for its hit.
+struct Cue {
+    uint8_t        id;
+    const wchar_t* asset;
+    const wchar_t* cls;     // the asset's class
+    float          volume;
+    float          pitch;
+    void*          sound = nullptr;  // found at its first use, held while it lives
+    uint32_t       missWorld = 0;    // the world a lookup found nothing in
+    bool           lostSaid = false;
+    uint32_t       played = 0;
+};
+Cue g_cues[] = {
+    {coop::net::kPlayerHitCueWalker, L"break_flesh_3", L"SoundWave", 1.f, 1.f},
+    {coop::net::kPlayerHitCueStab, L"stab_cue", L"SoundCue", 1.f, 1.f},
+    {coop::net::kPlayerHitCueSlap, L"impact_bodyH_slap_Cue", L"SoundCue", 1.f, 0.8f},
+    {coop::net::kPlayerHitCueSlapPlain, L"impact_bodyH_slap_Cue", L"SoundCue", 1.f, 1.f},
+};
+
+Cue* CueById(uint8_t id) {
+    for (Cue& c : g_cues)
+        if (c.id == id) return &c;
+    return nullptr;
+}
+
+void PlayCue(void* body, uint8_t id) {
+    Cue* const cue = CueById(id);
+    if (!cue) return;
+    // The asset is read at its use, here, and held while it lives. A miss is remembered for the world it was made in:
+    // the next hit of that world does not look it up again, the next world does.
+    const uint32_t world = ue_wrap::world_identity::Generation();
+    if ((!cue->sound || !R::IsLive(cue->sound)) && cue->missWorld != world) {
+        cue->sound = R::FindObject(cue->asset, cue->cls);
+        cue->missWorld = cue->sound ? 0 : world;
     }
-    if (!sSound) {
-        const uint64_t now = coop::net::NowMs();
-        if (sAsk.Due() || now >= sNextAskMs) {
-            sNextAskMs = now + kAssetReaskMs;
-            sSound = R::FindObject(L"break_flesh_3", L"SoundWave");
-            if (!sSound) sSound = R::FindObject(L"break_flesh_3", L"SoundCue");
+    if (!cue->sound || !R::IsLive(cue->sound)) {
+        if (!cue->lostSaid) {
+            cue->lostSaid = true;
+            UE_LOGW("player_hit: the hit sound %ls is not loaded here -- not played", cue->asset);
         }
-    }
-    if (!sSound) {
-        if (++g_cuesLost == 1) UE_LOGW("player_hit: the walker's hit sound break_flesh_3 is not loaded here -- not played");
         return;
     }
-    EN::PlaySound2D(body, sSound, 1.f, 1.f, 0.f, true);
+    EN::PlaySound2D(body, cue->sound, cue->volume, cue->pitch, 0.f, true);
+    ++cue->played;
 }
 
 struct ApplyScope {
     ApplyScope() { ++g_applyDepth; }
     ~ApplyScope() { --g_applyDepth; }
 };
+
+// A creature asks for what this machine's own player holds: the game's own forceDrop, which drops nothing from an empty
+// hand. A player lying down is not robbed, as the creature's own code passes them by. The drop reaches the host by the
+// same lane as every guest's drop.
+void LetGo(void* body) {
+    bool lying = false, dead = false;
+    if (EN::ReadMainPlayerRagdollState(body, lying, dead) && (lying || dead)) {
+        UE_LOGI("[HIT] asked to let go of what this player holds -- they lie down, nothing is dropped");
+        return;
+    }
+    bool ran = false;
+    {
+        const ApplyScope scope;
+        ran = EN::InvokeMainPlayerForceDrop(body);
+    }
+    UE_LOGI("[HIT] asked to let go of what this player holds (forceDrop ran=%d)", ran ? 1 : 0);
+}
 
 // The verb on this machine's own player. Game thread.
 void Apply(const coop::net::PlayerHitPayload& p) {
@@ -152,6 +186,10 @@ void Apply(const coop::net::PlayerHitPayload& p) {
     void* const body = reg.Local();
     if (!body || !R::IsLive(body)) {
         if (++g_droppedNoBody == 1) UE_LOGW("player_hit: a hit but no live local player to apply it to -- dropped");
+        return;
+    }
+    if (p.verb == coop::net::kPlayerHitVerbForceDrop) {
+        LetGo(body);
         return;
     }
     // addDamage's `actor` is the creature's mirror on this machine, so the Blueprint's null-vs-valid branch is kept.
@@ -214,6 +252,12 @@ bool Deliver(uint8_t slot, const coop::net::PlayerHitPayload& payload) {
     return Refused(RefusedWhy::SessionRefused, slot);
 }
 
+bool DeliverForceDrop(uint8_t slot) {
+    coop::net::PlayerHitPayload p{};
+    p.verb = coop::net::kPlayerHitVerbForceDrop;
+    return Deliver(slot, p);
+}
+
 void OnReceived(const uint8_t* data, size_t len) {
     if (len < sizeof(coop::net::PlayerHitPayload)) {
         UE_LOGW("player_hit: PlayerHit payload too short (%zu < %zu)", len, sizeof(coop::net::PlayerHitPayload));
@@ -244,6 +288,11 @@ bool InApply() { return g_applyDepth > 0; }
 uint32_t AppliedCount() { return g_applied; }
 
 uint32_t AppliedWalkerCount() { return g_appliedWalker; }
+
+uint32_t CuePlayedCount(uint8_t cue) {
+    const Cue* const c = CueById(cue);
+    return c ? c->played : 0;
+}
 
 uint32_t RefusedSendCount() { return g_refusedSends; }
 

@@ -18,8 +18,6 @@
 
 #include <cstdint>
 
-#include "coop/subscription/subscriber_list.h"
-
 namespace coop::net { class Session; }
 
 namespace coop::shutdown {
@@ -29,8 +27,8 @@ namespace coop::shutdown {
 // flag is private to shutdown.cpp; this is its only public accessor.
 bool IsShuttingDown();
 
-// The session the close handler stops. Idempotent: the first non-null session is kept. Called
-// at boot, before any window message can reach OnWindowMessage.
+// The session the close handler and a game quit stop. Idempotent: the first non-null session is
+// kept. Called at boot, before any window message can reach OnWindowMessage.
 void SetSession(coop::net::Session* session);
 
 // The shutdown share of one game-window message, called by coop/input/game_window_proc, which
@@ -42,20 +40,17 @@ void SetSession(coop::net::Session* session);
 void OnWindowMessage(void* hwnd, unsigned msg, uintptr_t wp);
 void OnWindowMessageForwarded(unsigned msg, intptr_t result);
 
-// What a layer above restores while the hooks are still lifted, before the last of them goes. DoShutdown calls it
-// between the listener uninstall and hook::Shutdown, so what it restores is put back with the detours off.
-// Thread: the window-procedure thread DoShutdown runs on, once (the CAS and the slow mutex). Order: the order
-// added, at that line: game_thread::Uninstall, uobject_listeners::Uninstall, this list, hook::Shutdown.
-// Add sites: ui::overlay_backend::InstallCreationProbe, which imgui_overlay::Init runs at boot, before any window
-// message can reach DoShutdown (the window is subclassed after that Init). No replay is owed.
-extern subscription::SubscriberList<> restoreBeforeHooksGo;
-
 // Set the window title to the host or client form depending on the session role.
 // Idempotent, and it fires only once the session has started (the role is the default before
 // the start, so it defers until running). Called per tick from the boot loop; a no-op until
 // the conditions hold. Separate from SetSession, which runs before the session start and would
 // always see the host role.
 void UpdateWindowTitle();
+
+// Watch the game's own QuitGame (the pause menu's Exit): once the engine has taken it, the session
+// stops while the process can still tell its peers, so they do not wait out a timeout. The window's
+// close goes through DoShutdown instead. Called per tick until the function resolves. Game thread.
+void WatchGameQuit();
 
 // Run the cleanup sequence: the flag, the session stop, the sleep, disable the ProcessEvent
 // patch, lift every remaining patch. Frees nothing (see hook.h). Idempotent; safe from any

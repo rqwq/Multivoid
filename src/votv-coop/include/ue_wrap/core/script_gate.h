@@ -95,36 +95,28 @@ bool Unwatch(const facts::Resolved& fn, int tag, PreFn pre, PostFn post);
 // chain in the callback, comparing names up the super chain, since a class can be a new object in every
 // world. Keyed on names, a watch is registered once and matches every incarnation of its class. The class
 // is matched by its short name, where UE4SS matches a hooked function's whole outer path: two loaded
-// classes of one name would both match. Another mode is refused, logged. Any thread.
+// classes of one name would both match. Another mode is refused, logged.
+
+// The names are minted at the call, so a watch is settled when WatchName returns: true is LIVE, false is refused for
+// good (another mode, a full table, names that did not mint, a watch already dead); no retry mends it. A gate not
+// installed refuses too, and is the one case a caller may ask again once the gate is up. A Declared watch's class is asked once loaded, by a posted task; one lacking the function, or declaring
+// it native, marks the watch dead, logged, and NameWatchLive then reads false. Any thread.
 bool WatchName(const facts::Function& row, int tag, PreFn pre, PostFn post);
 
-// The names resolve on the game thread (the string-to-name conversion dispatches ProcessEvent), so a name
-// watch is inert until ResolvePendingNames has run; registration posts one attempt and a game-thread tick
-// drives the rest. The name resolves whatever it spells, since the conversion adds it, so a Declared
-// row's class is asked too, at the resolve when it is loaded, else when the class set next moves: one that
-// declares no such function, or declares it native, kills the watch, logged.
-void ResolvePendingNames();
+// [dev] A drill's view of the typo judgement: told once per class-scoped watch, on the game thread, in the judge task, after
+// the watch is marked dead or confirmed (dead false: the class declares the body). The drill sets it before registering and
+// clears it with null; a function pointer only, nothing it does changes the verdict. Any thread.
+using JudgeObserver = void (*)(const wchar_t* className, const wchar_t* name, int tag, bool dead);
+void DevSetJudgeObserver(JudgeObserver observer);
 
-// Retire a name watch given its row, tag and callbacks; false when none matches. Its slots stay keyed, so
-// the probe chain stays walkable and they still count against the table's capacity; one retired while its
-// name was pending is re-keyed disabled at the resolve, so watching it again re-enables its slot. Any
-// thread.
+// Retire a name watch given its row, tag and callbacks; false when none matches. Its keyed slot stays, so the
+// probe chain stays walkable and it still counts against the table's capacity, and watching it again
+// re-enables it. Any thread.
 bool UnwatchName(const facts::Function& row, int tag, PreFn pre, PostFn post);
 
-// Is that name watch LIVE -- registered AND its names resolved, so the gate really will intercept?
-// WatchName returns true the moment it registers, so a consumer that publishes its own readiness asks
-// this instead. Any thread.
+// Is that name watch LIVE: registered, enabled, and not judged dead? One hash lookup, no lock. Any thread.
 bool NameWatchLive(const facts::Function& row, int tag);
 
-// Has it SETTLED: live, or dead for good because its name resolved into a full table or its class
-// declares no such function (logged by the gate)? A consumer waiting on a watch asks this, so a dead watch
-// cannot hold it back for ever; NameWatchLive tells the two apart. Any thread.
-bool NameWatchSettled(const facts::Function& row, int tag);
-
-// How many registered name watches still wait for their FName. At 0 every name watch is settled:
-// live, or dead for good because its name resolved into a full table (the gate logs which). A
-// consumer re-counting its own watches can stop there. Any thread.
-int PendingNameCount();
 
 // Every enabled watch: an exact one by its function (name and class null), a name watch by its literals
 // (function null). For coop/dev/dependency_dump's equivalence record; game thread.
@@ -152,7 +144,8 @@ private:
 bool IsEnabled();
 
 // True once a watched body was met nested 256 deep on a thread: the gate logged, once, the body, its object's class and the
-// watch, before the stack ran out. For a drill; any thread.
+// watch, and from that depth it runs no watched body, so the loop unwinds before the stack runs out. For a drill; any
+// thread.
 bool NamedLoop();
 
 // [dev] The nesting at which the gate names a loop, 256 by default; the a1 drill's red arm raises it past reach, so the
@@ -201,6 +194,17 @@ void MarkScope(const Call& call, uintptr_t bits);
 // seam on the thread (a PRE, a post, a native hook) while the body runs; 0 before the body's scope is
 // built, after it ends, and for a body nobody marked.
 uintptr_t ScopeBits(void* function);
+
+// The OR of the scope marks of every body running on this thread's chain, 0 when none is marked: one word, the first
+// question of a seam that matters only while some marked body runs. A PRE reads the bodies above its own, which is
+// not yet built. Any thread reads its own chain.
+uintptr_t ChainBits();
+
+// The nesting depth (CurrentThreadCall's) of the innermost body running on `object` on this thread's chain whose scope
+// mark has a bit of `mask`, 0 when none; `bits`, when given, receives that body's whole mark. For a consumer whose
+// marked functions are shared by many objects, or which marks several functions of one object. Any thread reads its own
+// chain.
+int FindMarkedScope(void* object, uintptr_t mask, uintptr_t* bits);
 
 // The bit `owner` (any stable address the consumer owns) holds: the same bit on every call for one owner, a
 // new one for a new owner, at most 64 owners in a process. 0 past that, logged once: a consumer that gets 0

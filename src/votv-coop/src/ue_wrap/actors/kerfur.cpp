@@ -250,10 +250,19 @@ bool OccupiesCar(void* kerfur, void* car) {
 }
 
 std::vector<void*> AllKerfurs() {
-    std::vector<void*> classes, out;
-    object_index::ForEachClass([](void* c, void* cls, void* anyInstance) {
-        if (IsKerfurActor(anyInstance)) static_cast<std::vector<void*>*>(c)->push_back(cls);
-    }, &classes);
+    // The kerfur classes, walked for (~1.5 ms) again only when the class set moves.
+    static std::vector<void*> classes;
+    static uint64_t s_version = ~0ull;
+    if (const uint64_t v = object_index::ClassSetVersion(); v != s_version) {
+        classes.clear();
+        size_t unreadable = 0;
+        object_index::ForEachClass([](void* c, void* cls, void* anyInstance) {
+            if (IsKerfurActor(anyInstance)) static_cast<std::vector<void*>*>(c)->push_back(cls);
+        }, &classes, &unreadable);
+        // Kept only when whole: a class still loading, the kerfur's own or another, is met by the next call.
+        s_version = unreadable == 0 && ResolveKerfurClass() ? v : ~0ull;
+    }
+    std::vector<void*> out;
     for (void* cls : classes) {
         object_index::ForEachInstance(cls, [](void* c, void* obj, int32_t idx) {
             if (R::SlotFlags(idx) & (R::slot_flags::Dying | R::slot_flags::NotYetReadable)) return;

@@ -20,7 +20,7 @@
 #
 # THE PAK SHIPS. The base skins go INSIDE the mod package, which is why the zip is
 # assembled by hand rather than taken from a build output: the release carries the four
-# starter scientists (walter/sci/rvi_scientist/luther + preview tiles), staged in
+# starter scientists (walter/sci/rvi_scientist/luther), staged in
 # assets/paks/ and auto-included below when -Pak is not given. Those binaries are
 # TRACKED, so every checkout including a CI one has them and a release assembled on a
 # runner carries the skins. The
@@ -50,7 +50,10 @@ param(
     # passes this; the CI package step deliberately does not. (2026-09-01.)
     # -Release also requires MULTIVOID_RELEASE_KEY, signs the staged main.dll, and
     # verifies that signature in the written zip.
-    [switch]$Release
+    [switch]$Release,
+    # [fork] A Ghezra/Multivoid build's revision of its build number, 0 to 99 (see the version below). A hotfix that keeps
+    # the protocol (old and new zips play together) is revision 1, 2, ...; a new build number starts again at 0.
+    [ValidateRange(0, 99)][int]$Revision = 0
 )
 
 Set-StrictMode -Version Latest
@@ -63,6 +66,16 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $gameTarget = Get-GameTargetFromCMake -CMakePath (Join-Path $repoRoot $script:CMakeListsPath)
 $proto      = Get-ProtoFromWorktree  -RepoRoot $repoRoot
 $version    = ConvertTo-PackageVersion -GameTarget $gameTarget -Proto $proto
+# [fork] A Ghezra/Multivoid build (CMake's VOTVCOOP_BUILD_LINE "g") carries its revision in the patch field: build * 100 +
+# revision (bg455 is 0.9.45500, its first hotfix 0.9.45501, bg456 0.9.45600). Thunderstore takes only X.Y.Z whole
+# numbers and a new upload must be a higher version, so a hotfix that keeps the protocol needs room under the next build.
+# Upstream's builds (line "") and the changelog's older entries keep build as the patch.
+$cmakeLine = Get-Content -LiteralPath (Join-Path $repoRoot $script:CMakeListsPath) -Raw
+if ($cmakeLine -match 'set\(VOTVCOOP_BUILD_LINE "g"') {
+    $version = ($version -replace '\.\d+$', '') + '.' + ($proto * 100 + $Revision)
+} elseif ($Revision -ne 0) {
+    throw "-Revision is a fork build's (VOTVCOOP_BUILD_LINE g); this tree builds upstream's line"
+}
 Write-Host "identity: game=$gameTarget build=$proto -> version_number=$version"
 
 # --- Payload ---------------------------------------------------------------
@@ -120,11 +133,24 @@ $stage  = Join-Path $outAbs 'stage'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path (Join-Path $stage 'mod/dlls') -Force | Out-Null
 
-Set-Content -LiteralPath (Join-Path $stage 'manifest.json') `
-            -Value (New-PackageManifest -Version $version -GameTarget $gameTarget -Build $proto) `
-            -Encoding utf8 -NoNewline
+# UTF-8 with no byte-order mark: Thunderstore refuses a manifest or changelog that starts with one, and Windows
+# PowerShell 5.1's Set-Content -Encoding utf8 writes one (PowerShell 7's does not).
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText((Join-Path $stage 'manifest.json'),
+    (New-PackageManifest -Version $version -GameTarget $gameTarget -Build $proto), $utf8NoBom)
 Copy-Item $iconPath   (Join-Path $stage 'icon.png')
-Copy-Item $readmePath (Join-Path $stage 'README.md')
+# [fork] A Ghezra/Multivoid build (CMake's VOTVCOOP_BUILD_LINE "g") opens its README with README_fork_top.md: the
+# build is experimental, where its issues and support go, and how players and hosts move their keys over. Fork-only,
+# never offered upstream; an upstream build (line "") copies the store page as it is.
+$forkTop = Join-Path $PSScriptRoot 'README_fork_top.md'
+$cmakeText = Get-Content -LiteralPath (Join-Path $repoRoot $script:CMakeListsPath) -Raw
+if ($cmakeText -match 'set\(VOTVCOOP_BUILD_LINE "g"' -and (Test-Path -LiteralPath $forkTop)) {
+    $utf8 = New-Object System.Text.UTF8Encoding($false)   # read and written as UTF-8 under PowerShell 5.1 too, no BOM
+    $readmeText = [System.IO.File]::ReadAllText($forkTop, $utf8) + "`n" + [System.IO.File]::ReadAllText($readmePath, $utf8)
+    [System.IO.File]::WriteAllText((Join-Path $stage 'README.md'), $readmeText, $utf8)
+} else {
+    Copy-Item $readmePath (Join-Path $stage 'README.md')
+}
 # The store page's changelog tab: a changelog file at the zip root, built from the notes the release
 # pages carry -- this build's, then every build the ledger records as published, newest first, each
 # under the version_number the store shows for it. A build with no notes file is left out, so a CI zip
@@ -141,14 +167,35 @@ $logSections = @(foreach ($b in $logBuilds) {
     $notes = ((Get-Content -LiteralPath $notesFile -Raw) -replace "`r`n", "`n").Trim()
     "## $(ConvertTo-PackageVersion -GameTarget $b.Game -Proto $b.N)`n`n$notes`n"
 })
+# [fork] A Ghezra/Multivoid build's changelog is the fork's own releases alone, from notes_fork/bg<build>[-r<rev>].md,
+# newest first; upstream's ledger entries are not mixed in. From bg455 (the first fork upload to Thunderstore) the heading
+# carries the version the store shows: bg455 0.9.455, then build * 100 + revision.
+if ($cmakeLine -match 'set\(VOTVCOOP_BUILD_LINE "g"') {
+    $forkNotes = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'notes_fork') -Filter 'bg*.md' -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            if ($_.BaseName -match '^bg(\d+)(?:-r(\d+))?$') {
+                [pscustomobject]@{ File = $_.FullName; Build = [int]$Matches[1]; Rev = $(if ($Matches[2]) { [int]$Matches[2] } else { 0 }) }
+            }
+        } | Sort-Object Build, Rev -Descending)
+    if (-not @($forkNotes | Where-Object { $_.Build -eq $proto -and $_.Rev -eq $Revision }).Count) {
+        Write-Warning "no notes_fork/bg$proto$(if ($Revision) { "-r$Revision" }).md: this build's changelog entry is missing"
+    }
+    $major = ($version -split '\.')[0]
+    $minor = ($version -split '\.')[1]
+    $logSections = @(foreach ($n in $forkNotes) {
+        $notes = ([System.IO.File]::ReadAllText($n.File, $utf8NoBom) -replace "`r`n", "`n").Trim()
+        $name = "bg$($n.Build)$(if ($n.Rev) { " r$($n.Rev)" })"
+        $store = if ($n.Build -lt 455) { '' } elseif ($n.Build -eq 455 -and $n.Rev -eq 0) { " ($major.$minor.455)" } else { " ($major.$minor.$($n.Build * 100 + $n.Rev))" }
+        "## $name$store`n`n$notes`n"
+    })
+}
 if ($logSections.Count -gt 0) {
-    Set-Content -LiteralPath (Join-Path $stage 'CHANGELOG.md') -Value ($logSections -join "`n") -Encoding utf8 -NoNewline
+    [System.IO.File]::WriteAllText((Join-Path $stage 'CHANGELOG.md'), ($logSections -join "`n"), $utf8NoBom)
 }
 # LICENSE (bare MIT since 2026-08-30 -- the scope notes moved out so GitHub's
-# license detection reads it) + THIRD-PARTY-NOTICES.md (the statically-linked/
-# embedded components' verbatim license texts, the pak-assets carve-out, and
-# the FreeType/CC-BY credits the BINARY distribution owes) both ride in the
-# zip root. Fail CLOSED on either: a zip without them is a release that strips
+# license detection reads it) + THIRD-PARTY-NOTICES.md (the statically-linked
+# and ported components' verbatim license texts and the pak-assets carve-out)
+# both ride in the zip root. Fail CLOSED on either: a zip without them is a release that strips
 # the notices its own licenses require.
 foreach ($legal in 'LICENSE', 'THIRD-PARTY-NOTICES.md') {
     $legalPath = Join-Path $repoRoot $legal
@@ -177,7 +224,7 @@ Set-Content -LiteralPath (Join-Path $stage 'mod/enabled.txt') -Value 'true' -Enc
 
 # --- Pak route (pak\ -> shimloader\pak\<pkg>\ -> VFS LogicMods\<pkg>\) --
 # When -Pak is not given the default input is assets/paks/: the staged starter-model
-# paks plus their .png preview tiles, the F1 skin browser's sidecar convention.
+# paks (a skin's picture is shot in the game from the preview mannequin, so no tile ships).
 # assets/paks is TRACKED. Keeping it untracked was public-repo caution about
 # game-derived meshes, and it hid them from the repository and from nobody else,
 # since the same bytes already ship in every release archive; the cost was the
@@ -188,7 +235,7 @@ Set-Content -LiteralPath (Join-Path $stage 'mod/enabled.txt') -Value 'true' -Enc
 if ($Pak.Count -eq 0) {
     $pakDir = if ($PakDir) { $PakDir } else { Join-Path $repoRoot 'assets/paks' }
     if (Test-Path -LiteralPath $pakDir) {
-        $Pak = @(Get-ChildItem $pakDir -File | Where-Object { $_.Extension -in '.pak', '.png' } |
+        $Pak = @(Get-ChildItem $pakDir -File | Where-Object { $_.Extension -eq '.pak' } |
                  ForEach-Object { $_.FullName })
     }
 }
@@ -228,7 +275,20 @@ if ($Pak.Count -gt 0) {
 $zipName = Get-PackageZipName -Version $version
 $zipPath = Join-Path $outAbs $zipName
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal
+# Entry names with forward slashes, as the zip format specifies: Windows PowerShell 5.1's Compress-Archive writes
+# backslashes (mod\dlls\main.dll), which unzip tools and mod managers may read as one file name; PowerShell 7's does not.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$stageRoot = (Resolve-Path -LiteralPath $stage).Path.TrimEnd('\', '/')
+$zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    Get-ChildItem -LiteralPath $stageRoot -Recurse -File | ForEach-Object {
+        $entry = $_.FullName.Substring($stageRoot.Length + 1).Replace('\', '/')
+        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $entry,
+            [System.IO.Compression.CompressionLevel]::Optimal)
+    }
+} finally {
+    $zip.Dispose()
+}
 
 # --- Verify the WRITTEN zip, not the staged tree ---------------------------
 # The payload sha is handed in so the check is EXACT: a presence-by-name gate cannot

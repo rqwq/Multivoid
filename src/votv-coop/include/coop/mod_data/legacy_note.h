@@ -1,16 +1,18 @@
-// coop/mod_data/legacy_note.h -- the mod's own data folder, as seen from the exe folder it left:
-// the one notice for a file an older build kept beside the executable, and the one warning for a
-// session with no data folder.
+// coop/mod_data/legacy_note.h -- the mod's own data folder, as seen from the places an older build kept
+// files in: the notice for a file beside the executable, the one for a folder in the game's SaveGames,
+// and the one warning for a session with no data folder.
 //
-// The mod's data (the ini, the server profile, the player profiles, the seen list, the thanks
+// The mod's data (the ini, the server folders, the player profiles, the seen list, the thanks
 // cache, the identity key) lives in ue_wrap::paths::ModDataDir(). A file of the same name beside
-// the exe is read by nothing now and is the player's: this module reads, moves and deletes none of
-// it, and says once per name that it is being ignored and where the data lives instead. It goes,
-// with its callers and ue_wrap::paths::ExistsBesideExe, two releases after the move ships.
+// the exe, and a `multivoid` folder in SaveGames, are read by nothing and are the player's: this module
+// reads, moves and deletes none of them, and says once that each is ignored and where the data lives
+// instead. It goes, with its callers and ue_wrap::paths::ExistsBesideExe, two releases after the move
+// ships.
 
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace coop::legacy_note {
 
@@ -34,6 +36,11 @@ enum class LegacyFile : uint8_t {
 // A name already noted costs no stat; one that is absent is asked again. An entry holds at most
 // two names (the identity key and the per-account key). Any thread.
 void Once(LegacyFile file, const wchar_t* name);
+
+// Logs, WARN, when a `multivoid` folder stands in the game's SaveGames: it is not read, and the player
+// copies what he wants into the data folder. `savesDir` ends with a separator; empty logs nothing.
+// Called once per start. Any thread.
+void NoteSavesFolder(const std::wstring& savesDir);
 
 // Logs once, WARN, when ue_wrap::paths::ModDataDir() is empty: the session runs on defaults and
 // saves nothing of the mod's. Silent otherwise. Any thread.

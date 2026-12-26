@@ -21,8 +21,10 @@
 #include "coop/element/registry.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
+#include "coop/voice/jam.h"   // the radios' jam follows the count this watch sees change
 #include "coop/world/event_fire_sync.h"
 #include "coop/world/host_event_presence.h"
+#include "coop/world/shared_scare_sync.h"  // the noisers shared: a joiner gets mirrors, not the row
 
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
@@ -55,8 +57,7 @@ std::atomic<coop::net::Session*> g_session{nullptr};
 // ---- the host's watch on setEvent (game thread) ----------------------------------------------
 constexpr int kTagEventActive = 0x45564143;  // 'EVAC'
 UE_FACT_FN(kRowSetEvent, "event_active_sync", nullptr, L"setEvent", AnyClass);
-bool g_watchInstalled = false;
-bool g_watchLive = false;
+bool g_watchTried = false;
 void* g_setEventFn = nullptr;      // lib_C::setEvent, resolved from its class on first need
 int32_t g_offActive = -1;          // isEventActive
 int32_t g_offContext = -1;         // __WorldContext, the sender
@@ -209,6 +210,7 @@ void OnSetEventPost(const sg::Call& call) {
     auto* s = g_session.load(std::memory_order_acquire);
     if (!s || s->role() != coop::net::Role::Host) return;  // the begin time is the host's own, whatever the peer count
     if (!ResolveSetEvent() || call.function != g_setEventFn) return;
+    coop::voice::jam::OnCountEdge();   // the game's count after its own clamp, before any early return below
     void* sender = *reinterpret_cast<void* const*>(call.locals + g_offContext);
     if (!sender || !R::IsLive(sender)) return;
     const bool active = call.locals[g_offActive] != 0;
@@ -237,17 +239,13 @@ void OnSetEventPost(const sg::Call& call) {
 
 void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
-    // Called every pump tick by the install fanout, which is also the retry until the gate has
-    // resolved the watch's name.
-    if (!g_watchInstalled)
-        g_watchInstalled = sg::WatchName(kRowSetEvent, kTagEventActive, nullptr, &OnSetEventPost);
-    if (g_watchInstalled && !g_watchLive) {
-        sg::ResolvePendingNames();
-        if (sg::NameWatchLive(kRowSetEvent, kTagEventActive)) {
-            g_watchLive = true;
-            UE_LOGI("event_active: every event's begin and end is seen at lib_C::setEvent (a script-gate watch)");
-        }
-    }
+    // Called every pump tick by the install fanout: one attempt, a refusal is final for this game build.
+    if (g_watchTried) return;
+    g_watchTried = true;
+    if (sg::WatchName(kRowSetEvent, kTagEventActive, nullptr, &OnSetEventPost))
+        UE_LOGI("event_active: the watch on lib_C::setEvent is registered -- every event's begin and end is seen");
+    else
+        UE_LOGE("event_active: the watch on lib_C::setEvent was refused -- an event's begin and end are not seen");
 }
 
 void SendJoinSnapshotForSlot(int slot) {
@@ -286,7 +284,8 @@ void SendJoinSnapshotForSlot(int slot) {
             bool again = false;
             for (const char* r : rowsSent) again |= (std::strcmp(r, row) == 0);
             if (again) continue;
-            if (AlienJoinOff() && std::strcmp(row, "alienSounds") == 0) continue;
+            // A joiner gets the host's noisers as mirrors when they are shared; else its own, by the row.
+            if ((AlienJoinOff() || coop::shared_scare_sync::Active()) && std::strcmp(row, "alienSounds") == 0) continue;
             rowsSent.push_back(row);
         }
         // A creature with no row has no replay to ship: its count rides CreatureEventActive, or stays each

@@ -2,16 +2,17 @@
 
 #include "coop/creatures/kerfur_camera.h"
 
-#include "coop/config/dev_refuse.h"
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/net/session.h"
 
 #include "ue_wrap/actors/kerfur.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/script_gate.h"
+#include "ue_wrap/facts/function_row.h"
 #include "ue_wrap/world/world_singleton.h"
-
-#include <windows.h>
 
 #include <cstdint>
 #include <unordered_map>
@@ -21,10 +22,17 @@ namespace coop::kerfur_camera {
 namespace {
 
 namespace R = ue_wrap::reflection;
+namespace sg = ue_wrap::script_gate;
 
-constexpr uint64_t kCheckMs = 2000;
+// The two writers of the gamemode's `cams` (every camera kind is a prop_camera_bad_C): saveInit adds a camera, or sets it
+// at its saved index over whatever stood there; ReceiveDestroyed removes it. After either, the list is read once.
+UE_FACT_FN(kRowSaveInit, "kerfur_camera", L"prop_camera_bad_C", L"saveInit", Declared);
+UE_FACT_FN(kRowDestroyed, "kerfur_camera", L"prop_camera_bad_C", L"ReceiveDestroyed", Declared);
+constexpr int kTag = 0x4B43414D;   // 'KCAM'
+bool g_watched = false;
+bool g_dirty = false;      // CLIENT: the list was written since its last read
+int g_ownPutBack = 0;      // inside this lane's own saveInit: not a write to answer
 constexpr int32_t kMaxCams = 256;   // a list longer than this is unreadable garbage
-uint64_t g_nextAt = 0;
 std::unordered_set<void*> g_said;   // cameras whose put-back was said once
 // The put-backs of each camera: a saveInit that does not list it was run every 2 s for good. Past kMaxPutBacks it is
 // left off the list, said once. A camera gone is dropped from the count.
@@ -49,12 +57,22 @@ bool Listed(const Arr* cams, void* cam) {
     return false;
 }
 
+void OnCamsWrittenPost(const sg::Call& c) {
+    if (c.tag == kTag && !g_ownPutBack) g_dirty = true;
+}
+
 }  // namespace
 
+void Install() {
+    if (g_watched) return;
+    g_watched = sg::WatchName(kRowSaveInit, kTag, nullptr, &OnCamsWrittenPost) &&
+                sg::WatchName(kRowDestroyed, kTag, nullptr, &OnCamsWrittenPost);
+    if (!g_watched) UE_LOGE("kerfur_camera: the gate took no watch on a camera's saveInit or ReceiveDestroyed");
+}
+
 void Tick(coop::net::Session& session) {
-    if (!session.running() || session.role() != coop::net::Role::Client) return;
-    if (::GetTickCount64() < g_nextAt) return;
-    g_nextAt = ::GetTickCount64() + kCheckMs;
+    if (!session.running() || session.role() != coop::net::Role::Client || !g_dirty) return;
+    g_dirty = false;
     void* const gm = ue_wrap::world_singleton::Gamemode();
     const int32_t camsOff = gm ? R::FindPropertyOffset(R::ClassOf(gm), L"cams") : -1;
     if (camsOff < 0) return;
@@ -65,7 +83,7 @@ void Tick(coop::net::Session& session) {
     for (void* k : ue_wrap::kerfur::AllKerfurs()) {
         void* const cam = CameraOf(k);
         // [dev] the red arm: every camera read as off the list, and its saveInit not run, as one the game never lists.
-        static const bool s_arm = coop::dev_refuse::Armed("kcam");
+        static const bool s_arm = coop::config::ResolveFlag(coop::config_registry::rows::kerfur_camera_putback_off);
         if (!cam) continue;
         if (Listed(cams, cam) && !s_arm) {
             g_putBacks.erase(cam);   // listed: a later fall off the list starts over
@@ -85,7 +103,10 @@ void Tick(coop::net::Session& session) {
         *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(cam) + idxOff) = -1;
         ue_wrap::ParamFrame f(fn);
         static unsigned s_refused = 0;
-        const bool ran = !coop::dev_refuse::Refuse("kcam", s_refused) && f.valid() && ue_wrap::Call(cam, f);
+        if (s_arm) UE_LOGI("[REFUSE] kcam refused (#%u)", ++s_refused);
+        ++g_ownPutBack;
+        const bool ran = !s_arm && f.valid() && ue_wrap::Call(cam, f);
+        --g_ownPutBack;
         if (g_said.insert(cam).second)
             UE_LOGI("kerfur_camera: an Omega's camera was off the laptop's list -- put back (ran=%d, listed=%d)", ran ? 1 : 0,
                     Listed(cams, cam) ? 1 : 0);

@@ -12,7 +12,6 @@
 #include "coop/object_content/content_dev.h"
 #include "coop/object_content/formats/png.h"
 #include "coop/object_content/formats/png_decode.h"
-#include "coop/object_content/kinds/custom_picture.h"
 #include "coop/object_content/kinds/paper_drawable.h"
 #include "coop/object_content/kinds/whiteboard.h"
 #include "coop/object_content/kinds/window_grime.h"
@@ -20,6 +19,7 @@
 
 #include "miniz.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -33,7 +33,6 @@ using Bytes = std::vector<uint8_t>;
 using detail::BoardKey;
 namespace S = detail::state;
 namespace J = detail::join;
-namespace Bg = detail::budget;
 
 struct Checker {
     int pass = 0;
@@ -143,6 +142,24 @@ Bytes Zlib(const Bytes& raw) {
     Bytes out(n);
     if (mz_compress2(out.data(), &n, raw.data(), static_cast<mz_ulong>(raw.size()), 6) != MZ_OK) return {};
     out.resize(n);
+    return out;
+}
+
+// `raw` as one zlib stream flushed after every `row` bytes; empty if the compressor fails.
+Bytes ZlibByRows(const Bytes& raw, size_t row) {
+    mz_stream z{};
+    if (mz_deflateInit(&z, 6) != MZ_OK) return {};
+    Bytes out(raw.size() * 2 + raw.size() / row * 32);  // a flush costs its block's header and an empty block
+    z.next_out = out.data();
+    z.avail_out = static_cast<unsigned>(out.size());
+    int status = MZ_OK;
+    for (size_t at = 0; at < raw.size() && status == MZ_OK; at += row) {
+        z.next_in = raw.data() + at;
+        z.avail_in = static_cast<unsigned>(std::min(row, raw.size() - at));
+        status = mz_deflate(&z, at + row < raw.size() ? MZ_SYNC_FLUSH : MZ_FINISH);
+    }
+    out.resize(status == MZ_STREAM_END ? z.total_out : 0);
+    mz_deflateEnd(&z);
     return out;
 }
 
@@ -267,6 +284,26 @@ void TestPngDecode(Checker& check) {
           "a chunk other than IDAT is refused");
     check(decode(Bytes(64, 0x41)) == R::Signature, "bytes that are not a PNG are refused");
     check(D::Decode(nullptr, 0, got) == R::Signature && got.rgba.empty(), "no bytes are refused and leave nothing");
+
+    // Blocks that write nothing, put after the zlib header where the stream stands on a byte: the stream still ends right.
+    Bytes empties(stream.begin(), stream.begin() + 2);
+    for (int i = 0; i < 8192; ++i) empties.insert(empties.end(), {0x00, 0x00, 0x00, 0xFF, 0xFF});
+    empties.insert(empties.end(), stream.begin() + 2, stream.end());
+    check(decode(PngOfStream(5, 5, empties)) == R::Zlib, "a stream of many empty blocks is refused");
+    // The honest stream with the most blocks for its bytes: one pixel wide, the compressor flushed after every row.
+    constexpr uint32_t kWide = 1, kTall = 1024;
+    Bytes tall(kWide * kTall * 4, 0xFF);
+    for (size_t i = 0; i < tall.size(); i += 4) tall[i] = static_cast<uint8_t>(i / 4 * 7);
+    const Bytes tallRows = FilterRows(tall, kWide, kTall, std::vector<uint8_t>(kTall, 0));
+    const Bytes byRows = PngOfStream(kWide, kTall, ZlibByRows(tallRows, 1 + kWide * 4));
+    check(D::Decode(byRows.data(), byRows.size(), got) == R::None && got.rgba == tall,
+          "a picture whose stream is flushed after every row opens");
+    // More blocks than a stream may begin before it has written anything: each has written what pays for it.
+    const Bytes wide(64 * 1024 * 4, 0xFF);
+    const Bytes wideRows = FilterRows(wide, 64, 1024, std::vector<uint8_t>(1024, 0));
+    const Bytes byPieces = PngOfStream(64, 1024, ZlibByRows(wideRows, 120));
+    check(D::Decode(byPieces.data(), byPieces.size(), got) == R::None && got.rgba == wide,
+          "a picture whose stream is flushed after every 120 bytes opens");
 }
 
 // The host's encode and the client's decode meet: what the worker makes passes the walk and decodes to the pixels it was given.
@@ -510,20 +547,6 @@ void TestStrikeCounts(Checker& check) {
     K::ForgetStrikeCounts();
 }
 
-void TestBudgetFractions(Checker& check) {
-    constexpr int64_t kLink = 6 * 1024 * 1024;
-    check(Bg::CapBps(kLink, false) == kLink / 2, "the lane's cap is half the delivery while no Save streams");
-    check(Bg::CapBps(kLink, true) == kLink / 6, "the lane's cap is a sixth of the delivery while a joiner's Save streams");
-    check(Bg::FloorBps(false) == 256 * 1024 && Bg::FloorBps(true) == 256 * 1024 / 6,
-          "the floor is the thin link while idle and a sixth of it while a Save streams (the 1.2x promise holds at the floor)");
-    check(Bg::CapBps(0, true) == 0 && Bg::CapBps(0, false) == 0, "no measured delivery is no cap, either way");
-    // The joiner's promise: a Save that keeps the rest of the link takes at most 1.2 times as long (link / rest <= 1.2).
-    const int64_t kept = kLink - Bg::CapBps(kLink, true);
-    check(kLink * 10 <= kept * 12, "a sixth leaves the Save at most 20% slower");
-    const int64_t keptHalf = kLink - Bg::CapBps(kLink, false);
-    check(kLink * 10 > keptHalf * 12, "the idle half alone would break the 20% rule: the fraction narrows for the Save");
-}
-
 // A paper's facts are a constant, so a hostile picture is held to 210 x 128 whatever key it names (the walk is the kind's format).
 void TestPaperFacts(Checker& check) {
     const ObjectFacts facts = paper_drawable::ConstantFacts();
@@ -554,8 +577,7 @@ bool RunSelftestBody() {
     paper_drawable::SelfTest([&check](bool ok, const char* what) { check(ok, what); });
     window_grime::SelfTest([&check](bool ok, const char* what) { check(ok, what); });
     TestPaperFacts(check);
-    custom_picture::SelfTest([&check](bool ok, const char* what) { check(ok, what); });
-    TestBudgetFractions(check);
+    coop::content_budget::SelfTest([&check](bool ok, const char* what) { check(ok, what); });
     if (check.pass == check.total) {
         UE_LOGI("object_content selftest: ALL PASS (%d checks)", check.total);
         return true;

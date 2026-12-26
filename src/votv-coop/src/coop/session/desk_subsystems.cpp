@@ -50,7 +50,6 @@ void Tick() {
     { PP::Scope _s{PP::Bucket::Interactable}; coop::desk_ping_sync::Tick(); }  // the ping lane's watches until live
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:desk_sim"}; coop::desk_sim_sync::Tick(); }  // download-SIM -- host streams outputs (10Hz) / client interpolates + WriteSimOutputs
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:dish"}; coop::dish_sync::Tick(); }  // host pose sweep (4Hz) / client apply + park latch / calib diff-poll (1Hz)
-    { PP::Scope _s{PP::Bucket::Interactable}; coop::download_arm_sync::Tick(); }  // the desk watches' name resolve
     { PP::Scope _s{PP::Bucket::Interactable}; coop::dish_hashcode_sync::Tick(); }  // host: the marked codes, a joiner's owed set / client: rows waiting for their dish
     { PP::Scope _s{PP::Bucket::Interactable}; coop::sat_console_sync::Tick(); }  // owed blobs, the consoles' lines and flags, the console shown here, and a terminal whose world is gone
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:reel"}; coop::tape_caddy_sync::Tick(); }  // 4Hz slot sentinel poll (both peers) + host 1Hz corrector / client exact-snap apply
@@ -63,14 +62,14 @@ void Tick() {
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:drive_rack"}; coop::drive_rack_sync::Tick(); }  // rack barrier drain + 1 Hz sweep
 }
 
-void OnDisconnect() {
+void OnDisconnect(DisconnectEdge edge) {
     coop::desk_cursor_sync::OnDisconnect();
     coop::desk_ping_sync::OnDisconnect();
     coop::desk_sim_sync::OnDisconnect();
     coop::dish_sync::OnDisconnect();  // wire-residue sweep + the disher's restore (the suppression loan)
     coop::download_arm_sync::OnDisconnect();
     coop::dish_hashcode_sync::OnDisconnect();
-    coop::sat_console_sync::OnDisconnect();  // the terminals it keeps, and a busy flag mirrored here
+    coop::sat_console_sync::OnDisconnect(edge);  // the terminals it keeps and a busy flag mirrored here, the session's end alone
     coop::tape_caddy_sync::OnDisconnect();  // poll baselines + IsRecent stamps + the singleton cache (no suppression -- nothing to restore)
     coop::daily_task_sync::OnDisconnect();  // change-hash baseline
     coop::desk_input_sync::OnDisconnect();

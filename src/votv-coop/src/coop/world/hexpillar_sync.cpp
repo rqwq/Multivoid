@@ -8,7 +8,11 @@
 
 #include "coop/world/hexpillar_sync.h"
 
+#include "coop/element/intent_authority.h"
+#include "coop/net/intent_bucket.h"
+#include "coop/net/net_clock.h"
 #include "coop/net/protocol.h"
+#include "coop/net/refusal_tally.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
@@ -38,6 +42,10 @@ namespace coop::hexpillar_sync {
 namespace {
 
 namespace N  = coop::net;
+// HOST: a sender's digs at a shovel's pace.
+constexpr N::IntentBudget kBudget{2.0f, 1.0f};
+N::IntentBucket g_bucket[N::kMaxPeers];
+N::RefusalTally g_refusals{"hexpillar_sync"};
 namespace R  = ue_wrap::reflection;
 namespace sg = ue_wrap::script_gate;
 namespace E  = ue_wrap::engine;
@@ -46,12 +54,15 @@ namespace WA = coop::world_actor_sync;
 UE_FACT_FN(kRowDigUp, "hexpillar_sync", L"prop_hexpillar_C", L"digUp", Declared);
 UE_FACT_FN(kRowExploded, "hexpillar_sync", L"hexpillar_C", L"exploded", Declared);
 UE_FACT_FN(kRowReachedByExplosion, "hexpillar_sync", L"hexpillar_C", L"reachedByExplosion", Declared);
+// A pillar draws its rise `a` in its upd (its tick's, its BeginPlay's and its loadData's): the host sends from there.
+UE_FACT_FN(kRowUpd, "hexpillar_sync", L"hexpillar_C", L"upd", Declared);
+constexpr int kTagUpd = 0x48455855;   // 'HEXU' 
 
 constexpr const wchar_t* kStoneClass = L"prop_hexpillar_C";
 constexpr int kTagDig = 0x48504447;     // 'HPDG'
 constexpr int kTagBlast = 0x48504258;   // 'HPBX'
 constexpr int kCap = 1024;              // pillars a client matches a cue's place against
-constexpr uint64_t kPassMs = 500;
+constexpr uint64_t kPassMs = 500;   // a joiner's batches, and a client's wait for a mirror: each only while one is queued
 constexpr int kSendsPerPass = 48;
 constexpr uint64_t kPendingMs = 30000;  // CLIENT: a rise whose mirror has not come yet waits this long
 constexpr float kRiseStep = 0.02f;
@@ -145,15 +156,28 @@ sg::Verdict OnBlastPre(const sg::Call& call) {
                                                                                    : sg::Verdict::Run;
 }
 
+// HOST: a standing pillar's upd drew its `a`: sent when it moved a step, or reached full height.
+void OnUpdPost(const sg::Call& c) {
+    N::Session* const s = Session();
+    if (c.tag != kTagUpd || !s || !s->connected() || s->role() != N::Role::Host || !c.object) return;
+    const auto it = g_sentRise.find(c.object);
+    if (it == g_sentRise.end() || it->second >= 1.f) return;
+    float a = 0.f;
+    if (ReadRise(c.object, a) &&
+        (std::isnan(it->second) || std::fabs(a - it->second) >= kRiseStep || (a >= 1.f && it->second < 1.f)) &&
+        SendPillar(*s, c.object, a, -1))
+        it->second = a;
+}
+
 void Watch() {
     if (g_watched) return;
     bool all = sg::WatchName(kRowDigUp, kTagDig, &OnDigPre, nullptr);
     all = sg::WatchName(kRowExploded, kTagBlast, &OnBlastPre, nullptr) && all;
     all = sg::WatchName(kRowReachedByExplosion, kTagBlast, &OnBlastPre, nullptr) && all;
-    if (all) {
-        g_watched = true;
-        UE_LOGI("hexpillar: the stone's dig and a pillar's explosion reach are watched");
-    }
+    all = sg::WatchName(kRowUpd, kTagUpd, nullptr, &OnUpdPost) && all;
+    g_watched = all;
+    if (all) UE_LOGI("hexpillar: the stone's dig, a pillar's rise and its explosion reach are watched");
+    else UE_LOGE("hexpillar: the gate took no watch on the stone's dig, a pillar's rise or its explosion reach");
 }
 
 // HOST: the pillars the birth hub announces (the save's at its seed, every later one at its birth) are enrolled once.
@@ -162,33 +186,20 @@ void HostTakeBirths() {
     coop::ambient_births::Drain(coop::ambient_births::Bit(coop::ambient_births::Class::Pillar), g_births);
     int enrolled = 0;
     for (const auto& e : g_births) {
-        if (e.kind != coop::ambient_births::Kind::Birth || !R::IsLiveByIndex(e.obj, e.index)) continue;
-        if (WA::HostEnrollExSpawn(e.obj) != 0) ++enrolled;
-        g_sentRise.emplace(e.obj, std::nanf(""));   // not sent yet (a new pillar's `a` starts below 0)
+        if (e.kind != coop::ambient_births::Kind::Birth) {
+            g_sentRise.erase(e.obj);   // a pillar that ended is forgotten: its address may come back as another's
+            continue;
+        }
+        if (!R::IsLiveByIndex(e.obj, e.index)) continue;
+        if (WA::HostEnroll(e.obj) != 0) ++enrolled;
+        g_sentRise[e.obj] = std::nanf("");   // not sent yet (a new pillar's `a` starts below 0)
     }
     if (enrolled) UE_LOGI("hexpillar: %d pillar(s) born and enrolled as the host's (%zu standing)", enrolled, g_sentRise.size());
 }
 
-// HOST: a pillar still rising is sent as its `a` moves; one at full height is done.
+// HOST: a joiner's pillars, in batches (a rise is sent from its own upd, OnUpdPost).
 void HostPass(N::Session& s) {
     int sends = 0;
-    for (auto it = g_sentRise.begin(); it != g_sentRise.end();) {
-        void* const p = it->first;
-        if (!R::IsLive(p)) {
-            it = g_sentRise.erase(it);
-            continue;
-        }
-        float a = 0.f;
-        const bool done = it->second >= 1.f;
-        if (!done && sends < kSendsPerPass && ReadRise(p, a) &&
-            (std::isnan(it->second) || std::fabs(a - it->second) >= kRiseStep || (a >= 1.f && it->second < 1.f)) &&
-            SendPillar(s, p, a, -1)) {
-            it->second = a;
-            ++sends;
-        }
-        ++it;
-    }
-    // A joiner's pillars, in batches after the rises.
     for (int slot = 1; slot < N::kMaxPeers && sends < kSendsPerPass; ++slot) {
         auto& q = g_join[slot];
         while (!q.empty() && sends < kSendsPerPass) {
@@ -202,12 +213,11 @@ void HostPass(N::Session& s) {
 
 // CLIENT: its own pillars (a save's, or one born before a refusal) end at their birth; the host's mirrors stand.
 void ClientTakeBirths() {
-    if (WA::IsMaterializingMirror()) return;
     g_births.clear();
     coop::ambient_births::Drain(coop::ambient_births::Bit(coop::ambient_births::Class::Pillar), g_births);
     for (const auto& e : g_births) {
         if (e.kind != coop::ambient_births::Kind::Birth || !R::IsLiveByIndex(e.obj, e.index) ||
-            WA::IsMirroredActor(e.obj))
+            e.obj == WA::MaterializingActor() || WA::IsMirroredActor(e.obj))
             continue;
         if (E::DestroyActor(e.obj) && (++g_ended == 1 || (g_ended & (g_ended - 1)) == 0))
             UE_LOGI("hexpillar: this client's own pillar ended at its birth -- the host's cross (%d so far)", g_ended);
@@ -250,20 +260,26 @@ void ClientPending(uint64_t now) {
 
 }  // namespace
 
-void Install(N::Session* session) { g_session.store(session, std::memory_order_release); }
+void Install(N::Session* session) {
+    g_session.store(session, std::memory_order_release);
+    Watch();
+}
 
 void Tick() {
+    g_refusals.Flush(N::RefusalTally::Clock::now());
     N::Session* const s = Session();
     if (!s || !s->running()) return;
-    Watch();
     const bool host = s->role() == N::Role::Host;
     if (host) HostTakeBirths();
     else ClientTakeBirths();
+    bool joinQueued = false;
+    for (int slot = 1; host && slot < N::kMaxPeers && !joinQueued; ++slot) joinQueued = !g_join[slot].empty();
+    if (host ? !joinQueued : g_pending.empty()) return;
     const uint64_t now = ::GetTickCount64();
     if (now < g_nextPass || !s->connected()) return;
     g_nextPass = now + kPassMs;
     if (host) HostPass(*s);
-    else if (!g_pending.empty()) ClientPending(now);
+    else ClientPending(now);
 }
 
 void SendJoin(int slot) {
@@ -302,11 +318,14 @@ void OnDigAsk(uint8_t slot, float x, float y, float z) {
     coop::RemotePlayer* const rp = coop::players::Registry::Get().Puppet(slot);
     void* const body = rp ? rp->actor() : nullptr;
     ue_wrap::FVector bodyAt{};
-    if (!body || !E::TryGetActorLocation(body, bodyAt) || Dist2(bodyAt, at) > kDigReachCm * kDigReachCm) {
-        UE_LOGW("hexpillar: slot %u's dig at (%.0f,%.0f,%.0f) refused: its body is not within %.0f m", slot, x, y, z,
-                kDigReachCm / 100.f);
-        return;
-    }
+    const auto tnow = N::RefusalTally::Clock::now();
+    N::Session* const sess = g_session.load(std::memory_order_acquire);
+    if (!sess || slot < 1 || slot >= N::kMaxPeers) return;
+    if (!body || !E::TryGetActorLocation(body, bodyAt) || coop::players::Registry::Get().LifeOf(slot) == coop::players::PuppetLife::Dead)
+        return g_refusals.Note(slot, "the sender has no living body", tnow);
+    if (!coop::element::IntentTarget::ForClientIntent(*sess, slot, kDigReachCm).AuthorizeSegment(at, at))
+        return g_refusals.Note(slot, "its body is not within reach of the dig", tnow);
+    if (!g_bucket[slot].Take(kBudget, N::NowMs())) return g_refusals.Note(slot, "past the slot's budget", tnow);
     void* stones[16];
     const int n = ue_wrap::world_instances::Find(kStoneClass, stones, 16);
     void* best = nullptr;
@@ -321,8 +340,7 @@ void OnDigAsk(uint8_t slot, float x, float y, float z) {
         }
     }
     if (!best) {
-        UE_LOGW("hexpillar: slot %u's dig at (%.0f,%.0f,%.0f) refused: no stone here within %.0f m", slot, x, y, z,
-                kStoneNearCm / 100.f);
+        g_refusals.Note(slot, "no stone there", tnow);
         return;
     }
     ue_wrap::ParamFrame pf(R::FindDispatchFunction(R::ClassOf(best), L"digUp", nullptr));
@@ -331,6 +349,8 @@ void OnDigAsk(uint8_t slot, float x, float y, float z) {
 }
 
 void OnDisconnect() {
+    for (N::IntentBucket& b : g_bucket) b.Reset();
+    g_refusals.Clear();
     g_nextPass = 0;
     g_sentRise.clear();
     for (auto& q : g_join) q.clear();

@@ -31,6 +31,10 @@ inline constexpr const char* kPutNotMeasuredLine = "ci-put host notmeasured";   
 inline constexpr const wchar_t* kBoxPath  = L"/Game/objects/prop_container_gembox.prop_container_gembox_C";
 inline constexpr const wchar_t* kBoxClass = L"prop_container_gembox_C";
 
+// The zip drive putzip puts (putrecord with a disc that holds more read-writes than a plain floppy's class default).
+inline constexpr const wchar_t* kZipPath  = L"/Game/objects/prop_floppyDisc_Wh.prop_floppyDisc_Wh_C";
+inline constexpr const wchar_t* kZipClass = L"prop_floppyDisc_Wh_C";
+
 // The arms in which no put may be asked: puthidden (the game only clears the hover) and putnested (the seat refuses).
 inline bool PutIsNoPutArm(Arm a) { return a == Arm::PutHidden || a == Arm::PutNested; }
 
@@ -53,7 +57,10 @@ inline int PutHostDelta(Arm a) {
     case Arm::PutFood:
     case Arm::PutEmpty:
     case Arm::PutReserved:
-    case Arm::PutDeadline: return 1;
+    case Arm::PutDeadline:
+    case Arm::PutShift:
+    case Arm::PutList:
+    case Arm::PutZip:      return 1;
     case Arm::PutJoin:     return 3;
     default:               return 0;
     }
@@ -75,9 +82,13 @@ int PutStrayCount(const wchar_t* cls, void* target, void* skip = nullptr);
 // The own inventory's last record of the arm's item class selected on the open screen with the hover cleared, as the
 // hotbar key's put reads it; false, with `why` filled, when the screen does not read as a put of it. Both halves use it.
 bool PutSelectOwnItem(void* ui, int32_t& sel, char* why, size_t whyLen);
+// Moves the open screen's selection from the item it holds to the arm's other item of the same class (putshift, under the
+// parked replay). False, with `why` filled, when the screen does not read as a put or no second item is held.
+bool PutMoveSelection(void* ui, int32_t& from, int32_t& to, char* why, size_t whyLen);
 
 // The host's half: its steps, and its state back to the start.
 void PutHostReset();
+void PutInvalid(const char* fmt, ...);   // the arm measured nothing: the rig's INVALID line, then the drill's end
 
 // The reds of the put arms (container_intent_drill_put2.cpp): each dev row is read once and its knob set on the peer it
 // breaks, every tick (a session's end puts the knobs back). Inert when no row is on.
@@ -131,6 +142,27 @@ const char* Put2DonePrefix();           // and the line it ends with
 void Put2OnMirrors();                   // the fixture's mirrors are here: a putjoin joiner says what its seed showed
 int  PutNotReadyMode();                 // container_act_insert_notready, as the row says
 void PutKnobRelease();                  // the drill has put insert_notready back to 0: the knob is not armed again
+
+// ---- putzip's own terms (container_intent_drill_put_zip.cpp), the host's ---------------------------------------------
+
+// The read-writes the spawned zip drive is born with; false, with INVALID said, when they do not read or are not above the
+// plain floppy's class default (then the bound could not be told apart and nothing would be measured).
+bool PutZipNoteBorn(void* item);
+void PutZipRefused();             // the client's put was not granted: the FAIL, naming the host's refusal
+bool PutZipJudge(void* target);   // the target holds the drive's record with its read-writes; false: the FAIL was said
+void PutZipPass();                // the arm's PASS on the rig's verdict line
+void PutZipReset();
+
+// ---- putlist's own terms (container_intent_drill_put_list.cpp) --------------------------------------------------------
+
+// The client, under the parked replay: the plain drive ahead of the asked zip drive is taken out of its inventory, so
+// the asked record sits one index lower; false, with `why` filled, when that did not happen.
+bool PutListDrop(char* why, size_t whyLen);
+bool PutListClientJudge(const PutSettle& s);   // its verdict at the settle; always true
+bool PutListNoteAsked(void* item);             // the host: the asked drive's key; false with INVALID said
+void PutListRefused();                         // the host: the client's arm failed
+bool PutListHostJudge(void* target);           // the host: the target holds exactly the asked record
+void PutListReset();
 
 // ---- the host's putjoin (container_intent_drill_put_join.cpp), and what it reads of the host machine -------------
 

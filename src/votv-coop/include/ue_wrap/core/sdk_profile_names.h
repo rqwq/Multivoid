@@ -47,10 +47,9 @@ inline constexpr const wchar_t* GameplayStaticsClass = L"GameplayStatics";
 // actor of class" graph compiles to; intercepting it is one engine-level hook for every NPC and
 // spawner class (the constant is BeginDeferredSpawnFn below).
 
-// The NPC class allowlist. On a client every BeginDeferredActorSpawnFromClass for a class in this
-// list is suppressed (the interceptor returns true with ActorClass zeroed, so the BP graph
-// receives nullptr and bails); the host runs its spawners and the client's NPCs arrive through
-// the EntityPose batch. All are targeting-compatible with the mainPlayer_C orphan puppet
+// The NPC class allowlist. A guest's game bears none of these but what coop/world/shared_births
+// lets through (the caller reads null); the host's births are enrolled and reach the guest as
+// EntitySpawn, their moves in the EntityPose batch. All are targeting-compatible with the mainPlayer_C orphan puppet
 // (AIPerception, PawnSensing or a Cast to mainPlayer_C reach a real Pawn of the same class).
 inline constexpr const wchar_t* NpcClass_Zombie       = L"npc_zombie_C";
 inline constexpr const wchar_t* NpcClass_KerfurOmega  = L"kerfurOmega_C";
@@ -61,17 +60,25 @@ inline constexpr const wchar_t* NpcClass_GoreSlither  = L"npc_goreSlither_C";
 // trySpawnInsomniac rolls it from that player's sleep beside that player's camera, and it walks at that player's pawn,
 // so every peer spawns its own and it is NOT on kNpcAllowlist: never broadcast, never suppressed, never mirrored.
 inline constexpr const wchar_t* NpcClass_Fossilhound  = L"fossilhound_C";
+// eyer_C, the night eyes: each player's own, seen by the others as a copy (coop/creatures/owner_entity_sync), and NOT
+// on kNpcAllowlist.
+inline constexpr const wchar_t* NpcClass_Eyer         = L"eyer_C";
 inline constexpr const wchar_t* NpcClass_Antibreather = L"antibreather_C";
 inline constexpr const wchar_t* NpcClass_Orborb       = L"npc_orborb_C";
 inline constexpr const wchar_t* NpcClass_ArirFollower = L"npc_arirFollower_C";
 inline constexpr const wchar_t* NpcClass_AriralShooter   = L"npc_ariral_shooter_C";
 inline constexpr const wchar_t* NpcClass_AriralPigBeater = L"npc_ariral_pigBeater_C";
+// The slapper, a child of npc_arirFollower_C: mirrored through its parent's row of kNpcAllowlist.
+inline constexpr const wchar_t* NpcClass_ArirSlapper     = L"arirSlapper_C";
+// The Ariral that steals the Ariral gun: event_arirStealsGun_C, placed in the level, rolls it on every peer, so the
+// host's alone is born and a guest's refused (coop/creatures/gun_thief_host).
+inline constexpr const wchar_t* NpcClass_ArirGunStealer  = L"npc_arirGunStealer_C";
 // Event and late-game creatures in the same layer (verified against the CXX header dump):
 // killerwisp_C (Akillerwisp_C : ACharacter, the lethal yellow Killer Wisp, not the base wisp_C
 // swarm nor the coloured per-player wisps; AIPerception plus a Target APawn; spawned by
 // ticker_yellowWispSpawner_C late in the game) and ventCrawler_C (AventCrawler_C : ACharacter, the
-// ventCrawler event). Both ride the BeginDeferred interceptor and the pose stream; the vent
-// crawler's wall crawl is a known yaw-only gap.
+// ventCrawler event). Both ride the npc lane's spawn catch and pose stream; the vent crawler's
+// wall crawl is a known yaw-only gap.
 inline constexpr const wchar_t* NpcClass_KillerWisp   = L"killerwisp_C";
 inline constexpr const wchar_t* NpcClass_VentCrawler  = L"ventCrawler_C";
 // The other story-event creatures. Their packages are hard imports of the eventer and of the
@@ -85,8 +92,7 @@ inline constexpr const wchar_t* NpcClass_Kavotia      = L"kavotia_C";       // r
 // wisp_C (Awisp_C : ACharacter): the wispSwarm-event wisp and the ambient sky wisp
 // (ticker_wispSpawner_C spawns at absolute map coordinates, world-anchored, so host-authoritative
 // too). Both spawn paths are EX_CallMath, caught by the ufunction_hook Func thunk on
-// BeginDeferred, source-gated by FFrame::Object's class. A mirror spawns invisible and fades in
-// at the tick-driven landing edge, so it keeps its actor tick (CMC parked) and the pose lane
+// BeginDeferred. A mirror spawns invisible and fades in at the tick-driven landing edge, so it keeps its actor tick (CMC parked) and the pose lane
 // drives the landing (ue_wrap::wisp::DriveWispLanding). The 8 colour variants are direct
 // ACharacter subclasses, not wisp_C children, so each is listed.
 inline constexpr const wchar_t* NpcClass_Wisp         = L"wisp_C";
@@ -108,10 +114,14 @@ inline constexpr const wchar_t* NpcClass_WalkingTree  = L"walkingTree_C";
 // rufus_C (Arufus_C : ACharacter): a broken goose plush's hundred (prop_goose_C.broken). Host-minted; a client's break is
 // asked of the host (coop/props/prop_act_shot).
 inline constexpr const wchar_t* NpcClass_Rufus        = L"rufus_C";
+// puddle_C and noiser_C (ACharacter): the green-fire puddle and the alien noisers, the host's alone, shown to every peer
+// (coop/world/shared_scare_sync).
+inline constexpr const wchar_t* NpcClass_Puddle       = L"puddle_C";
+inline constexpr const wchar_t* NpcClass_Noiser       = L"noiser_C";
 
-// The allowlist array: resolved once at install through R::FindClass and cached. The classes load
-// on the first gameplay-level transition, not at the menu, so the install retries until every
-// entry resolves. sizeof-derived, so a new entry binds everywhere.
+// The allowlist array: a class is a creature when it or an ancestor carries one of these names,
+// compared as engine FNames (coop/creatures/creature_class), so no class has to be loaded. sizeof-derived,
+// so a new entry binds everywhere.
 inline constexpr const wchar_t* kNpcAllowlist[] = {
     NpcClass_Zombie,
     NpcClass_KerfurOmega,
@@ -124,6 +134,7 @@ inline constexpr const wchar_t* kNpcAllowlist[] = {
     NpcClass_ArirFollower,
     NpcClass_AriralShooter,
     NpcClass_AriralPigBeater,
+    NpcClass_ArirGunStealer,
     NpcClass_KillerWisp,   // yellow Killer Wisp (late-game; AIPerception like the 12)
     NpcClass_VentCrawler,  // the ventCrawler event (its wall crawl is a yaw-only gap)
     NpcClass_GrayTest,
@@ -143,57 +154,34 @@ inline constexpr const wchar_t* kNpcAllowlist[] = {
     NpcClass_Deer,
     NpcClass_WalkingTree,
     NpcClass_Rufus,
+    NpcClass_Puddle,
+    NpcClass_Noiser,
 };
 inline constexpr size_t kNpcAllowlistSize = sizeof(kNpcAllowlist) / sizeof(kNpcAllowlist[0]);
 
 // The non-Character event actors the Character-only NPC mirror cannot replicate: npc_pose_drive
 // drives position, yaw and the CMC, so these AActor/APawn ships and saucers get a transform-only
-// full-rotation mirror (coop::element::WorldActor, coop/world_actor_sync). A second BeginDeferred
-// interceptor consumes this list, disjoint from kNpcAllowlist. Verified AActor/APawn in the CXX
-// header dump; matched by name and kept curated.
+// full-rotation mirror (coop::element::WorldActor, coop/world/world_actor_sync). Their births are
+// judged with the creatures' (coop/world/shared_births), and the list is disjoint from
+// kNpcAllowlist. Verified AActor/APawn in the CXX header dump; matched by name and kept curated.
 inline constexpr const wchar_t* kWorldActorAllowlist[] = {
     L"ufoDropper_body_C",          // ufoDropper delivery saucer body (the gray "drop pod")
     L"ufoDropper_car_C",           // ufoDropper car variant
-    L"ufoDropper_tank_C",          // ufoDropper tank variant
-    L"ufoDropper_pig_C",           // ufoDropper corrupted-boar variant (graystank without the extreme-combat rule)
     L"rozitBorg_C",                // Rozital mothership (borgRozital event)
-    L"arirShip_C",                 // ariral ship
-    L"skyUfo_C",                   // high-altitude sky UFO
     L"jellyfish_C",                // space jellyfish
     L"morningUfo_C",               // morningGay event UFO
     L"ufo_ballfo_C",               // the gamemode's ambient UFOs (coop/world/ufo_sync): the ball,
     L"ufo_boofo_spawn1_C",         // the boo,
     L"ufo_pillfo_C",               // the pill,
     L"ufo_joel_C",                 // and Joel over the radio tower
-    L"tentacleBallsFollower_C",    // tentacle-balls follower
-    L"soltomiaCleaning_C",         // soltomia cleaning craft
-    L"kocker_C",                   // kocker
-    L"skyFallingEvent_C",          // "Sky Falling" event body (AskyFallingEvent_C; distinct from skyFallingEvent's emitter cue)
     L"superEgger_C",               // super egger
-    L"igetis_C",                   // igetis
-    L"firetank_C",                 // firetank (APawn -- transform-only mirror is layout-agnostic)
-    L"firetankDeploy_C",           // the Firetank's dropped box, which lands and mints it (graystank)
     L"HoelUfo_C",                  // the super fog's "Thunder Wisp", minted by superFog_C
     L"ufo_trifo_C",                // the TriFO, minted by the signal screen (analogDScreenTest_C) at the trifo signal
     L"theBody_C",                  // The Body: the gamemode's tickerBody mints it at a random map point
-    L"birch_C",                    // the Killer Birch, minted by birchSpawner_C (birch_sync); stamped as its spawner does
-    L"centipedeHead_C",            // Wolfgang, minted by the cave spawner's cencipede (wolfgang_sync)
-    L"wolfgangJr_C",               // her young, minted by her head
-    L"parentWolfgang_C",           // the nesting Wolfgang, minted by her nest
-    L"eggyWolfgang_C",             // her nest, minted by her head
-    L"wolfgangEggs_C",             // the egg pile beside her nest, minted by the cave (nest_feed feeds it)
-    L"centipedeSegmet_C",          // her body's segments, minted by her head's begin play
-    L"centipedeSegmet_jr_C",       // her young's segments
-    L"tomtenisse_C",               // a Nisse: the Christmas tree's woken and the vengeful soul mint them (nisse_sync)
-    L"hexpillar_C",                // a basalt pillar: the stone's digUp and each pillar's tick mint them (hexpillar_sync)
-    L"piramidSubpawn_C",           // pyramid sub-pawn (APawn; the SANDBOX piramidTest_C child, not the event)
     L"piramid2_C",                 // walking pyramid event actor (a plain AActor; brain suppression and the
                                    // gather relay: coop/creatures/piramid_sync)
     L"baocoin_C",                  // the sell gun's coin: Abaocoin_C : AActor, not Aprop_C, so it rides no prop
-                                   // lane; host-minted and mirrored (coop/items/coingun_sync). The mint is
-                                   // EX_CallMath, so this entry alone does nothing: prop_coingun_C in
-                                   // kExSpawnSourceClasses lets the Func-thunk drain reach
-                                   // world_actor_sync::HostEnrollExSpawn, which allocates the eid.
+                                   // lane; host-minted and mirrored (coop/items/coingun_sync)
     L"waspSwarm_C",                // a wasp nest's swarm, minted by the nest's loop (prop_waspnest_C)
     L"doohickeyLazer_C",           // a woken dodecahedron's laser, minted by its shot timer (prop_dodec_C)
     L"wendigoDreamer_C",           // the wend skull's wendigo, minted by its ignite (prop_wendSkull_C)
@@ -204,13 +192,6 @@ inline constexpr const wchar_t* kWorldActorAllowlist[] = {
                                    // (cig_C); its box, size and rate ride the birth blob (coop/world/world_actor_fire)
     // Ghezra/Multivoid's, the classes its own lanes mint on the host:
     L"ufoAbducter_C",              // the UFO that lifts a beaten Firetank, minted by the Firetank (firetank_C)
-    L"eriePlushLive_evil_C",       // the living Erie turned evil, and turned good: the leaf names, matched exactly
-    L"eriePlushLive_good_C",
-    L"erieDrag_evil_C",            // the dragged Erie's evil and good forms
-    L"erieDrag_good_C",
-    L"erieChop_C",                 // the sliced Erie's chop, which mints a new Erie at its end
-    L"erieRise_C",                 // an Erie rising from a dug hole
-    L"fire_white_C",               // the white fire an Erie's descent leaves
     L"artilleryMissle_C",          // the angry flesh's missile
     L"rufusCorpse_C",              // a Rufus's corpse, minted by its death on the host
     L"lockerCorpse_C",             // the gore-in-a-locker scene, minted by the gamemode's locker roll
@@ -221,39 +202,47 @@ inline constexpr const wchar_t* kWorldActorAllowlist[] = {
     L"ominousBunny_C",             // the Easter bunny, minted by the Easter zone's animation
     L"greenfire_C",                // a green fire, minted by its spawner's roll on the host
     L"arirGun_shoot_C",            // a wire gun's shots, minted by its wirePass (prop_wireComponent_rozgun_C); a held
-    L"tentacleBallShot_C",         //   arir gun's own shot is a bytecode spawn no source row names, which this list
-    L"kavotiaShot_C",              //   never reaches (coop/props/arir_gun_sync fires every peer's copy)
-    L"eriePlushLive_C",            // the Erie alive, minted by an Erie hold or the Erie plush's burst (each refused on a client)
-    L"erieDrag_C",                 // the Erie dragged, minted by an Erie hold
+    L"tentacleBallShot_C",         //   arir gun's own shot is each peer's (coop/world/shared_births), since every
+    L"kavotiaShot_C",              //   peer's copy fires (coop/props/arir_gun_sync)
     L"superHolyShitAngryBunny_C",  // the angry bunny an eaten bunny egg's spawner mints (bunnySpawner_C, the host's eat)
     L"doohickeyLazer_red_C",       // and its lasers
-    L"ceilingstars_C",             // the star spawner's ceiling stars (coop/shots/shot_hosted), a host holder's caught as an
-                                   // ex-spawn of prop_ceilingstarsSpawn_C (npc_world_enum)
+    L"ceilingstars_C",             // the star spawner's ceiling stars (coop/shots/shot_hosted), a host holder's caught
+                                   // at its birth (npc_world_enum)
     L"snowman_C",                  // a snowman, minted by a rolling snowball's action 4 (asked of the host, coop/props/prop_act_request)
     L"npc_angryErieFlesh_C",       // the Erie plush's anger; loaded only with the plush, so it is matched here by name
-    L"plungerProjectile_C",        // a thrown plunger's flight (coop/shots/shot_hosted); a host thrower's caught as an
-                                   // ex-spawn of prop_plunger_C (npc_world_enum)
-    L"fireball_C",                 // the fireball gun's fireball: the host's (coop/shots/shot_hosted), a host shooter's caught as an
-                                   // ex-spawn of prop_funGun_fireballgun_C (npc_world_enum). The krampus's throwFireball, the
-                                   // asmodena's fireball and the dev pawn's fire spawn it too, from brains a mirror does not run
-                                   // (npc_mirror.cpp), so on the host alone: enrolled here as the gun's are
+    L"ufoDropper_tank_C",          // the grays' saucer with the Firetank, and its corrupted-boar variant
+    L"ufoDropper_pig_C",
+    L"firetank_C",                 // the Firetank (an APawn: a transform-only mirror is layout-agnostic)
+    L"igetis_C",                   // the Igetis, minted by the hole's controller (kavotiaPatrolController_C)
+    L"birch_C",                    // the Killer Birch, minted by birchSpawner_C (birch_sync); stamped as its spawner does
+    L"centipedeHead_C",            // Wolfgang's head, her body, her young, her nest and the nesting Wolfgang
+    L"centipedeSegmet_C",          //   (coop/creatures/wolfgang_sync)
+    L"centipedeSegmet_jr_C",
+    L"wolfgangJr_C",
+    L"eggyWolfgang_C",
+    L"parentWolfgang_C",
+    L"tomtenisse_C",               // a Nisse: the Christmas tree's woken and the vengeful soul mint them (nisse_sync)
+    L"fallingBody_C",              // the body saucer's falling flesh body (fallbody)
+    L"firetankDeploy_C",           // the Firetank's dropped box, which lands and mints it (graystank)
+    L"hexpillar_C",                // a basalt pillar: the stone's digUp and each pillar's tick mint them (hexpillar_sync)
+    L"wolfgangEggs_C",             // the egg pile beside Wolfgang's nest, minted by the cave (nest_feed feeds it)
+    L"plungerProjectile_C",        // a thrown plunger's flight; a guest's waits for the host's (coop/shots/shot_hosted)
+    L"fireball_C",                 // the fireball gun's fireball, held the same way. The krampus's throwFireball,
+                                   // the asmodena's fireball and the dev pawn's fire spawn it too, from brains a
+                                   // mirror does not run (npc_mirror.cpp), so on the host alone
+    L"erieDrag_C",                 // the Erie hold's drag-off: the evil one's at its 100th hit (coop/shots/shot_hosted)
+    L"eriePlushLive_C",            // the living Erie, born of an Erie hold (coop/creatures/erie_sync); its evil and good
+    L"eriePlushLive_evil_C",       // forms, the dragged Erie's, the chop, a dug Erie's rise and the white fire of its
+    L"eriePlushLive_good_C",       // descent: each loads only with its family, so each is matched here by its name
+    L"erieDrag_evil_C",
+    L"erieDrag_good_C",
+    L"erieChop_C",
+    L"erieRise_C",
+    L"fire_white_C",
+    L"cookier_C",                  // the Cookier, placed in the map: the host's, enrolled for its walk (coop/world/cookier_sync)
 };
 inline constexpr size_t kWorldActorAllowlistSize =
     sizeof(kWorldActorAllowlist) / sizeof(kWorldActorAllowlist[0]);
-
-// The transient physics props the host's ambient spawners materialise through
-// BeginDeferredActorSpawnFromClass whose own Init is BP-internal (EX_LocalVirtualFunction, past
-// the ProcessEvent detour). The spawn call is observable, so coop/host_spawn_watcher catches it at
-// the BeginDeferred POST seam, mirrors the prop host-to-client through the PropSpawn pipeline
-// (keyless, eid-routed) and death-watches its SetLifeSpan(600) expiry. Exact-pointer matched leaf
-// classes. Local fall physics diverges per peer by design.
-inline constexpr const wchar_t* kAmbientPropSpawnMirrorClasses[] = {
-    L"prop_food_pinecone_C",  // the scare: spawns high, drops, bounces, rolls / lies
-    L"prop_stick_C",          // pineconeSpawner forage branch
-    L"prop_crystal_C",        // pineconeSpawner forage branch
-};
-inline constexpr size_t kAmbientPropSpawnMirrorClassesSize =
-    sizeof(kAmbientPropSpawnMirrorClasses) / sizeof(kAmbientPropSpawnMirrorClasses[0]);
 
 inline constexpr const wchar_t* BeginDeferredSpawnFn = L"BeginDeferredActorSpawnFromClass";
 inline constexpr const wchar_t* FinishSpawningActorFn = L"FinishSpawningActor";
@@ -281,6 +270,7 @@ inline constexpr const wchar_t* PropBurgerHallucinateClass = L"prop_burgerHalluc
 inline constexpr const wchar_t* GetActorForwardVectorFn = L"GetActorForwardVector";
 inline constexpr const wchar_t* GetActorUpVectorFn = L"GetActorUpVector";
 inline constexpr const wchar_t* SetActorRotationFn = L"K2_SetActorRotation";
+inline constexpr const wchar_t* SetActorLocationAndRotationFn = L"K2_SetActorLocationAndRotation";
 inline constexpr const wchar_t* SetActorScale3DFn = L"SetActorScale3D";  // AActor::SetActorScale3D(FVector) -> void
 inline constexpr const wchar_t* SetLifeSpanFn = L"SetLifeSpan";  // AActor::SetLifeSpan(float InLifespan) -> void
 inline constexpr const wchar_t* GetLifeSpanFn = L"GetLifeSpan";  // AActor::GetLifeSpan() -> float (0: none)
@@ -304,6 +294,7 @@ inline constexpr const wchar_t* SkeletalMeshComponentClass = L"SkeletalMeshCompo
 inline constexpr const wchar_t* SkinnedMeshComponentClass = L"SkinnedMeshComponent";
 inline constexpr const wchar_t* SetSkeletalMeshFn = L"SetSkeletalMesh";   // USkinnedMeshComponent
 inline constexpr const wchar_t* SetAnimClassFn = L"SetAnimClass";         // USkeletalMeshComponent
+inline constexpr const wchar_t* SetMasterPoseComponentFn = L"SetMasterPoseComponent";  // USkinnedMeshComponent
 
 // UStaticMeshComponent::SetStaticMesh: the trash-proxy mirror's mesh swap (pile <-> clump, the
 // mesh resolved from chipType through getChipPileType); resolved from its own class.
@@ -375,6 +366,7 @@ inline constexpr const wchar_t* GetControlRotationFn = L"GetControlRotation";
 // resolved, and every caller took the direct field write.
 inline constexpr const wchar_t* SetControlRotationFn = L"SetControlRotation";
 inline constexpr const wchar_t* PlayerControllerClassName = L"PlayerController";
+inline constexpr const wchar_t* AddYawInputFn = L"AddYawInput";  // APlayerController, (float Val)
 // APlayerController::ProjectWorldLocationToScreen(FVector, FVector2D&, bool
 // bPlayerViewportRelative) -> bool: the world-to-viewport projection of the screen-space nameplates
 // (false behind the camera).
@@ -422,6 +414,7 @@ inline constexpr const wchar_t* FinishAddComponentFn = L"FinishAddComponent";   
 inline constexpr const wchar_t* SetTintColorAndOpacityFn = L"SetTintColorAndOpacity";// FLinearColor
 inline constexpr const wchar_t* RequestRedrawFn = L"RequestRedraw";                  // sets bRedrawRequested
 inline constexpr const wchar_t* RequestRenderUpdateFn = L"RequestRenderUpdate";      // forces render-state/RT refresh
+inline constexpr const wchar_t* SetTickableWhenPausedFn = L"SetTickableWhenPaused";  // on UActorComponent
 inline constexpr const wchar_t* SetComponentTickEnabledFn = L"SetComponentTickEnabled";  // on UActorComponent -- a runtime-added WidgetComponent doesn't tick -> never draws its RT
 inline constexpr const wchar_t* IsComponentTickEnabledFn = L"IsComponentTickEnabled";  // on UActorComponent -- a park restarts only a movement it stopped
 inline constexpr const wchar_t* NameplateSetTextFn = L"SetText";                     // UTextBlock::SetText(FText)
@@ -444,15 +437,18 @@ inline constexpr const wchar_t* WidgetTreeClass = L"WidgetTree";
 // The game's full-screen widgets a revive leaves to be read: the death chain's black screen and the blood-loss blur.
 inline constexpr const wchar_t* BlackScreenWidgetClass = L"blackScreen_C";
 inline constexpr const wchar_t* BloodLossBlurWidgetClass = L"ui_bloodLossBlur_C";
-// The two-line nameplate (the nick and a separately coloured health bar): a UVerticalBox root
-// stacks two UTextBlocks so each carries its own ColorAndOpacity; AddChildToVerticalBox returns
+// The nameplate (the nick, and the health, stats and bubble the viewer's style names): a UVerticalBox root
+// stacks its rows, each text block carrying its own ColorAndOpacity; AddChildToVerticalBox returns
 // the slot, and the default Fill slot plus centre justification needs no slot writes.
 inline constexpr const wchar_t* VerticalBoxClass = L"VerticalBox";
 inline constexpr const wchar_t* AddChildToVerticalBoxFn = L"AddChildToVerticalBox";  // UVerticalBox::AddChildToVerticalBox(UWidget*)->UVerticalBoxSlot*
 inline constexpr const wchar_t* SetWidgetFn = L"SetWidget";            // UWidgetComponent::SetWidget(UUserWidget*)
 inline constexpr const wchar_t* FontName = L"Roboto";                  // /Engine/EngineFonts/Roboto.Roboto
 inline constexpr const wchar_t* FontClassName = L"Font";
+inline constexpr const wchar_t* MenuFontTypeface = L"Font";            // font_ui's one typeface (FSlateFontInfo::TypefaceFontName), named by every text of the save screen's Attention window
 inline constexpr const wchar_t* MenuFontName = L"font_ui";             // /Game/main/fonts/font_ui (Share Tech Mono), the game's menu and subtitle font, size 16 on the menu labels
+inline constexpr const wchar_t* TerminalFontName = L"font_terminal";   // the HUD stat font (FSEX300)
+inline constexpr const wchar_t* TerminalFontPath = L"/Game/main/fonts/font_terminal.font_terminal";   // loaded by path where the HUD is not resident (the main menu)
 // The screen-space HUD feed (a UUserWidget added to the viewport, not a world WidgetComponent).
 inline constexpr const wchar_t* AddToViewportFn = L"AddToViewport";        // UUserWidget::AddToViewport(int32 ZOrder)
 inline constexpr const wchar_t* RemoveFromViewportFn = L"RemoveFromViewport";  // UUserWidget::RemoveFromViewport()
@@ -464,6 +460,7 @@ inline constexpr const wchar_t* SetAlignmentInViewportFn = L"SetAlignmentInViewp
 // WidgetClass.
 inline constexpr const wchar_t* WidgetSetIsEnabledFn = L"SetIsEnabled";       // UWidget::SetIsEnabled(bool bInIsEnabled) -- blocks input + semantic disable (NOT a raw 0xB4 write: packed bitfield)
 inline constexpr const wchar_t* WidgetSetRenderOpacityFn = L"SetRenderOpacity";  // UWidget::SetRenderOpacity(float InOpacity) -- brush-independent visual dim
+inline constexpr const wchar_t* WidgetSetToolTipTextFn = L"SetToolTipText";   // UWidget::SetToolTipText(FText InToolTipText) -- the hover text of a widget that takes the pointer
 inline constexpr const wchar_t* WidgetGetIsEnabledFn = L"GetIsEnabled";       // UWidget::GetIsEnabled()->bool ReturnValue (read-back diagnostic)
 inline constexpr const wchar_t* UiMenuClass = L"ui_menu_C";                   // VOTV unified main+pause menu widget: mainGamemode_C makes one per level and holds it in pause_mainMenu (the pause menu in a game level, the main menu in the menu level)
 inline constexpr const wchar_t* UiMenuButtonSaveProp = L"button_Save";        // UButton* @ ui_menu_C+0x2D0 (the "Save Game" button)
@@ -477,6 +474,8 @@ inline constexpr const wchar_t* ContentWidgetClass = L"ContentWidget";        //
 inline constexpr const wchar_t* SetContentFn = L"SetContent";                 // UContentWidget::SetContent(UWidget*)->UPanelSlot*
 inline constexpr const wchar_t* GetContentFn = L"GetContent";                 // UContentWidget::GetContent() -> UWidget*
 inline constexpr const wchar_t* WidgetIsHoveredFn = L"IsHovered";             // UWidget::IsHovered()->bool ReturnValue
+inline constexpr const wchar_t* WidgetHasMouseCaptureFn = L"HasMouseCapture"; // UWidget::HasMouseCapture()->bool ReturnValue
+inline constexpr const wchar_t* ButtonIsPressedFn = L"IsPressed";            // UButton::IsPressed()->bool ReturnValue
 inline constexpr const wchar_t* ClearChildrenFn = L"ClearChildren";           // UPanelWidget::ClearChildren() -- detach all children (objects survive); for the insert-at-top reorder
 
 // The native main-menu version label: our own UTextBlock injected as the top row of the
@@ -484,6 +483,7 @@ inline constexpr const wchar_t* ClearChildrenFn = L"ClearChildren";           //
 // VerticalBox_138), so the coop version line reads as one more native label and shows and hides
 // with the menu.
 inline constexpr const wchar_t* UiMenuTxtVersionProp = L"txt_version";        // UTextBlock* @ ui_menu_C+0x430 (the version label -- our anchor)
+inline constexpr const wchar_t* UiMenuCreditsTextProp = L"text_aut";          // UTextBlock* on ui_menu_C: the game's own credits block ("Founder / Head of Development: ..."), the bottom-left corner; its font, size and opacity are the roll's
 inline constexpr const wchar_t* TextBlockSetColorFn = L"SetColorAndOpacity";  // UTextBlock::SetColorAndOpacity(FSlateColor) -- the SETTER; a raw ColorAndOpacity write after Slate construction never propagates (UMG bakes props at attach)
 // ui_menu_C fields for the inject, resolved by FindPropertyOffset (recook-robust).
 inline constexpr const wchar_t* UiMenuButtonStartProp = L"button_start";      // UButton* @ +0x2E0 (NEW GAME). The inject derives its parent VerticalBox from this button's slot and clones its FButtonStyle, tints and VBox slot layout (engine_widget.cpp); the four brushes carry no ResourceObject, so no texture loads. The label style is not cloned (null at some inject timings) but set to measured constants.
@@ -498,11 +498,11 @@ inline constexpr const wchar_t* GetNumBonesFn = L"GetNumBones";
 inline constexpr const wchar_t* GetBoneNameFn = L"GetBoneName";              // (int32)->FName
 
 // Physics-prop pickup: the hook surface is the engine-native UPhysicsHandleComponent UFunctions.
-// The BP-side verbs on mainPlayer_C (smoothGrab, pickupObject, dropGrabObject, ...) are BP-pure
-// and inlined by their callers, so they never appear as ProcessEvent's function. What does
-// dispatch during a grab: InpActEvt_use (the E press), grab__UpdateFunc / grab__FinishedFunc (the
-// `grab` timeline), GrabComponentAtLocation* (pickup), SetTargetLocation* (every tick),
-// ReleaseComponent (drop).
+// The BP-side verbs on mainPlayer_C (smoothGrab, pickupObject, dropGrabObject, ...) are called by
+// other script and then never appear as ProcessEvent's function; our own let-go calls
+// dropGrabObject (engine_mainplayer). What does dispatch during a player's grab: InpActEvt_use (the E press),
+// grab__UpdateFunc / grab__FinishedFunc (the `grab` timeline), GrabComponentAtLocation* (pickup),
+// SetTargetLocation* (every tick), ReleaseComponent (drop).
 
 // The UPhysicsHandleComponent UFunctions (the light-grab path): ProcessEvent-dispatched, matched
 // by the UFunction* resolved through reflection::FindFunction on the class.
@@ -543,8 +543,7 @@ inline constexpr const wchar_t* SetInnerConeAngleFn = L"SetInnerConeAngle";
 
 // The flashlight click is the USoundWave `/Game/audio/effects/flashlight.flashlight`; the receiver
 // plays it at the puppet's location through UGameplayStatics::PlaySoundAtLocation. Resolved by
-// leaf name `flashlight` filtered by class `SoundWave` (a GUObjectArray walk, done once and
-// cached).
+// leaf name `flashlight` filtered by class `SoundWave`, once, and cached.
 inline constexpr const wchar_t* FlashlightClickSoundName = L"flashlight";
 inline constexpr const wchar_t* SoundWaveClass           = L"SoundWave";
 inline constexpr const wchar_t* PlaySoundAtLocationFn    = L"PlaySoundAtLocation";
@@ -572,14 +571,9 @@ inline constexpr const wchar_t* MainPlayerForceWakeupFn = L"forceWakeup";
 // saveSlot.health; coop/player/player_damage refuses it on a peer's puppet. The FName keeps its
 // spaces.
 inline constexpr const wchar_t* MainPlayerAddPlayerDamageFn = L"Add Player Damage";
+// The pawn's own let-go of what it grabs, light or heavy: no throw.
+inline constexpr const wchar_t* MainPlayerDropGrabObjectFn = L"dropGrabObject";
 
-// The damage body pulse: the puppet's skin exposes no drivable tint parameter, so the hurt flash
-// swaps the body mesh materials to an existing pak material and restores them. It must be a
-// skeletal-character material: a static-mesh or particle material has no GPUSkinVertexFactory
-// permutation and UE substitutes its default grey. inst_goregibs_organsSK is a gore skin material
-// and renders its bloody-red texture on the kerfur; swapped onto both visible body meshes
-// (Mesh@0x280 and mesh_playerVisible).
-inline constexpr const wchar_t* PlayerHurtFlashMaterialName = L"inst_goregibs_organsSK";
 inline constexpr const wchar_t* MaterialInstanceConstantClassName = L"MaterialInstanceConstant";
 
 // A fresh USpotLightComponent is spawned on the puppet through AddComponentByClass +
@@ -622,11 +616,13 @@ inline constexpr const wchar_t* PropMushroomGrowingClass = L"prop_food_mushroom7
 // overwrite Key with NewGuid.
 inline constexpr const wchar_t* PropSetKeyFn            = L"setKey";
 
-// UKismetStringLibrary::Conv_StringToName(const FString&) -> FName (BlueprintPure, dispatched on
-// the CDO): converts the wire Key string into a live FName for Aprop_C.setKey before
-// FinishSpawningActor runs Init().
+// UKismetStringLibrary::Conv_StringToName(const FString&) -> FName (BlueprintPure). Never called: its native thunk is where
+// fname_utils::ResolveNative finds the engine's FName constructor, which every name made from a string goes through.
 inline constexpr const wchar_t* KismetStringLibraryClass = L"KismetStringLibrary";
 inline constexpr const wchar_t* ConvStringToNameFn       = L"Conv_StringToName";
+// UGameEngine: the boot waits for its first instance before any function lookup (bootstrap/boot.cpp). Measured on the rig: a
+// peer whose Conv_StringToName was absent resolved it after that wait; the engine source is unread.
+inline constexpr const wchar_t* GameEngineClass          = L"GameEngine";
 
 // The UPrimitiveComponent physics UFunctions (exec thunks SetPhysicsLinearVelocity 0x1430DFA40,
 // SetPhysicsAngularVelocityInDegrees 0x1430DF7B0, GetPhysicsLinearVelocity 0x1430DC550,
@@ -646,6 +642,7 @@ inline constexpr const wchar_t* GetClosestPointOnCollisionFn          = L"GetClo
 // PutRigidBodyToSleep: UPrimitiveComponent's own call, the one the game's Blueprints make to rest a body.
 inline constexpr const wchar_t* PutRigidBodyToSleepFn                = L"PutRigidBodyToSleep";
 // SetEnableGravity and IsGravityEnabled: whether the body falls, the switch the Ariral float event (trigger_agrav_C) turns.
+inline constexpr const wchar_t* WakeAllRigidBodiesFn                 = L"WakeAllRigidBodies";
 inline constexpr const wchar_t* SetEnableGravityFn                   = L"SetEnableGravity";
 inline constexpr const wchar_t* IsGravityEnabledFn                   = L"IsGravityEnabled";
 

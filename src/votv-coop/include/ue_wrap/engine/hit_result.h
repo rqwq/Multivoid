@@ -23,6 +23,10 @@ namespace ue_wrap::hit_result {
 bool Write(ue_wrap::ParamFrame& frame, const wchar_t* param, void* actor, void* component,
            const FVector& location, void* physMaterial = nullptr);
 
+// The same hit with its Normal and ImpactNormal set to `normal` (a Blueprint that tests the hit's facing). False as Write.
+bool WriteNormal(ue_wrap::ParamFrame& frame, const wchar_t* param, void* actor, void* component, const FVector& location,
+                 const FVector& normal);
+
 // The same hit, written into `object`'s FHitResult property `field`. False as above, or when the
 // class has no such property or its struct differs in size. Game thread.
 bool WriteField(void* object, const wchar_t* field, void* actor, void* component, const FVector& location);
@@ -37,11 +41,16 @@ struct Hit {
     void*   physMaterial = nullptr;
     FVector location{};
     FVector normal{};
+    float   distance = 0.f;       // how far the traced shape went
+    bool    startInside = false;  // it began inside what it hit
 };
 
 // Can Parse read an FHitResult at all (the struct and every member it reads resolve)? Lets a caller refuse
 // before it runs a call whose hit it could not read afterwards. Game thread.
 bool Readable();
+
+// And its `distance` and `startInside` too, without which a shape let down says nothing. Game thread.
+bool SweepReadable();
 
 // Read the FHitResult of `bytes` bytes at `hit` (a trace's OutHit, a frame's local) into `out`. False when
 // the struct does not resolve or `bytes` cannot hold it. Game thread.

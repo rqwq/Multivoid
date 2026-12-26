@@ -5,9 +5,8 @@
 //
 // Covers:
 //   - APawn: GetController, MakePawnInert
-//   - AActor: DestroyActor (sharing the same resolver cache as pawn)
 //   - AController: GetControlRotation, SetControlRotation (direct field write)
-//   - APlayerController: SetViewTargetWithBlend
+//   - APlayerController: AddYawInput, SetViewTargetWithBlend
 //   - APlayerCameraManager: GetCameraLocation, GetCameraRotation
 //
 // The actor/component/widget functions live in their respective TUs.
@@ -30,18 +29,15 @@ namespace R = reflection;
 
 // Pawn UFunction cache. ResolvePawnFns lazily resolves on first call.
 void* g_pawnClass = nullptr;
-void* g_actorClass = nullptr;  // shared by destroy + checks; engine_actor caches its own
 void* g_getControllerFn = nullptr;
-void* g_destroyActorFn = nullptr;
+void* g_getLastInputFn = nullptr;
 
 bool ResolvePawnFns() {
     if (!g_pawnClass) g_pawnClass = R::FindClass(P::name::PawnClassName);
     if (g_pawnClass) {
         if (!g_getControllerFn) g_getControllerFn = R::FindFunction(g_pawnClass, P::name::GetControllerFn);
     }
-    if (!g_actorClass) g_actorClass = R::FindClass(P::name::ActorClassName);
-    if (g_actorClass && !g_destroyActorFn) g_destroyActorFn = R::FindFunction(g_actorClass, P::name::DestroyActorFn);
-    return g_getControllerFn && g_destroyActorFn;
+    return g_getControllerFn != nullptr;
 }
 
 // Controller + camera caches.
@@ -50,6 +46,7 @@ void* g_getControlRotFn = nullptr;
 void* g_setControlRotFn = nullptr;
 void* g_pcClass = nullptr;
 void* g_setViewTargetFn = nullptr;
+void* g_addYawInputFn = nullptr;
 void* g_camMgrClass = nullptr;
 void* g_getCamLocFn = nullptr;
 void* g_getCamRotFn = nullptr;
@@ -74,6 +71,15 @@ void* GetController(void* pawn) {
     ParamFrame f(g_getControllerFn);
     if (!Call(pawn, f)) return nullptr;
     return f.Get<void*>(L"ReturnValue");
+}
+
+bool TryGetLastMovementInput(void* pawn, FVector& out) {
+    if (!pawn || !ResolvePawnFns()) return false;
+    if (!g_getLastInputFn) g_getLastInputFn = R::FindFunction(g_pawnClass, L"GetLastMovementInputVector");
+    ParamFrame f(g_getLastInputFn);
+    if (!f.valid() || !Call(pawn, f)) return false;
+    out = f.Get<FVector>(L"ReturnValue");
+    return true;
 }
 
 void SetControlRotation(void* controller, const FRotator& rot) {
@@ -114,6 +120,14 @@ FRotator GetControlRotation(void* controller) {
     if (!Call(controller, f)) return rot;
     f.GetRaw(L"ReturnValue", &rot, sizeof(rot));
     return rot;
+}
+
+bool AddYawInput(void* playerController, float val) {
+    if (!g_pcClass) g_pcClass = R::FindClass(P::name::PlayerControllerClassName);
+    if (g_pcClass && !g_addYawInputFn) g_addYawInputFn = R::FindFunction(g_pcClass, P::name::AddYawInputFn);
+    if (!playerController || !g_addYawInputFn) return false;
+    ParamFrame f(g_addYawInputFn);
+    return f.Set<float>(L"Val", val) && Call(playerController, f);
 }
 
 bool SetViewTargetWithBlend(void* playerController, void* newViewTarget, float blendTime) {
@@ -199,12 +213,6 @@ PawnInertResult MakePawnInert(void* deferredPawn) {
                 R::ClassNameOf(deferredPawn).c_str());
     }
     return PawnInertResult::Made;
-}
-
-bool DestroyActor(void* actor) {
-    if (!actor || !ResolvePawnFns()) return false;
-    ParamFrame f(g_destroyActorFn);  // K2_DestroyActor: no params
-    return Call(actor, f);
 }
 
 }  // namespace ue_wrap::engine

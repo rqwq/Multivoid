@@ -2,7 +2,8 @@
 
 #include "coop/world/media_device_sync.h"
 
-#include "coop/config/dev_refuse.h"
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/interactables/atv_sync.h"  // an ATV radio's ATV, by its key
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
@@ -65,8 +66,8 @@ std::unordered_map<std::wstring, Edit> g_edit;
 // HOST: the last decision on each device, for LastSent (a joiner's one-off send is not in g_sent, which says what all were told).
 std::unordered_map<std::wstring, SentRecord> g_last;
 // HOST: the slots whose ready edge owes them every device, sent to them alone at the next poll.
-uint32_t g_owed = 0;
-static_assert(coop::net::kMaxPeers <= 32, "g_owed holds one bit per slot");
+uint64_t g_owed = 0;
+static_assert(coop::net::kMaxPeers <= 64, "g_owed holds one bit per slot");
 
 // CLIENT: the state this copy is moved to, and what the player's interface last read.
 struct Want {
@@ -205,7 +206,7 @@ void Note(const std::wstring& key, const MD::State& state, bool keptBack) {
 void SendOwed(coop::net::Session& s, const std::wstring& key, const MD::State& state) {
     const coop::net::MediaDeviceStatePayload p = Encode(key, state);
     for (int slot = 1; slot < static_cast<int>(coop::net::kMaxPeers); ++slot) {
-        if (!(g_owed & (1u << slot))) continue;
+        if (!(g_owed & (1ull << slot))) continue;
         if (SendOff()) {
             UE_LOGW("media_device_sync: [dev red] media_device_send_off -- '%ls' is NOT sent to slot %d's ready edge", key.c_str(), slot);
             ++g_sendsRefused;
@@ -337,7 +338,7 @@ void PollClient(coop::net::Session& s, const std::vector<void*>& radios, Clock::
 
 void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
-    MD::dev::SetRefuseOpen(coop::dev_refuse::Armed("media"));   // [dev] the red arm: an open that never takes
+    MD::dev::SetRefuseOpen(coop::config::ResolveFlag(coop::config_registry::rows::media_device_open_off));   // [dev] the red arm: an open that never takes
 }
 
 void Tick() {
@@ -414,7 +415,7 @@ void OnState(int senderSlot, const coop::net::MediaDeviceStatePayload& p) {
 }
 
 void QueueConnectBroadcastForSlot(int slot) {
-    if (slot > 0 && slot < static_cast<int>(coop::net::kMaxPeers)) g_owed |= 1u << slot;
+    if (slot > 0 && slot < static_cast<int>(coop::net::kMaxPeers)) g_owed |= 1ull << slot;
 }
 
 bool LastSent(const std::wstring& key, SentRecord& out) {

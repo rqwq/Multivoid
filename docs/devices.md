@@ -207,18 +207,20 @@ belong to. And a thrown container's first contents that arrive faster than their
 pen, since they are the thrower's only copy. A client's pen is bounded per author; the host's own slices are not bounded.
 
 A container that is thrown changes hands without either verb: the game rebinds the thrown actor to its old slot of the
-thrower's own array, and the drop intent carries no contents, so the host's copy of a client's throw held none of the
-thrower's and every later client slice for it was refused for its base. That copy is now a transfer in progress: it is not published, to a joiner
-either, until the thrower's slice lands. The thrower ships its slice once the host's echo binds the container, retrying
-while its own slot is not readable; every slice of that author for the container is the newest version of the transfer (an
-edit made while the first waited included) and is taken without a base. It replaces whatever the copy
-holds: a class that stocks itself when it binds no slot of its own (the fishing crate's fish) is born holding that stock,
-and merging it in gave every throw the stock again (issue #84). A birth slice is taken unjudged but not unbounded: it spends its
-author's arrival budget like an edit and, past it, waits in the pen rather than being refused, since it is sent once. The
-pen holds eight per author (a ninth evicts the oldest, said), each author has at most 64 transfers in flight (its own oldest
-given up past that), and the wait ends after thirty seconds or when the thrower leaves. A peer that joins during a transfer
-gets the container from the fan-out that completes it. A container the host throws publishes its contents at the express,
-since the mirrors are born empty, retrying while its slot is not readable.
+thrower's own array, and the drop intent carries no contents, so the host's copy of a client's throw holds none of the
+thrower's. That copy is a transfer in progress: it is not published, to a joiner either, until the thrower's slice lands. The
+thrower ships its slice once the host's echo binds the container, retrying while its own slot is not readable; every slice of
+that author for the container is the newest version of the transfer (an edit made while the first waited included) and is
+taken without a base. Whatever the host put in meanwhile is kept beside it and the merged contents go to every peer, the
+thrower included; if the two do not fit one slice the thrower's is applied alone and the host's records are dropped, with a
+warning. A class that stocks itself when it binds no slot of its own (the fishing crate's fish) has its loot cleared on that
+copy before it binds one, or every throw would give the stock again ([#84](https://github.com/Ghezra/Multivoid/issues/84);
+`coop/dev/throw_drill`, mode `fish`, red `container_birth_stock`). A birth slice is taken unjudged but not unbounded: it
+spends its author's arrival budget like an edit and, past it, waits in the pen rather than being refused, since it is sent
+once. The pen holds eight per author (a ninth evicts the oldest, said), each author has at most 64 transfers in flight (its
+own oldest given up past that), and the wait ends after thirty seconds or when the thrower leaves: the empty copy is then
+published. A peer that joins during a transfer gets the container from the fan-out that completes it. A container the host
+throws publishes its contents at the express, since the mirrors are born empty, retrying while its slot is not readable.
 
 Applying a slice raw-writes the receiver's own array slot and then re-derives everything a setter owns through the game's own
 verbs (the volume and mass recalculation, the display-name rebuild). The add verb cannot be the apply verb: it takes a live
@@ -275,7 +277,7 @@ lever or the laptop's breaker page, runs as its prediction, and a client's reach
 caught where the panel's own apply runs. The host takes presses in arrival order, a few a second, from a presser within
 reach of the lever or of the terminal it worked the page through (the laptop, or a portable PC); it runs a lever press
 as the game's own press by the presser's puppet, tutorial gate and click included, and applies a page press's flip,
-whose wait the presser already served. It sends every peer the breakers and the panel's lockout with the last press it
+whose wait the presser already served. That wait can outlast the stay at the terminal, so a client also tells the host of the click: the host judges reach then, and takes that breaker's later press through that terminal from anywhere, once. It sends every peer the breakers and the panel's lockout with the last press it
 took from each, and a refused press to its author alone. A client puts its own untaken presses on top and runs the
 panel's apply only when that differs from what its panel shows, so each machine's own setPower drives its base: the
 desk's units, the laptop, the lights, the servers and the sockets follow the grid everywhere. The desk virus's 60 s
@@ -511,10 +513,10 @@ above and the drone's host-only sale.
 | `CrematorState`, `CargoLiftState` | the host to all | a cremator's key and its lever run: on or off; a cargo lift's key and its direction |
 | `CrematorIntent`, `CargoLiftIntent` | a client to the host | a cremator's key and the state the press wants: the handle was pressed; a cargo lift's key and the direction its press wants |
 | `CrematorFuel` | the host to all, every cremator to a joiner | a cremator's key, fuel, valve and nozzle, on the machine's own `updPour`, `pourOut` and burning tick (a can its pour filled is its own record) |
-| `CrematorHit` | the host to the victim | a cremator's key and a hit on that peer's player: damage, or an ignite with its seconds |
+| `CrematorHit` | the host to the victim | a hit on that peer's player: damage with a cremator's key, or an ignite with its seconds (a fire's and a burning wisp's have no key) |
 | `KeypadState` | the host to all | a verb the host's keypad ran, or the state a chain settled on: the buffer, the verdict, the set-new-code mode, the password, and whether the chain handed the verdict on |
 | `KeypadIntent` | a client to the host | a keypad's key and the entry: a digit, a submit, a cancel, a keycard's verdict, a reset |
-| `PowerControlState` | a client to the host; the host to all | the breakers a press flipped; the breakers, the lockout, a lever's click and each slot's last press taken |
+| `PowerControlState` | a client to the host; the host to all | the breakers a press flipped, and a click on the PC's breaker page as it is made (its reach is judged then, not after the page's wait); the breakers, the lockout, a lever's click and each slot's last press taken |
 | `PowerGridState` | the host to all; a client to the host | every generator's row and each slot's last op taken; a repair, a service, an upgrade install or a hit |
 | `FuseTowerState` | the host to all; a client to the host | every tower's row (kind, broken, fuses, puzzle, panel, levers), each slot's last op taken and last claim refused; a press of a puzzle button, a lever or the retract, a fuse pulled or inserted |
 | `TurbineState`, `WindowCleanState`, `GrimeState` | each peer or the host; `GrimeState`: a client asks, the host answers and sends | the driver floats; a decrease (a decal's dirt or its end; the host's answer to a cut or refused ask, adopted as is) |
@@ -562,6 +564,6 @@ state it shows, and the first rows a world takes play no sound.
 | the fuse towers | `coop/world/fuse_tower_rows`, `coop/world/fuse_tower_ops`, `coop/world/fuse_tower_kind`, `ue_wrap/devices/coord_tower`, `ue_wrap/devices/radio_tower` |
 | the drone | `coop/interactables/drone_sync`, `coop/interactables/drone_call_intent`, `ue_wrap/devices/drone`, `ue_wrap/devices/drone_console` |
 | the woodchipper | `coop/interactables/woodchipper_sync`, `coop/interactables/woodchipper_gate`, `ue_wrap/actors/woodchipper` |
-| the signal servers | `coop/interactables/serverbox_sync`, `coop/interactables/server_upgrade_sync`, `ue_wrap/devices/serverbox` |
+| the signal servers | `coop/interactables/server_farm`, `coop/interactables/serverbox_sync`, `coop/interactables/server_upgrade_sync`, `coop/interactables/world_repair`, `ue_wrap/devices/serverbox` |
 | identity | `coop/element/portable_identity` |
-| tests and probes | `coop/dev/container_selftest`, `coop/dev/door_drill`, `coop/dev/lightswitch_probe`, `coop/dev/drone_probe`, `coop/dev/drone_call_drill`, `coop/dev/light_group_census`, `coop/dev/tower_drill` |
+| tests and probes | `coop/dev/container_selftest`, `coop/dev/door_drill`, `coop/dev/lightswitch_probe`, `coop/dev/drone_probe`, `coop/dev/drone_call_drill`, `coop/dev/light_group_census`, `coop/dev/tower_drill`, `coop/dev/dish_server_drill` |

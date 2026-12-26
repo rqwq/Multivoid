@@ -42,7 +42,7 @@ std::unordered_map<const Row*, std::string> g_sessionLayer;
 std::atomic<int> g_sessionRole{0};
 // The notify rows whose resolved value a host-side write changed since the last take, in the order
 // first marked. Guarded by internal::LayerMutex(); cleared by a session's begin and end.
-std::vector<const Row*> g_pendingAnnounce;
+std::vector<Announcement> g_pendingAnnounce;
 
 // A value as the logs show it: through the registry's one printed form, after internal::Printable,
 // since the host chose its bytes.
@@ -67,17 +67,23 @@ bool SessionLayerGet(const Row* row, std::string& raw) {
     return true;
 }
 
-void SessionLayerPutNoNotify(const Row* row, const std::string& raw) {
+void MarkAnnouncement(std::vector<Announcement>& pending, const Row* row, uint8_t by) {
+    for (Announcement& a : pending)
+        if (a.row == row) {
+            a.by = by;
+            return;
+        }
+    pending.push_back({row, by});
+}
+
+void SessionLayerPutNoNotify(const Row* row, const std::string& raw, uint8_t by) {
     std::lock_guard<std::mutex> lk(LayerMutex());
-    // A row absent from the map is not marked: SessionLayerBegin fills every server-scope row
-    // before the session's role is set, so a host-side put never misses. The old value is read
+    // A row absent from the map is not marked: SessionLayerBegin fills every server-scope row but a
+    // result row before the session's role is set, and a result row is not notify. The old value is read
     // from the map, never through RawBelowSession, which reads the ini and the ini is never read
     // under the layer lock. ShouldAnnounce is pure.
     const auto it = g_sessionLayer.find(row);
-    if (it != g_sessionLayer.end() && ShouldAnnounce(*row, it->second, raw) &&
-        std::find(g_pendingAnnounce.begin(), g_pendingAnnounce.end(), row) ==
-            g_pendingAnnounce.end())
-        g_pendingAnnounce.push_back(row);
+    if (it != g_sessionLayer.end() && ShouldAnnounce(*row, it->second, raw)) MarkAnnouncement(g_pendingAnnounce, row, by);
     g_sessionLayer[row] = raw;
 }
 
@@ -86,7 +92,8 @@ std::string SessionSafe(const Row* row, const std::string& raw, const char* why)
                          raw.size() > config_registry::kServerSettingTextMax;
     if (!tooLong && ValueValidForKey(row->key, raw, nullptr)) return raw;
     // The stored value itself is not printed: it may be a credential's.
-    const std::string def = DefaultText(*row);
+    // A fail-closed row never takes its default for a value it refuses: the default may grant what the value withheld.
+    const std::string def = row->failS ? row->failS : DefaultText(*row);
     UE_LOGW("config: SESSION %s=%s (%s; the stored value was not valid or too long)", row->key,
             Shown(row, def).c_str(), why);
     return def;
@@ -107,7 +114,8 @@ void SessionLayerBegin(bool host) {
             const std::wstring iniPath = internal::LiveIniPath();
             for (size_t i = 0; i < count; ++i) {
                 const Row* row = &rows[i];
-                if (!config_registry::IsServerScope(row)) continue;
+                // A result row stays absent until the mod's own logic writes it.
+                if (!config_registry::IsServerScope(row) || config_registry::IsResultRow(row)) continue;
                 std::string raw;
                 internal::RawBelowSession(iniPath, row, raw);
                 fresh.emplace_back(row, internal::SessionSafe(row, raw, "host start"));
@@ -126,26 +134,33 @@ void SessionLayerBegin(bool host) {
     for (const auto& f : fresh)
         UE_LOGI("config: SESSION %s=%s (host start)", f.first->key,
                 Shown(f.first, f.second).c_str());
-    for (const auto& f : fresh) internal::PostNotify(f.first);
+    for (const auto& f : fresh) internal::PostNotify(f.first, false);
     // A dropped row the new layer does not hold again changed too; a fresh row is told above.
     for (const Row* row : stale) {
         bool refilled = false;
         for (const auto& f : fresh) refilled = refilled || f.first == row;
-        if (!refilled) internal::PostNotify(row);
+        if (!refilled) internal::PostNotify(row, false);
     }
+    // A client's begin holds no row yet, so no row's subscriber was told: the surfaces that show the rows follow the side,
+    // once, after the layer is in its new state.
+    internal::PostNotifyServerRows();
 }
 
 bool SessionLayerPut(const Row* row, const std::string& text) {
-    if (!ValueValidForKey(row->key, text, nullptr)) {
+    const bool valid = ValueValidForKey(row->key, text, nullptr);
+    if (!valid) {
         UE_LOGW("config: SESSION %s REFUSED -- '%s' is not a valid value", row->key,
                 Shown(row, text).c_str());
-        return false;
+        if (!row->failS) return false;
     }
+    // A refused value of a fail-closed row is held as its fail value, so this install's own value does not answer in
+    // the host's place.
+    const std::string put = valid ? internal::KeptText(row, text) : std::string(row->failS);
     bool held = false;
     {
         std::lock_guard<std::mutex> lk(internal::LayerMutex());
         if (g_sessionRole.load(std::memory_order_acquire) == 2) {
-            g_sessionLayer[row] = text;
+            g_sessionLayer[row] = put;
             held = true;
         }
     }
@@ -153,13 +168,20 @@ bool SessionLayerPut(const Row* row, const std::string& text) {
         UE_LOGW("config: SESSION %s ignored -- no client session is running", row->key);
         return false;
     }
-    UE_LOGI("config: SESSION %s=%s (from the host)", row->key, Shown(row, text).c_str());
+    UE_LOGI("config: SESSION %s=%s (from the host)", row->key, Shown(row, put).c_str());
     internal::PostNotify(row);
-    return true;
+    return valid;
 }
 
 bool SessionLayerValue(const config_registry::StringRow& row, std::string& out) {
     return internal::SessionLayerGet(row.row, out);
+}
+bool SessionLayerValue(const config_registry::EnumRow& row, std::string& out) {
+    return internal::SessionLayerGet(row.row, out);
+}
+bool SessionLayerHolds(const Row* row) {
+    std::string raw;
+    return row && internal::SessionLayerGet(row, raw);
 }
 
 void SessionLayerEnd() {
@@ -178,13 +200,24 @@ void SessionLayerEnd() {
     }
     if (!had) return;
     UE_LOGI("config: SESSION cleared (%u rows)", static_cast<unsigned>(held.size()));
-    for (const Row* row : held) internal::PostNotify(row);
+    for (const Row* row : held) internal::PostNotify(row, false);
+    // A client held only the replicated rows, so an unreplicated row's subscriber was not told: the surfaces follow the side,
+    // once.
+    internal::PostNotifyServerRows();
+}
+
+SessionSide SessionLayerSide() {
+    switch (g_sessionRole.load(std::memory_order_acquire)) {
+    case 1: return SessionSide::Host;
+    case 2: return SessionSide::Client;
+    default: return SessionSide::None;
+    }
 }
 
 // The accepted limit: a row changed and changed back between two takes (A -> B -> A) stays marked
 // and announces its current value once.
-std::vector<const Row*> TakePendingAnnouncements() {
-    std::vector<const Row*> taken;
+std::vector<Announcement> TakePendingAnnouncements() {
+    std::vector<Announcement> taken;
     std::lock_guard<std::mutex> lk(internal::LayerMutex());
     taken.swap(g_pendingAnnounce);
     return taken;

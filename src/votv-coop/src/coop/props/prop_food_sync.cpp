@@ -16,6 +16,7 @@
 #include "ue_wrap/actors/food.h"
 #include "ue_wrap/actors/prop.h"
 #include "ue_wrap/core/cached_obj_ref.h"
+#include "ue_wrap/core/class_ready.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
@@ -83,9 +84,7 @@ constexpr float  kReachUU = 400.f;
 std::atomic<coop::net::Session*> g_session{nullptr};
 Clock::time_point g_nextPoll{};
 bool g_watched = false;
-bool g_simulateDropWatched = false;
-bool g_forceDropWatched = false;
-bool g_dropLogged = false;
+bool g_nameWatchesTried = false;
 
 std::vector<void*> g_classes;
 uint64_t g_classVersion = ~uint64_t{0};
@@ -469,6 +468,12 @@ void SendRelease(coop::net::Session& s, void* actor) {
     UE_LOGI("prop_food_sync: let go of '%ls' here, uses=%d -- FoodRelease sent", key.c_str(), now.uses);
 }
 
+// A peer's puppet lets go of nothing: its body reads this machine's own save slot, so a forceDrop of it (the killer wisp's
+// grab) would drop this machine's own hand.
+sg::Verdict OnForceDropPre(const sg::Call& c) {
+    return coop::players::Registry::Get().IsPuppet(c.object) ? sg::Verdict::Cancel : sg::Verdict::Run;
+}
+
 // A drop body has returned on the local player: the food it spawned is the player's droppedItem, and its condition is
 // the hand's only until the host's first value lands on it. The two bodies are Blueprint functions, so the script
 // gate sees them on every route; the field itself signals nothing.
@@ -516,10 +521,12 @@ void TickHand(coop::net::Session& s) {
 // The host's puffball and the mushroom's end arrive on the wire. No poll: the BeginPlay's post is the event, and the copies
 // that stood before the watch went live are cleared once, when it did.
 uint64_t g_puffballCleared = 0, g_puffballClearFailed = 0;
-bool g_whiteRegistered = false, g_whiteSettled = false;
+bool g_whiteSwept = false;
 
 void ClearWhiteTimer(void* obj) {
-    if (!obj || !F::PuffballTransformArmed(obj)) return;
+    // Dev red of the sibling drill, never set: a client's white mushroom keeps its own roll.
+    static const bool keep = coop::config::ResolveFlag(coop::config_registry::rows::puffball_clear_off);
+    if (keep || !obj || !F::PuffballTransformArmed(obj)) return;
     if (F::StopPuffballTransform(obj)) {
         ++g_puffballCleared;
         return;
@@ -537,37 +544,47 @@ void OnWhiteBeginPost(const sg::Call& c) {
     if (s && s->role() == coop::net::Role::Client) ClearWhiteTimer(c.object);
 }
 
-void SettleWhiteWatch() {
-    if (g_whiteSettled) return;
-    if (!g_whiteRegistered) g_whiteRegistered = sg::WatchName(kRowWhiteBegin, kTag, nullptr, &OnWhiteBeginPost);
-    if (!g_whiteRegistered) return;
-    sg::ResolvePendingNames();
-    if (!sg::NameWatchSettled(kRowWhiteBegin, kTag)) return;
-    g_whiteSettled = true;
-    if (!sg::NameWatchLive(kRowWhiteBegin, kTag)) {
-        UE_LOGE("prop_food_sync: the watch on the white mushroom's BeginPlay settled dead -- a client's copies keep their puffball timer");
-        return;
-    }
-    UE_LOGI("prop_food_sync: the watch on the white mushroom's BeginPlay is live");
+// Registered once at Install; a refusal is final for this game build.
+void RegisterNameWatches() {
+    if (g_nameWatchesTried) return;
+    g_nameWatchesTried = true;
+    if (sg::WatchName(kRowWhiteBegin, kTag, nullptr, &OnWhiteBeginPost))
+        UE_LOGI("prop_food_sync: the watch on the white mushroom's BeginPlay is registered");
+    else
+        UE_LOGE("prop_food_sync: the watch on the white mushroom's BeginPlay was refused -- a client's copies keep their puffball timer");
+    const bool simulate = sg::WatchName(kRowSimulateDrop, kTag, nullptr, &OnDropPost);
+    const bool force = sg::WatchName(kRowForceDrop, kTag, &OnForceDropPre, &OnDropPost);
+    if (simulate && force)
+        UE_LOGI("prop_food_sync: the watch on the player's drop is registered");
+    else
+        UE_LOGE("prop_food_sync: a watch on the player's drop was refused (simulate=%d force=%d)", simulate ? 1 : 0, force ? 1 : 0);
+}
+
+// The white mushroom's class, held by its pointer: a class_ready group takes it when the class is listed and drops it when
+// the class is unlisted, so the sweep below reads a pointer where it once asked the object index by name.
+const wchar_t* const kWhiteClassName = L"prop_food_mushroom7_C";
+void* g_whiteCls = nullptr;
+bool WhiteClassReady(void*, void* const* classes) {
+    g_whiteCls = classes[0];
+    return true;
+}
+void WhiteClassGone(void*) { g_whiteCls = nullptr; }
+
+// A client clears the copies that stood before the BeginPlay watch took effect, once.
+void SweepWhiteCopies() {
+    if (g_whiteSwept || !g_whiteCls) return;
     auto* s = g_session.load(std::memory_order_acquire);
     if (!s || s->role() != coop::net::Role::Client) return;
-    void* cls = ue_wrap::object_index::ClassByName(L"prop_food_mushroom7_C");
-    if (!cls) return;
+    if (!sg::NameWatchLive(kRowWhiteBegin, kTag)) return;
+    void* const cls = g_whiteCls;
+    g_whiteSwept = true;
     ue_wrap::object_index::ForEachInstance(cls, [](void*, void* obj, int32_t) {
         if (R::IsLive(obj) && !R::NameStartsWith(R::NameOf(obj), L"Default__")) ClearWhiteTimer(obj);
     }, nullptr);
 }
 
-void WatchWhenLoaded() {
-    SettleWhiteWatch();
-    // A refusal is logged once by the gate itself, and retried here; each watch has its own latch, so one that
-    // registered is not registered again for the other's sake.
-    if (!g_simulateDropWatched) g_simulateDropWatched = sg::WatchName(kRowSimulateDrop, kTag, nullptr, &OnDropPost);
-    if (!g_forceDropWatched) g_forceDropWatched = sg::WatchName(kRowForceDrop, kTag, nullptr, &OnDropPost);
-    if (g_simulateDropWatched && g_forceDropWatched && !g_dropLogged) {
-        g_dropLogged = true;
-        UE_LOGI("prop_food_sync: the watch on the player's drop is registered");
-    }
+void RegisterWatches() {
+    SweepWhiteCopies();
     if (g_watched) return;
     const ue_wrap::facts::Resolved fn = ue_wrap::facts::Resolve(kRowAction);
     if (!fn) return;  // the class loads with the world
@@ -580,7 +597,12 @@ void WatchWhenLoaded() {
 
 PuffballClears GetPuffballClears() { return PuffballClears{g_puffballCleared, g_puffballClearFailed}; }
 
-void Install(coop::net::Session* session) { g_session.store(session, std::memory_order_release); }
+void Install(coop::net::Session* session) {
+    g_session.store(session, std::memory_order_release);
+    RegisterNameWatches();
+    static ue_wrap::class_ready::Group* s_whiteGroup = nullptr;
+    if (!s_whiteGroup) s_whiteGroup = ue_wrap::class_ready::Watch(&kWhiteClassName, 1, &WhiteClassReady, &WhiteClassGone, nullptr);
+}
 
 void Tick() {
     auto* s = g_session.load(std::memory_order_acquire);
@@ -589,7 +611,7 @@ void Tick() {
     const auto now = Clock::now();
     if (now < g_nextPoll) return;
     g_nextPoll = now + kPoll;
-    WatchWhenLoaded();
+    RegisterWatches();
     PollMirrors();
     if (s->role() == coop::net::Role::Host) {
         DrainReleases(*s);

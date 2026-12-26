@@ -10,7 +10,6 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
 #include "ue_wrap/world/game_mode.h"
-#include "ue_wrap/world/game_rules.h"
 
 #include <algorithm>
 #include <atomic>
@@ -51,11 +50,10 @@ R::FString MakeFStr(std::wstring& buf) {
 }
 
 // ---- GameplayStatics save UFunctions (CreateSaveGameObject / SaveGameToSlot /
-//      LoadGameFromSlot / DoesSaveGameExist), resolved once on the CDO. ----------
+//      DoesSaveGameExist), resolved once on the CDO. ----------
 void* g_gsCdo        = nullptr;
 void* g_createFn     = nullptr;
 void* g_saveToSlotFn = nullptr;
-void* g_loadSlotFn   = nullptr;
 void* g_doesExistFn  = nullptr;
 
 bool ResolveGs() {
@@ -64,7 +62,6 @@ bool ResolveGs() {
         void* c = R::ClassOf(g_gsCdo);
         if (c && !g_createFn)     g_createFn     = R::FindFunction(c, L"CreateSaveGameObject");
         if (c && !g_saveToSlotFn) g_saveToSlotFn = R::FindFunction(c, L"SaveGameToSlot");
-        if (c && !g_loadSlotFn)   g_loadSlotFn   = R::FindFunction(c, P::name::LoadGameFromSlotFn);
         if (c && !g_doesExistFn)  g_doesExistFn  = R::FindFunction(c, L"DoesSaveGameExist");
     }
     return g_gsCdo && g_createFn && g_saveToSlotFn && g_doesExistFn;
@@ -104,22 +101,6 @@ void ResolveSlotOffsets() {
     }
 }
 
-// The dev observer of the rules write (SetRulesWriteProbe): game thread only, set and read there.
-RulesWrittenFn g_rulesWritten = nullptr;
-int            g_pointsDelta  = 0;
-
-// What a write that took or failed tells the observer, and the non-rule change a red arm asks for just
-// before the save: Points moved by the probe's delta.
-void ProbeBeforeSave(void* save) {
-    if (g_pointsDelta == 0 || !save) return;
-    ResolveSlotOffsets();
-    if (g_off.points < 0) { UE_LOGW("save_browser: probe -- Points unresolved, not moved"); return; }
-    *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(save) + g_off.points) += g_pointsDelta;
-    UE_LOGW("save_browser: [dev] probe -- Points moved by %d before the save", g_pointsDelta);
-}
-void ProbeAfterSave(const std::wstring& slot, bool saved) {
-    if (g_rulesWritten) g_rulesWritten(slot, saved);
-}
 
 template <class T>
 T ReadField(void* obj, int32_t off, T fallback = T{}) {
@@ -197,7 +178,7 @@ struct SlotCdoDefaults {
 // buffer is read once and pinned.
 // The engine's answer is asked once, on the game thread, and kept: any thread reads the kept answer (the bulk worker that
 // stages a received save does), and a thread that is not the game thread before the answer exists gets an empty one. A
-// failed ask is final and said once, so nothing walks the object array again on every call.
+// failed ask is final and said once, so nothing is asked again on every call.
 std::mutex g_dirLock;
 std::wstring g_dir;          // the kept answer, under g_dirLock
 bool g_dirFailed = false;    // the ask failed for good, under g_dirLock
@@ -450,8 +431,8 @@ void ParseScanList(const std::vector<ScanItem>& items, const SlotCdoDefaults& de
 
     out.swap(mains);
     for (const SaveInfo& r : out) {
-        UE_LOGI("save_browser:   '%ls' mode=%d(%ls) day=%d pts=%d hp=%.0f/%.0f ver='%ls' backups=%zu",
-                r.slot.c_str(), r.mode, r.modeLabel.c_str(), r.day, r.points, r.health, r.maxHealth,
+        UE_LOGI("save_browser:   '%s' mode=%d(%ls) day=%d pts=%d hp=%.0f/%.0f ver='%ls' backups=%zu",
+                log::Text(r.slot).c_str(), r.mode, r.modeLabel.c_str(), r.day, r.points, r.health, r.maxHealth,
                 r.version.c_str(), r.backups.size());
     }
 }
@@ -480,40 +461,6 @@ bool SlotExists(const std::wstring& slot) {
     return f.Get<bool>(L"ReturnValue");
 }
 
-void SetRulesWriteProbe(RulesWrittenFn after, int pointsDelta) {
-    g_rulesWritten = after;
-    g_pointsDelta  = pointsDelta;
-}
-
-DefaultCmp CompareToSlotDefault(const std::wstring& name, const std::wstring& type, const std::vector<uint8_t>& payload) {
-    void* cdo = R::FindClassDefaultObject(L"saveSlot_C");
-    void* cls = cdo ? R::ClassOf(cdo) : nullptr;
-    const int32_t off = cls ? R::FindPropertyOffset(cls, name.c_str()) : -1;
-    if (off < 0) return DefaultCmp::Unjudged;
-    const uint8_t* at = reinterpret_cast<const uint8_t*>(cdo) + off;
-    const auto same = [&](const void* p, size_t n) {
-        return payload.size() == n && std::memcmp(p, payload.data(), n) == 0 ? DefaultCmp::Equal : DefaultCmp::Differs;
-    };
-    if (type == L"IntProperty" || type == L"FloatProperty") return same(at, 4);
-    if (type == L"ByteProperty" && payload.size() == 1) return same(at, 1);
-    if (type == L"BoolProperty") {
-        int32_t bOff = -1;
-        uint8_t mask = 0;
-        if (!R::FindBoolProperty(cls, name.c_str(), bOff, mask) || bOff < 0) return DefaultCmp::Unjudged;
-        const uint8_t want = (reinterpret_cast<const uint8_t*>(cdo)[bOff] & mask) ? 1 : 0;
-        return same(&want, 1);
-    }
-    if (type == L"StrProperty" || type == L"NameProperty") {
-        std::wstring held;
-        if (!gvas_meta::DecodeFString(payload, held)) return DefaultCmp::Unjudged;
-        const std::wstring def = type == L"StrProperty"
-                                     ? FStrToW(*reinterpret_cast<const R::FString*>(at))
-                                     : R::ToString(*reinterpret_cast<const R::FName*>(at));
-        return held == def ? DefaultCmp::Equal : DefaultCmp::Differs;
-    }
-    return DefaultCmp::Unjudged;
-}
-
 bool DeleteSlot(const std::wstring& slot) {
     if (slot.empty() || !ResolveGs()) return false;
     void* const fn = R::FindFunction(R::ClassOf(g_gsCdo), L"DeleteGameInSlot");
@@ -524,12 +471,11 @@ bool DeleteSlot(const std::wstring& slot) {
     f.SetRaw(L"SlotName", &fs, sizeof(fs));
     f.Set<int32_t>(L"UserIndex", 0);
     const bool ok = Call(g_gsCdo, f) && f.Get<bool>(L"ReturnValue");
-    UE_LOGI("save_browser: DeleteGameInSlot('%ls') -> %s", slot.c_str(), ok ? "ok" : "refused");
+    UE_LOGI("save_browser: DeleteGameInSlot('%s') -> %s", ue_wrap::log::Text(slot).c_str(), ok ? "ok" : "refused");
     return ok;
 }
 
-bool CreateNamedSave(const std::wstring& name, uint8_t mode, std::wstring& outSlot,
-                     const std::vector<std::pair<std::string, std::string>>& rules) {
+bool CreateNamedSave(const std::wstring& name, uint8_t mode, std::wstring& outSlot) {
     outSlot.clear();
     if (name.empty()) { UE_LOGW("save_browser: CreateNamedSave -- empty name"); return false; }
     if (!ResolveGs()) { UE_LOGW("save_browser: CreateNamedSave -- GameplayStatics not resolved"); return false; }
@@ -542,7 +488,7 @@ bool CreateNamedSave(const std::wstring& name, uint8_t mode, std::wstring& outSl
     }
     const std::wstring slot = prefix + name;
     if (SlotExists(slot)) {
-        UE_LOGW("save_browser: CreateNamedSave -- slot '%ls' already exists (name taken)", slot.c_str());
+        UE_LOGW("save_browser: CreateNamedSave -- slot '%s' already exists (name taken)", ue_wrap::log::Text(slot).c_str());
         return false;
     }
 
@@ -573,10 +519,6 @@ bool CreateNamedSave(const std::wstring& name, uint8_t mode, std::wstring& outSl
         UE_LOGI("save_browser: CreateNamedSave -- stamped Version '%ls'", FStrToW(ver).c_str());
     }
 
-    // The rules the player chose go into the fresh save before it is written, as the game's slot
-    // menu does for a new game (ui_saveSlots).
-    if (!rules.empty()) ue_wrap::game_rules::WriteSavedRules(save, rules);
-
     // SaveGameToSlot(save, "<prefix><name>", 0) -> writes <slot>.sav NOW (persist at create).
     std::wstring buf = slot;
     R::FString fs = MakeFStr(buf);
@@ -588,22 +530,19 @@ bool CreateNamedSave(const std::wstring& name, uint8_t mode, std::wstring& outSl
         f.Set<int32_t>(L"UserIndex", 0);
         if (!Call(g_gsCdo, f)) {
             UE_LOGE("save_browser: SaveGameToSlot call failed");
-            if (!rules.empty()) ProbeAfterSave(slot, false);   // the slot name is fixed: the observer knows what to clean
             return false;
         }
         ok = f.Get<bool>(L"ReturnValue");
     }
-    if (!rules.empty()) ProbeAfterSave(slot, ok);
-    if (!ok) { UE_LOGW("save_browser: SaveGameToSlot('%ls') returned false", slot.c_str()); return false; }
+    if (!ok) { UE_LOGW("save_browser: SaveGameToSlot('%s') returned false", ue_wrap::log::Text(slot).c_str()); return false; }
 
     outSlot = slot;
-    UE_LOGI("save_browser: CreateNamedSave -- created + persisted '%ls' (mode=%u)",
-            slot.c_str(), static_cast<unsigned>(mode));
+    UE_LOGI("save_browser: CreateNamedSave -- created + persisted '%s' (mode=%u)",
+            ue_wrap::log::Text(slot).c_str(), static_cast<unsigned>(mode));
     return true;
 }
 
-bool CreateNamedSaveUnique(const std::wstring& baseName, uint8_t mode, std::wstring& outSlot,
-                           const std::vector<std::pair<std::string, std::string>>& rules) {
+bool CreateNamedSaveUnique(const std::wstring& baseName, uint8_t mode, std::wstring& outSlot) {
     outSlot.clear();
     if (baseName.empty()) {
         UE_LOGW("save_browser: CreateNamedSaveUnique -- empty base name");
@@ -623,86 +562,11 @@ bool CreateNamedSaveUnique(const std::wstring& baseName, uint8_t mode, std::wstr
         std::wstring name = baseName;
         if (n > 1) name += L" " + std::to_wstring(n);
         if (SlotExists(prefix + name)) continue;
-        return CreateNamedSave(name, mode, outSlot, rules);
+        return CreateNamedSave(name, mode, outSlot);
     }
-    UE_LOGW("save_browser: CreateNamedSaveUnique -- '%ls' and 98 numbered variants all exist",
-            baseName.c_str());
+    UE_LOGW("save_browser: CreateNamedSaveUnique -- '%s' and 98 numbered variants all exist",
+            ue_wrap::log::Text(baseName).c_str());
     return false;
-}
-
-namespace {
-// LoadGameFromSlot(slot), the game's own read of a save. Null when the call fails or the slot holds
-// nothing. Game thread.
-void* LoadSlotObject(const std::wstring& slot, R::FString& nameOut, std::wstring& nameBuf) {
-    nameBuf = slot;
-    nameOut = MakeFStr(nameBuf);
-    ParamFrame f(g_loadSlotFn);
-    f.SetRaw(L"SlotName", &nameOut, sizeof(nameOut));
-    f.Set<int32_t>(L"UserIndex", 0);
-    if (!Call(g_gsCdo, f)) return nullptr;
-    void* save = f.Get<void*>(L"ReturnValue");
-    return (save && R::IsLive(save)) ? save : nullptr;
-}
-}  // namespace
-
-bool ApplyRulesToSlot(const std::wstring& slot,
-                      const std::vector<std::pair<std::string, std::string>>& rules) {
-    if (rules.empty()) return true;
-    if (slot.empty() || !ResolveGs() || !g_loadSlotFn) {
-        UE_LOGE("save_browser: rules write into '%ls' -- the save system is not resolved (slot empty=%d)",
-                slot.c_str(), slot.empty() ? 1 : 0);
-        return false;
-    }
-
-    // The game's own rules editor (ui_saveSlots.rulesSaved) sets the loaded save's localGameRules and
-    // saves it back to its slot; the same verbs here, at menu time, before the world loads from it. Engine
-    // calls: game thread only.
-    UE_LOGI("save_browser: rules write into '%ls' -- %zu rule(s) asked", slot.c_str(), rules.size());
-    R::FString fs{};
-    std::wstring buf;
-    void* save = LoadSlotObject(slot, fs, buf);
-    if (!save) {
-        UE_LOGE("save_browser: rules write into '%ls' -- LoadGameFromSlot gave no save; the file is untouched",
-                slot.c_str());
-        return false;
-    }
-
-    int written = 0;
-    for (const ue_wrap::game_rules::RuleWrite& w : ue_wrap::game_rules::WriteSavedRules(save, rules))
-        if (w.result == ue_wrap::game_rules::WriteResult::Written) ++written;
-    if (written == 0) {
-        // Nothing the player chose took: saving would only rewrite the file as it was, claiming a change.
-        UE_LOGE("save_browser: rules write into '%ls' -- 0 of %zu rule(s) could be written; the file is not saved",
-                slot.c_str(), rules.size());
-        return false;
-    }
-    ProbeBeforeSave(save);
-
-    ParamFrame sf(g_saveToSlotFn);
-    sf.Set<void*>(L"SaveGameObject", save);
-    sf.SetRaw(L"SlotName", &fs, sizeof(fs));
-    sf.Set<int32_t>(L"UserIndex", 0);
-    if (!Call(g_gsCdo, sf)) {
-        UE_LOGE("save_browser: rules write into '%ls' -- the SaveGameToSlot call failed; the file may not be intact",
-                slot.c_str());
-        ProbeAfterSave(slot, false);
-        return false;
-    }
-    const bool saved = sf.Get<bool>(L"ReturnValue");
-    ProbeAfterSave(slot, saved);
-    if (saved) UE_LOGI("save_browser: rules write into '%ls' -- SaveGameToSlot took, the file is rewritten", slot.c_str());
-    else UE_LOGE("save_browser: rules write into '%ls' -- SaveGameToSlot returned false; the file may not be intact",
-                 slot.c_str());
-    return saved;
-}
-
-bool ReadSlotRules(const std::wstring& slot, std::vector<ue_wrap::game_rules::RuleField>& out) {
-    out.clear();
-    if (slot.empty() || !ResolveGs() || !g_loadSlotFn) return false;
-    R::FString fs{};
-    std::wstring buf;
-    void* save = LoadSlotObject(slot, fs, buf);
-    return save && ue_wrap::game_rules::ReadFromSaveObject(save, out);
 }
 
 bool RefreshAsync() {
@@ -729,7 +593,23 @@ bool RefreshAsync() {
         }
         std::thread([items, def] {
             std::vector<SaveInfo> v;
-            ParseScanList(*items, *def, v);
+            // An exception escaping a detached thread is std::terminate; the list on screen stays and a refresh is free again.
+            const auto stopped = [](const char* what) {
+                UE_LOGW("save_browser: the save scan stopped on an exception: %s", ue_wrap::log::Text(what).c_str());
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_status = kStatusNotReady;
+                ++g_rev;
+                g_scanning.store(false, std::memory_order_release);
+            };
+            try {
+                ParseScanList(*items, *def, v);
+            } catch (const std::exception& e) {
+                stopped(e.what());
+                return;
+            } catch (...) {
+                stopped("an unknown error");
+                return;
+            }
             size_t totalBackups = 0;
             for (const auto& s : v) totalBackups += s.backups.size();
             std::lock_guard<std::mutex> lk(g_mu);

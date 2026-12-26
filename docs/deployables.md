@@ -54,12 +54,14 @@ was switched off before, and no client got the pop-up), but its pickup is refuse
 hook's save key (`HookRetrieve`). The host takes its hook away without a drop when either end is within 200 uu of the
 sender's puppet, with the authority's pads, and tells every client the hook is gone, naming the taker; the taker's
 copy then runs the game's own pickup, so the item lands in that player's inventory, or at its feet when the inventory
-is full, and every other copy goes. The host player's own pickup runs the game's and is told the same way: a copy a
-joiner's save loaded has no other word that the hook went. A refused request is answered to its sender alone and the
+is full, and every other copy goes. Any other end of a hook on the host -- the host player's own
+pickup, a lifespan, its anchor prop's destroy -- is heard at the engine's end of play (`coop/element/death_seam`, the
+save key read as the hook goes) and told the same way, with no taker: a copy a joiner's save loaded has no other word
+that the hook went `[?]`. A refused request is answered to its sender alone and the
 copy stays; a client asks once per hook until the host's word for it comes, then may press again
 (`coop/items/hook_retrieve`). A joiner's save is a photograph and the word is not sent to a slot before its world-ready,
-so the host keeps the keys of the anchored hooks standing when each save is cut and, in that slot's connect replay, names
-gone to it alone each one it has released, as the join's removes do for props (`join_window_baseline`). `[V]` on the rig (`coop/dev/hook_retrieve_drill`): a client takes
+so from each save's cut to that slot's connect replay the host keeps the key of every hook that ends, and names each
+gone to that slot alone, as the join's removes do for props (`join_window_baseline`). `[V]` on the rig (`coop/dev/hook_retrieve_drill`): a client takes
 a mirror and a save-loaded copy, and the host takes its hook while the client holds each kind of copy; the reds fail,
 `nocollision` with no pose of the aim fan putting the client's look on its copy, the reported symptom, and
 `clientruns` in the press's own tick, with nothing asked of the host while the copy and an item are already there.
@@ -179,7 +181,7 @@ standing on every peer.
 | `HookDestroy` | the owner to all, or the host for a leaver | that hook is gone |
 | `HookAnchorCommit` | a client to the host | the anchored hook's own save record, chunked |
 | `HookAnchored` | the host to all | an anchored hook exists, as the same record |
-| `HookRetrieve` | a client to the host (op 0); the host to all (op 1) | an anchored hook's save key: a client's pickup of it; or that it is gone, and whose pickup it was |
+| `HookRetrieve` | a client to the host (op 0); the host to all (op 1) | an anchored hook's save key: a client's pickup of it; or that it is gone, however it ended, and whose pickup it was |
 | `GroundHoseState` | the host to all | a finished hose's own record, or its key when it went; chunked |
 | `GroundHoseIntent` | a client to the host | a hose its player finished or changed, as its record, or took up; chunked |
 | `BuildState` | the host to all | a nail's, a custom wall's, a poster's, a rug's, a sticker's, a string of lights', a faucet's or a candle's own record, or its key when it went; chunked |
@@ -283,6 +285,12 @@ returns and its start and speed go to the host (GarbageShot, `coop/props/garbage
 the shooter's body; the host's clump, and the chip pile it lands as, cross as the host's. A rolling snowball's snowman is a
 conversion asked of the host (`coop/props/prop_act_request`): the host's snowman is a world actor every peer mirrors.
 `[V]` (`births2`, three peers): two client shots became two host piles on every peer; slot 1's snowman stood on all three.
+A snowman's look (stage and decorations) that reaches a client before its copy exists, as a joiner's snapshot does, is
+held and written when the copy is born (`coop/world/world_actor_mirror`). A client's copy wears down and breaks only by its
+own player's blow (its body, or a prop it holds or threw), which is asked of the host; any other blow on the copy is that
+machine's physics alone and is dropped. `[V]` (`auditleft`, three peers: client2 joined after the decoration and saw stage 2
+with hat and face; slot 1's own snowball grew the host's snowman for all three; a hard blow by the host's puppet on slot 1's
+copy left it standing, slot 1's own blow broke it on every peer).
 A Firetank's gas tank fills a held gas can from its `fuel`. A client's fill runs on its own copy and the fuel it took is
 asked of the host (op 29), whose sweep names the tank's fuel to every peer (kind 36). `[V]` (`states`, three peers): slot 1
 took 100 of the host's 500 and every copy held 400.
@@ -324,11 +332,11 @@ stars are removed when its use returns and asked of the host (a hosted shot, `co
 every peer mirrors. `[V]` (`stars`, three peers): slot 1's stars stood on the host and both clients.
 A held evil Erie hold's hits are its holder's (each throws a small fireball at the holder); its 100th drags it off as an
 `erieDrag_C`. A client holder's drag is removed and asked of the host as a shot is, and a host holder's is caught as the
-Erie hold's own births are (`kExSpawnSources`); the host's drag is a world actor every peer mirrors. `[V]` (`evilerie`,
+Erie hold's own births are (`coop/world/shared_births`); the host's drag is a world actor every peer mirrors. `[V]` (`evilerie`,
 three peers): slot 1's 100th hit left the host's drag, mirrored on slot 1 until the host's ended.
 A bunny egg's last bite (`eaten`) starts the easter bunny's anger (a `bunnySpawner_C`, if none runs). A client's is refused
 on its machine and asked of the host (op 38), whose spawner mints the angry bunny and the bunny its lasers, world actors
-every peer mirrors (both in `kExSpawnSources`); the bunny hunts the host's player. `[V]` (`bunny`, three peers): slot 1's
+every peer mirrors (both the host's births, `coop/world/shared_births`); the bunny hunts the host's player. `[V]` (`bunny`, three peers): slot 1's
 four bites started the host's spawner, and the bunny and its lasers stood on both clients.
 A custom plank (`customPlank_C`) is an Aprop_C whose construction never mints a Key, so no plank crossed, the saw's halves
 included. It now takes a synthetic Key at its birth (`coop/props/prop_synth_key`), on the host and for a client's own cut,

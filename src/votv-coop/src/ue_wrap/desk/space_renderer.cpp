@@ -17,13 +17,15 @@
 #include "ue_wrap/desk/space_renderer.h"
 
 #include "ue_wrap/core/call.h"
+#include "ue_wrap/core/class_ready.h"
 #include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/kismet_timer.h"
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/engine/engine_component.h"
+#include "ue_wrap/engine/widget_values.h"
 
-#include <chrono>
 #include <cstring>
 
 namespace ue_wrap::space_renderer {
@@ -56,66 +58,62 @@ int32_t g_offMovement = -1;   // FVector2D movement -- the cursor glide integrat
 // (No coords/coords_rot/move_* offsets: dead bytecode -- the dish aim lives
 // on the ui_coordinates widget, handled by ue_wrap::console_desk.)
 
-void* g_uiSignalCls = nullptr;
 int32_t g_offWidgetLifeTime = -1;     // ui_signal_C::LifeTime (the countdown divisor)
 int32_t g_offWidgetMaxLifetime = -1;  // ui_signal_C::MaxLifetime
 int32_t g_offWidgetAlpha = -1;        // ui_signal_C::Alpha (THE 1->0 expiry countdown)
 int32_t g_offWidgetDirection = -1;    // ui_signal_C::Direction (catch-gate parity)
 int32_t g_offWidgetDynmat = -1;       // ui_signal_C::dynmat (the dot's material instance)
-void* g_widgetSetRenderScaleFn = nullptr;  // UWidget::SetRenderScale
 
 void* g_addSignalFn = nullptr;
 void* g_deleteSignalFn = nullptr;
 void* g_spawnSignalFn = nullptr;
 
-std::chrono::steady_clock::time_point g_nextResolve{};
-bool g_coreResolved = false;
+class_ready::Group* g_group = nullptr;
 
-void ResolvePass() {
-    const auto now = std::chrono::steady_clock::now();
-    if (now < g_nextResolve) return;
-    g_nextResolve = now + std::chrono::seconds(2);
-
-    if (!g_cls) g_cls = R::FindClass(L"spaceRenderer_C");
-    if (!g_cls) return;
-    if (g_offSignals < 0)   g_offSignals   = R::FindPropertyOffset(g_cls, L"signals");
-    if (g_offSignalsA < 0)  g_offSignalsA  = R::FindPropertyOffset(g_cls, L"signals_a");
-    if (g_offMovement < 0)  g_offMovement  = R::FindPropertyOffset(g_cls, L"movement");
-    if (!g_addSignalFn)    g_addSignalFn    = R::FindFunction(g_cls, L"addSignal");
-    if (!g_deleteSignalFn) g_deleteSignalFn = R::FindFunction(g_cls, L"deleteSignal");
-    if (!g_spawnSignalFn)  g_spawnSignalFn  = R::FindFunction(g_cls, L"spawnSignal");
-
-    if (!g_uiSignalCls) g_uiSignalCls = R::FindClass(L"ui_signal_C");
-    if (g_uiSignalCls) {
-        if (g_offWidgetLifeTime < 0)
-            g_offWidgetLifeTime = R::FindPropertyOffset(g_uiSignalCls, L"LifeTime");
-        if (g_offWidgetMaxLifetime < 0)
-            g_offWidgetMaxLifetime = R::FindPropertyOffset(g_uiSignalCls, L"MaxLifetime");
-        if (g_offWidgetAlpha < 0)
-            g_offWidgetAlpha = R::FindPropertyOffset(g_uiSignalCls, L"Alpha");
-        if (g_offWidgetDirection < 0)
-            g_offWidgetDirection = R::FindPropertyOffset(g_uiSignalCls, L"Direction");
-        if (g_offWidgetDynmat < 0)
-            g_offWidgetDynmat = R::FindPropertyOffset(g_uiSignalCls, L"dynmat");
-    }
-    if (!g_widgetSetRenderScaleFn) {
-        if (void* wc = R::FindClass(L"Widget"))
-            g_widgetSetRenderScaleFn = R::FindFunction(wc, L"SetRenderScale");
-    }
-
+// The renderer and the signal widget are loaded, and again each time either is listed anew (class_ready). Refused when a
+// member of the core set is missing: the lane stays off for this listing.
+bool OnReady(void*, void* const* classes) {
+    g_cls = classes[0];
+    void* const sigCls = classes[1];
+    g_offSignals   = R::FindPropertyOffset(g_cls, L"signals");
+    g_offSignalsA  = R::FindPropertyOffset(g_cls, L"signals_a");
+    g_offMovement  = R::FindPropertyOffset(g_cls, L"movement");
+    g_addSignalFn    = R::FindFunction(g_cls, L"addSignal");
+    g_deleteSignalFn = R::FindFunction(g_cls, L"deleteSignal");
+    g_spawnSignalFn  = R::FindFunction(g_cls, L"spawnSignal");
+    g_offWidgetLifeTime = R::FindPropertyOffset(sigCls, L"LifeTime");
+    g_offWidgetMaxLifetime = R::FindPropertyOffset(sigCls, L"MaxLifetime");
+    g_offWidgetAlpha = R::FindPropertyOffset(sigCls, L"Alpha");
+    g_offWidgetDirection = R::FindPropertyOffset(sigCls, L"Direction");
+    g_offWidgetDynmat = R::FindPropertyOffset(sigCls, L"dynmat");
     const bool core = g_offSignals >= 0 && g_offSignalsA >= 0 &&
                       g_addSignalFn && g_deleteSignalFn && g_spawnSignalFn &&
                       g_offWidgetLifeTime >= 0 && g_offWidgetMaxLifetime >= 0 &&
                       g_offWidgetAlpha >= 0 && g_offWidgetDirection >= 0;
-    if (core && !g_coreResolved) {
-        g_coreResolved = true;
-        UE_LOGI("space_renderer: resolved (signals=0x%X signals_a=0x%X "
-                "widget A/L/M/D=0x%X/0x%X/0x%X/0x%X clearTimer=%s)",
-                g_offSignals, g_offSignalsA,
-                g_offWidgetAlpha, g_offWidgetLifeTime, g_offWidgetMaxLifetime,
-                g_offWidgetDirection,
-                kismet_timer::Resolved() ? "yes" : "NO (sweep-only suppression)");
+    if (!core) {
+        UE_LOGW("space_renderer: a member is missing (renderer signals=%d signals_a=%d add=%d del=%d spawn=%d; widget "
+                "life=%d max=%d alpha=%d dir=%d) -- the lane stays off for this listing",
+                g_offSignals, g_offSignalsA, g_addSignalFn ? 1 : 0, g_deleteSignalFn ? 1 : 0, g_spawnSignalFn ? 1 : 0,
+                g_offWidgetLifeTime, g_offWidgetMaxLifetime, g_offWidgetAlpha, g_offWidgetDirection);
+        return false;
     }
+    UE_LOGI("space_renderer: resolved (signals=0x%X signals_a=0x%X "
+            "widget A/L/M/D=0x%X/0x%X/0x%X/0x%X clearTimer=%s)",
+            g_offSignals, g_offSignalsA,
+            g_offWidgetAlpha, g_offWidgetLifeTime, g_offWidgetMaxLifetime,
+            g_offWidgetDirection,
+            kismet_timer::Resolved() ? "yes" : "NO (sweep-only suppression)");
+    return true;
+}
+
+// Drops every offset and verb, the class and the instance found through it.
+void OnGone(void*) {
+    g_cls = nullptr;
+    g_instance = nullptr;
+    g_instanceIdx = -1;
+    g_offSignals = g_offSignalsA = g_offMovement = -1;
+    g_offWidgetLifeTime = g_offWidgetMaxLifetime = g_offWidgetAlpha = g_offWidgetDirection = g_offWidgetDynmat = -1;
+    g_addSignalFn = g_deleteSignalFn = g_spawnSignalFn = nullptr;
 }
 
 TArrayView* Rows(void* inst) {
@@ -199,16 +197,8 @@ void PushAddedWidgetVisuals(void* widget, const SignalRow& w) {
             ue_wrap::engine::SetScalarParameterValue(dynmat, L"pingSpeed", w.lifeTime / 180.f);
         }
     }
-    if (g_widgetSetRenderScaleFn) {
-        // The widget's own scale-from-strength step: SetRenderScale(MakeVector2D(strength,
-        // strength)).
-        ue_wrap::ParamFrame f(g_widgetSetRenderScaleFn);
-        if (f.valid()) {
-            struct { float X, Y; } sc{ w.strength, w.strength };
-            if (f.SetRaw(L"Scale", &sc, sizeof(sc)))
-                ue_wrap::Call(widget, f);
-        }
-    }
+    // The widget's own scale-from-strength step: SetRenderScale(MakeVector2D(strength, strength)).
+    ue_wrap::umg::SetRenderScale(widget, w.strength);
 }
 
 bool DeleteByWidget(void* inst, void* widget) {
@@ -222,15 +212,18 @@ bool DeleteByWidget(void* inst, void* widget) {
 }  // namespace
 
 bool EnsureResolved() {
-    ResolvePass();
-    return g_coreResolved;
+    if (!g_group) {
+        static const wchar_t* const kNames[] = {L"spaceRenderer_C", L"ui_signal_C"};
+        g_group = class_ready::Watch(kNames, 2, &OnReady, &OnGone, nullptr);
+    }
+    return class_ready::IsReady(g_group);
 }
 
 void* Instance() {
     if (g_instance && R::IsLiveByIndex(g_instance, g_instanceIdx)) return g_instance;
     g_instance = nullptr;
     if (!g_cls) return nullptr;
-    for (void* obj : R::FindObjectsByClass(L"spaceRenderer_C")) {
+    for (void* obj : object_index::InstancesOf(L"spaceRenderer_C")) {
         if (obj && R::IsLive(obj)) {
             g_instance = obj;
             g_instanceIdx = R::InternalIndexOf(obj);
@@ -243,7 +236,7 @@ void* Instance() {
 bool ReadSignals(std::vector<SignalRow>& out) {
     out.clear();
     void* inst = Instance();
-    if (!inst || !g_coreResolved) return false;
+    if (!inst || !class_ready::IsReady(g_group)) return false;
     TArrayView* rows = Rows(inst);
     TArrayView* wids = Widgets(inst);
     if (rows->num < 0 || rows->num > 256) return false;  // sanity
@@ -268,7 +261,7 @@ bool ReadSignals(std::vector<SignalRow>& out) {
 
 bool ApplySignalSet(const std::vector<SignalRow>& want, ApplyStats& stats) {
     void* inst = Instance();
-    if (!inst || !g_coreResolved) return false;
+    if (!inst || !class_ready::IsReady(g_group)) return false;
 
     // Pass 1: delete local rows not in `want` (collect widgets first --
     // deleteSignal compacts both arrays, invalidating indices).
@@ -331,7 +324,7 @@ bool ApplySignalSet(const std::vector<SignalRow>& want, ApplyStats& stats) {
 
 bool RemoveSignalByIdentity(float x, float y, float z, float frequency) {
     void* inst = Instance();
-    if (!inst || !g_coreResolved) return false;
+    if (!inst || !class_ready::IsReady(g_group)) return false;
     TArrayView* rows = Rows(inst);
     TArrayView* wids = Widgets(inst);
     const int32_t n = rows->num < wids->num ? rows->num : wids->num;

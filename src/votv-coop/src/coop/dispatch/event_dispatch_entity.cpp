@@ -1,7 +1,7 @@
 // coop/dispatch/event_dispatch_entity.cpp -- the entity-lifecycle and held-item reliable kinds:
 // PropStickState, PropRelease, PropSpawn, PropDestroy, PropConvert, PropSnapPos, the
-// owner-entity lane, EntitySpawn and EntityDestroy, GeomOctaEvent, the world-actor pair, PyramidGather and
-// ItemActivate. Each case validates at the trust boundary and hands off to its module. The driven
+// owner-entity lane, EntitySpawn and EntityDestroy, GeomOctaEvent, CreatureShow, the world-actor pair,
+// PyramidGather and ItemActivate. Each case validates at the trust boundary and hands off to its module. The driven
 // prop's kinds are in event_dispatch_prop_drive.cpp. See coop/dispatch/event_dispatch.h.
 
 #include "event_dispatch.h"  // co-located private header (src tree, not include/)
@@ -11,24 +11,25 @@
 
 #include "coop/net/wire_key_util.h"
 #include "coop/player/item_activate.h"
-#include "coop/props/container_break.h"
 #include "coop/session/join_progress.h"
 #include "coop/dev/clump_drill.h"  // OnConvert: the clump birth drill's judge
 #include "coop/dev/dronesack_drill.h"  // NoteWirePropDestroy (the drone sack drill's record)
 #include "coop/dev/letgo_release_delay.h"  // Release: remote_prop::OnRelease, held first on a client when the knob is set
+#include "coop/dev/pile_take_drill.h"  // NoteWireSpawn (the pile take drill's count of pieces)
 #include "coop/creatures/npc_mirror.h"
 #include "coop/creatures/owner_entity_sync.h"
 #include "coop/creatures/walker_state_client.h"
 #include "coop/items/hook_anchor.h"
 #include "coop/items/hook_retrieve.h"
 #include "coop/items/hook_sync.h"  // the hook lane
-#include "coop/element/bind_wait.h"  // Holds: a held convert is no failed spawn
 #include "coop/element/quiescence_drain.h"  // the pending position corrections
 #include "coop/props/save_identity_bind.h"  // UpdateChipHostPos
 #include "coop/player/players_registry.h"
 #include "coop/world/world_actor_sync.h"  // the world-actor mirror receivers
 #include "coop/creatures/piramid_sync.h"      // the PyramidGather receiver
 #include "coop/creatures/geom_octa_relay.h"   // the Geom Octa's decisions replayed on a client
+#include "coop/creatures/creature_show_copy.h"  // a host creature's show, played on its mirror
+#include "coop/creatures/creature_show_wire.h"  // CreatureShow's check
 #include "coop/creatures/orb_authority.h"     // the black orb's encounter, judged by the host
 #include "coop/world/ufo_sync.h"              // the ambient UFOs' paths and the Midas run, the host's
 #include "coop/props/prop_nametag.h"      // a prop's nametag, the host's
@@ -42,7 +43,6 @@
 #include "coop/props/remote_prop_spawn.h"
 #include "coop/props/bracket_position_wait.h"  // OnDestroy: a destroy of a waiting spawn
 #include "coop/props/join_membership_sweep.h"  // HasLoadTailQuiesced
-#include "coop/props/trash_pile_sync.h"
 
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
@@ -227,6 +227,7 @@ bool HandleEntityEvent(net::Session& session,
         if (!coop::prop_element_tracker::SessionIsHost())
             coop::element::quiescence_drain::RetirePendingDestroyFor(p);
         remote_prop_spawn::OnSpawn(p, msg.senderPeerSlot, localPlayer);
+        coop::dev::pile_take_drill::NoteWireSpawn(p, msg.senderPeerSlot);   // [dev] a latched read when off
         // Advance the join loading bar; outside a join this is one relaxed atomic load.
         coop::join_progress::NotePropApplied();
         break;
@@ -261,15 +262,9 @@ bool HandleEntityEvent(net::Session& session,
         }
         // localPlayer is passed so OnDestroy can release a held physics-handle grab of the doomed
         // actor before K2_DestroyActor; the handle would otherwise read a dangling component next
-        // frame. The keyed echo guard for the dispenser-pile counter channel: a wire destroy must
-        // not re-broadcast from our own death watch.
-        if (p.key.len > 0) {
-            if (session.role() == net::Role::Client && msg.senderPeerSlot == 0) coop::walker_state_client::OnHostDestroy(p.key);
-            const std::wstring dkey = coop::net::StringFromWireKey(p.key);
-            coop::trash_pile_sync::NotifyWireDestroy(dkey);
-            // A granted saw cut: the host's copy breaks (the spill is the host's) before the sender's destroy applies.
-            if (session.role() == net::Role::Host) coop::props::container_break::OnClientDestroy(msg.senderPeerSlot, dkey);
-        }
+        // frame.
+        if (p.key.len > 0 && session.role() == net::Role::Client && msg.senderPeerSlot == 0)
+            coop::walker_state_client::OnHostDestroy(p.key);
         coop::dev::dronesack_drill::NoteWirePropDestroy(p.elementId, p.key.data, p.key.len, msg.senderPeerSlot);
         // A spawn waiting for the snapshot bracket's end is dropped by its own eid, or by its key for a key-only destroy.
         coop::props::bracket_position_wait::OnDestroy(p.elementId, p.key);
@@ -319,16 +314,8 @@ bool HandleEntityEvent(net::Session& session,
                     "ranges (senderPeerSlot=%d) -- dropping", p.oldEid, p.newEid, msg.senderPeerSlot);
             break;
         }
-        // OnConvert spawns the pile through the mirror spawn path, which binds it so a later grab
-        // resolves its eid. A null return is a failed spawn (a transient class miss), logged since
-        // the re-grab destroy would not propagate -- unless the convert was held for its eid's
-        // deferred bind (bind_wait), which replays it at the bind: that is no failure.
         coop::dev::clump_drill::OnConvert(p.oldEid, p.kind, p.locX, p.locY, p.locZ);   // [dev] the clump drill's judge, a latched read when off
-        if (!remote_prop::OnConvert(p, localPlayer, msg.senderPeerSlot) &&
-            !coop::element::bind_wait::Holds(p.newEid, static_cast<uint16_t>(net::ReliableKind::PropConvert))) {
-            UE_LOGW("event_feed: PropConvert newEid=%u pile spawn FAILED -- a re-grab of this "
-                    "pile won't propagate its destroy", p.newEid);
-        }
+        remote_prop::OnConvert(p, msg.senderPeerSlot);
         break;
     }
     case net::ReliableKind::PropSnapPos: {
@@ -552,6 +539,14 @@ bool HandleEntityEvent(net::Session& session,
         ue_wrap::game_thread::Post([p] { ::coop::geom_octa_relay::OnEvent(p); });
         break;
     }
+    case net::ReliableKind::CreatureShow: {
+        // HOST->CLIENT: what a host creature showed, checked before anything it names is looked up, and posted as
+        // EntitySpawn's body is, so it runs behind its spawn.
+        net::CreatureShowPayload p{};
+        if (!::coop::creature_show_wire::Take(msg.payload, msg.payloadLen, p)) break;
+        ue_wrap::game_thread::Post([p] { ::coop::creature_show_copy::OnShow(p); });
+        break;
+    }
     case net::ReliableKind::OrbEvent: {
         // HOST->CLIENT: the black orb's encounter, judged by the host (coop/creatures/orb_authority). Exact length.
         if (msg.payloadLen != sizeof(net::OrbEventPayload)) {
@@ -620,7 +615,7 @@ bool HandleEntityEvent(net::Session& session,
         break;
     }
     case net::ReliableKind::PyramidGather: {
-        // The host's pyramid committed a wisp gather; the client replays the native branch on its
+        // The host's pyramid committed a wisp gather; the client runs the game's own commit on its
         // mirrors. Host-authoritative, since only the host runs the pyramid.
         if (msg.payloadLen < sizeof(net::PyramidGatherPayload)) {
             UE_LOGW("event_feed: PyramidGather payload too short (%zu < %zu)",

@@ -234,7 +234,11 @@ DELETE, the deck's drive button and send, the refiner's upload, start and stop -
 machine and sent to the host, which replays it with the presser's puppet when what the button acts
 on matches its own desk; the profile stat it makes goes back to the presser, and its hints, glossary entry
 and sounds go back as `RequesterFeedback`
-(`coop/interactables/desk_verb_intent`, `coop/requester_feedback`). The refiner has one
+(`coop/interactables/desk_verb_intent`, `coop/requester_feedback`). Two signals' saves mint a visitor on the host, the TARDIS
+outside and a Duende on the base toilet; both are shown to every player, joiners included, and the TARDIS leaves everywhere
+once a player's body enters the host's sphere, a client's own sphere being refused (`coop/world/screen_visit_sync`,
+`EventCue` 166-168). `screen_visit_drill` mints the two itself, not by a desk save, and of the players sends only the guest
+in slot 1 into the sphere. `[?]` The refiner has one
 simulator, the host's machine: a client's own `comp_start`, its join's restore of a saved decode
 included, is refused, and a decode a client's start began is that client's, its completion gloss and
 processed signal sent to it. The host streams the refiner's state while decoding, on its edges and on
@@ -286,8 +290,8 @@ console's (`coop/interactables/serverbox_sync`, [#73](https://github.com/Ghezra/
 (`coop/dev/entity_probe`, `srvalert`). The four back plates over those slots are the host's: a
 client's unbolt or bolt, its take-off and its plate set back on its lid are refused and asked of the
 host (`CoverIntent`), which judges the reach and its own desk and runs the change there. A take-off's
-plate is the host's prop, spawned where the plate was for the asker to grab; no desk sets it back
-until it has been held off its lid, and a client's desk never sets a plate back itself (it asks)
+plate is the host's prop, spawned where the plate was and given to the asker's hand
+(`coop/props/hand_give`); no desk sets it back until it has been held off its lid, and a client's desk never sets a plate back itself (it asks)
 once the plate it holds has left its lid and comes back to it. The host sends the plates on change and to a joiner (`CoverState`),
 and a client writes them and repaints through the desk's own `updPanels`; the same lane carries a
 transformer station's door, swung through the station's own `openDoor` (`coop/world/cover_sync`)
@@ -295,8 +299,10 @@ transformer station's door, swung through the station's own `openDoor` (`coop/wo
 bolt each ran on the host and showed on both desks, a client's door press swung both doors, and the
 host's own unbolt and door reached the client). The tape caddy's reel slots are presser-authored edges, and
 its accrual is deterministic and clamped, so instead of a park the host re-snaps it once a second
-(`coop/interactables/tape_caddy_sync`). The stationary PC's power is a presser edge
-(`coop/interactables/laptop_sync`); its disc slot is the host's like a server box's, a peer's
+(`coop/interactables/tape_caddy_sync`). The stationary PC's power is the host's: a client's press of its
+button is an intent the host performs (`coop/interactables/laptop_power_intent`), and the host's level
+is followed on every client with the game's own press (`coop/interactables/laptop_power`) `[?]`. Its
+disc slot is the host's like a server box's, a peer's
 insert or eject a claim the host's canonical answers (`coop/interactables/floppy_slot_sync`); its
 file buffer is edit-script batches the host anchors and answers with a canonical
 (`coop/interactables/laptop_buffer_sync`), on the slot's lane and tagged with the slot's generation,
@@ -385,7 +391,7 @@ measured). Nine of the ten have a row on the laptop's panel, since no widget car
 | the eraser's delete | the host | a client's press as an intent; the host's press and wipe shown on every client's eraser |
 | the tape accrual | each peer, host-adjusted | a one-hertz re-snap |
 | the servers | the host | state driven into each box |
-| a SAT console command that rests on the world | the host, on the terminal it keeps for that console | the typed line up; each console's printed lines and busy state to every peer |
+| a SAT console command that rests on the world | the host, on the terminal it keeps for that console, with or without anyone joined | the typed line up; each console's printed lines and busy state to every peer |
 | the upgrade levels | the host's save, once | not mirrored |
 
 ## Wire messages
@@ -411,7 +417,9 @@ measured). Nine of the ten have a row on the laptop's panel, since no widget car
 | `DrivePayload` | the host to all and to a joiner; a client to the host; the host to that client | a drive's row; a client's own new drive's row; the host's own row, answering a client row it refused |
 | `EraserPressIntent` | a client to the host; the host to all, or to a presser | the eraser's delete, with the drive the presser saw seated; what the host's eraser did, for each client's eraser to show; a press the host refused |
 | `ReelSlot`, `ReelPose` (stream), `ReelEjectIntent` | the presser; the host; a client | slot edges; the corrector; a reel birth |
-| `LaptopState`, `LaptopQuad` | the presser and the host | the power edge and the portable PC's lid; the file buffer, with the slot's generation |
+| `LaptopPowerState`, `LaptopPowerIntent` | the host to all and to a joiner, an answer to its asker alone; a client to the host | the computer's power level; a client's press of its power button |
+| `PortablePcLidState` | a client to the host; the host to every client | a portable PC's lid, by its element id |
+| `LaptopQuad` | the presser and the host | the file buffer, with the slot's generation |
 | `ServerState` | the host to all | the servers' broken set |
 | `SatConsole` | a client to the host; the host to every client | a typed line with its terminal's context; each console's printed lines and busy state, and to a typist alone the answer to a line refused |
 | `DeskShortState`, `DeskShortRequest` | the host to all; a client to the host | the desk shorted (`on` 1); the host's answer to a refused ask, to its sender alone (`on` 0) |
@@ -429,8 +437,8 @@ arrive as canonical rows from the host, and so do the refiner's state and loaded
 joiner's own restore of a saved decode is refused; the desk's two loops are re-sent from component
 truth; a short circuit under way on the host's desk is sent again, and the joiner's desk shorts from the start.
 A joiner never sees a running ping's stage visuals, only its outcome. A joiner gets every SAT console's printed lines and busy state at its world-ready; a
-console's command runs on whoever leaves, and the session's end discards every console's terminal,
-its command stopping there. An eraser press's
+console's command runs on whoever leaves, the last client included, and only the end of the
+host's session discards every console's terminal, its command stopping there. An eraser press's
 show lasts its 3 s and is not replayed; its wipe arrives as the drive's row. The upgrade levels
 arrive with the save and never again.
 
@@ -446,9 +454,10 @@ arrive with the save and never again.
 | A level-3 refiner completion's world trigger (the evil's spawn, the rozship's, the deer's) runs on the host alone; a client sees what that object's own lane carries | `[V]` `coop/interactables/comp_sync`: the host is the one simulator; `[?]` each object's lane |
 | The red phone's ring is per-peer randomness with no lane | `[V]` no lane exists |
 | A client's own write to a drive whose row is still its class default is neither put back nor sent; no client-side writer of such a drive exists in the game (every writer is a verb the host runs, or a drive the client brings in) | `[RD]` the writer census of `prop_drive_C.data_0`; `coop/interactables/drive_payload_sync` |
-| A SAT console command that spawns or destroys a class no lane carries (the rufus, the thiccfus, the llama's soul, the madness, the centipede, the murder kerfur) acts in the host's world only; its typist does not see it | `[V]` no lane exists for those classes |
+| A SAT console command that spawns or destroys a class no lane carries (the rufus, the thiccfus, the llama's soul, the centipede, the murder kerfur) acts in the host's world only; its typist does not see it | `[V]` no lane exists for those classes |
+| The madness combat (`madness.combat`) is the host's event and every player fights it: a client plays a copy of it (the track and the kill count, the host's total, which counts every player's kills), every player gets the five fun guns at their feet, and its grunts spawn about each player, one zone for players within 100 m of one another, each grunt chasing the player it was made beside (`coop/world/madness_sync`). A player whose world is ready during it joins it: its track starts at the host's place and its count at the host's, its zone rolls grunts, and it gets no guns | `[V]` (`coop/dev/entity_probe`, `madness`, three peers: slot 1 300 m off played the track, counted the host's 3 kills, got the five guns with its own ended, and had grunts of its own zone about it; the host's end ended it; red arm `madness_off`: none of it, every grunt about the host; `madness`, client2 joining 21 s in: its copy played from 21 s, counted the host's 3, made no guns and ended with the host) |
 | A client's cheat menu (`uncalib`, `summonvirus`) and a virus its own save starts change only its copy of the dishes' precision, and the copy is put back at its next poll; the virus itself waits on a lane for the desk's `virusEvent` | `[V]` `coop/interactables/dish_calib_sync`; no lane carries `virusEvent` |
-| The fakeGrays event's level trigger (`trigger_fakeLmaos`) breaks its dish's server and zeroes the dish on the machine where an allowed actor enters its volume; on a client the zero is put back and the break stays that client's | `[V]` the chain: the eventer's fakeGrays event arms the volume, whose first object is the trigger; `[?]` whether a client's body on the host's copy fires it |
+| The fakeGrays event's level trigger (`trigger_fakeLmaos`) breaks its dish's server and zeroes the dish on the machine where an allowed actor enters its volume. The event is each player's own: a client's trigger is refused there and asked of the host (ServerRepair, kRepairTrigger, its dish's index), which, with that player's body within 30 m of the trigger, breaks the server and zeroes the dish on its copy; both rows reach every player | `[V]` the chain: the eventer's fakeGrays event arms the volume, whose first object is the trigger; `[V]` drill fakelmaos: a client's trigger breaks the host's server and zeroes its dish on every peer |
 
 ## Code map
 
@@ -459,7 +468,7 @@ arrive with the save and never again.
 | signals, the catch, the dishes | `coop/interactables/signal_sync`, `coop/interactables/signal_wire`, `coop/interactables/signal_catch_sync`, `coop/interactables/dish_sync`, `coop/interactables/dish_calib_sync`, `coop/interactables/download_arm_sync` |
 | the deck and the refiner | `coop/interactables/deck_play_sync`, `coop/interactables/comp_sync` |
 | drives, racks, modules, tapes | `coop/interactables/drive_sync`, `coop/interactables/drive_payload_sync`, `coop/interactables/eraser_press_intent`, `coop/interactables/drive_rack_sync`, `coop/interactables/physmods_sync`, `coop/interactables/tape_caddy_sync` |
-| the laptop, the crate, the database, the servers | `coop/interactables/laptop_sync`, `coop/interactables/floppy_slot_sync`, `coop/interactables/laptop_buffer_sync`, `coop/interactables/floppybox_sync`, `coop/interactables/meadow_db_sync`, `coop/interactables/serverbox_sync` |
+| the laptop, the crate, the database, the servers | `coop/interactables/laptop_power`, `coop/interactables/laptop_power_intent`, `coop/interactables/portable_pc_lid`, `coop/interactables/floppy_slot_sync`, `coop/interactables/laptop_buffer_sync`, `coop/interactables/floppybox_sync`, `coop/interactables/meadow_db_sync`, `coop/interactables/serverbox_sync` |
 | the SAT console | `coop/interactables/sat_console_sync`, `coop/interactables/sat_console_table` |
 | the engine wrappers | `ue_wrap/desk/` (the dish, the console, the coordinate panel, the refiner pane, the drive chain, the tape caddy, the modules, the saved signals, the database, the audio, the SAT console) |
 | the join seeds | `coop/session/join_seed` |

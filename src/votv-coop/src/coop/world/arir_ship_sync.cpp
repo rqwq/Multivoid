@@ -8,6 +8,7 @@
 #include "coop/net/session.h"
 #include "coop/world/spawn_authority.h"
 
+#include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
@@ -85,7 +86,7 @@ sg::Verdict OnFadeEndPre(const sg::Call& call) {
 void* ShipNear(float x, float y, float z) {
     void* best = nullptr;
     float bestD = 1e18f;
-    for (void* o : R::FindObjectsByClass(kShipClass)) {
+    for (void* o : ue_wrap::object_index::InstancesOf(kShipClass)) {
         ue_wrap::FVector at{};
         if (!o || !R::IsLive(o) || R::NameStartsWith(R::NameOf(o), L"Default__") ||
             !ue_wrap::engine::TryGetActorLocation(o, at))
@@ -98,20 +99,15 @@ void* ShipNear(float x, float y, float z) {
 
 }  // namespace
 
-void Install(N::Session* session) { g_session.store(session, std::memory_order_release); }
-
-void Tick() {
-    if (g_registered && g_fadeEndRegistered) return;
-    N::Session* const s = g_session.load(std::memory_order_acquire);
-    if (!s || !s->running()) return;
-    static uint64_t nextTry = 0;
-    if (Now() < nextTry) return;
-    nextTry = Now() + 1000;
+void Install(N::Session* session) {
+    g_session.store(session, std::memory_order_release);
     if (!g_registered && (g_registered = sg::WatchName(kRowAppear, kTag, nullptr, &OnPost)))
         UE_LOGI("arir_ship: the Ariral ship's appear is watched");
     if (!g_fadeEndRegistered && (g_fadeEndRegistered = sg::WatchName(kRowFadeEnd, kTagFadeEnd, &OnFadeEndPre, nullptr)))
         UE_LOGI("arir_ship: the Ariral ship's fade end is watched (a client's mails nothing)");
+    if (!g_registered || !g_fadeEndRegistered) UE_LOGE("arir_ship: the gate took no watch on the ship's appear or fade end");
 }
+
 
 bool OnCue(const N::EventCuePayload& p) {
     if (p.cueId != kCueArirShip) return false;
@@ -136,7 +132,7 @@ bool OnCue(const N::EventCuePayload& p) {
 void SendJoin(int slot) {
     N::Session* const s = g_session.load(std::memory_order_acquire);
     if (!s || s->role() != N::Role::Host) return;
-    for (void* o : R::FindObjectsByClass(kShipClass)) {
+    for (void* o : ue_wrap::object_index::InstancesOf(kShipClass)) {
         if (!o || !R::IsLive(o) || R::NameStartsWith(R::NameOf(o), L"Default__") || !Visible(o)) continue;
         N::EventCuePayload p;
         if (Cue(o, p)) s->SendReliableToSlot(slot, N::ReliableKind::EventCue, &p, sizeof(p));

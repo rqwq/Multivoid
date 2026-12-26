@@ -2,10 +2,9 @@
 // same way, so the wire names a sound by its place in the table and never by a path.
 //
 // An entry is every distinct sound the game's `list_physSound` table names in its impact column (what a melee hit plays
-// for the struck material, and a prop's physics impact for the surface it struck),
-// plus the vent knocker's knock, the church's bell, a scrubbed grime decal's squelch and the
-// sounds a hand item plays to its own player alone (a mop's or a sponge's dip, a bucket's scoop, its
-// water thrown out, its fuel poured, the effect items' fire sound and the RPG's mode switch). The entries are sorted by path, so the
+// for the struck material, and a prop's physics impact for the surface it struck), plus the vent knocker's knock, the
+// church's bell, a lightning analyzer's spark, a scrubbed grime decal's squelch, the sounds a hand item plays to its own player alone (a mop's dip, a
+// bucket's scoop, the RPG's mode switch) and every row of coop/world/act_sounds. Sorted by path, the
 // order is the same on every peer whatever order the game's table stores its rows in, and a peer's table is identified
 // by a digest of the paths (FNV-1a over the sorted paths joined by newlines): a receiver whose own digest differs drops
 // the sound. Each entry carries what the game does with it: the callers that play it, its attenuation, and the volume and
@@ -23,27 +22,29 @@
 namespace coop::sound_catalog {
 
 // The Blueprint callers a sound may come from, as bits.
-enum Caller : uint8_t {
+enum Caller : uint16_t {
     kAttack = 1,   // mainPlayer_C::attack: the struck material's impact sound, from the player's own machine
     kKnock  = 2,   // kocker_C::knock: the vent knocker, an actor of the host's world
     kBell   = 4,   // church_C's bell, an actor of the host's world
     kGrime  = 8,   // grime_C's clean: a scrubbed decal's squelch, from the machine whose player cleaned it
     kHand   = 16,  // a held item's PlaySound2D, sent placed at its player, from its machine
-    kArir   = 32,  // npc_arirFollower_C's ubergraph (the lantern prank's slapper too): an actor of the host's world
+    kSpark  = 32,  // lightningHeightAnalyzer_C's sparks, an actor of the host's world
+    kArir   = 256, // npc_arirFollower_C's ubergraph: the door it punches, an actor of the host's world
     kImpact = 64,  // comp_physicsImpact_C's ubergraph (hitcpp): a prop's landing or knock, from the host's physics
+    kAct    = 128, // a player's act on its body or a device (coop/world/act_sounds), from its machine
 };
 
 struct Entry {
     std::wstring   path;         // the sound's object path (ue_wrap::object_path::Of)
-    uint8_t        callers;      // the Caller bits allowed to play it
+    uint16_t        callers;      // the Caller bits allowed to play it
     const wchar_t* attenuation;  // the attenuation asset's path, or nullptr: none
     float          volumeMin, volumeMax;
     float          pitchMin, pitchMax;
 };
 
 // Builds the table when it is not built, and says whether it is. A table that cannot be read yet (the game's own is not
-// loaded, or its reflection does not resolve) is tried again by the next call, at most every 3 s: the walk of the engine's
-// objects is dear, and the cause is said once. A table whose layout or data is not what the reader expects (a member
+// loaded, or its reflection does not resolve) is tried again by the next call, at most every 3 s, and the cause is said
+// once. A table whose layout or data is not what the reader expects (a member
 // missing, the walk and the engine's own column disagreeing, a sound named twice) is said once and not read again: no
 // retry changes it, and this peer relays no sound.
 bool Ready();
@@ -59,7 +60,7 @@ uint16_t IndexOf(const std::wstring& path);
 const Entry* Find(uint16_t index);
 
 // The first index whose entry allows `caller`, in table order; 0 when none (or not built).
-uint16_t FirstFor(uint8_t caller);
+uint16_t FirstFor(uint16_t caller);
 
 // What a peer's SoundAt names, checked against this table.
 enum class Resolve : uint8_t {

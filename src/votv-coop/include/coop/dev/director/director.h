@@ -63,6 +63,7 @@ struct DirectorGoal {
     // A drill whose verdict IS the walk or its route sets this: the stage (stage.h) leaves the walker where it
     // stands for this walk, however far the goal.
     bool              walkFromHere = false;
+    bool              keepHand    = false;    // the walk leaves what the hand holds: ClearHand stands by
     bool              staged      = false;    // the stage has run for this goal: Run's own call is then a no-op
     bool              failed      = false;    // set by any process on a hard failure
     const char*       failReason  = "";
@@ -170,11 +171,10 @@ struct BackgroundWalk {
 // `through`, when given, is the prop the walk is about (a goal's own target): a walk stopped by it does not delete it, as the
 // blocker delete leaves a goal's own target (blocker_delete.h). `straight` walks the line to `to` through the input seam with
 // no NavMesh route and no stage (DirectorGoal::straight): a short step onto a surface the NavMesh does not cover.
-// `fromHere` walks the whole route from where the walker stands, never staged (DirectorGoal::walkFromHere): a walk whose
-// way in is itself the measurement.
+// `walkFromHere` leaves the walker where it stands, however far `to` is (DirectorGoal::walkFromHere).
 std::shared_ptr<BackgroundWalk> StartBackgroundWalk(const ue_wrap::FVector& to, float reachCm, int deadlineS,
                                                     bool carry = false, void* through = nullptr, bool straight = false,
-                                                    bool fromHere = false);
+                                                    bool walkFromHere = false);
 
 // End a background walk at its next tick: the worker lets go of the keys it holds and `state` reads 2.
 // For a drill that failed while its walker was still walking. Any thread.
@@ -215,7 +215,8 @@ DWORD WINAPI ContainerRaceThread(LPVOID arg);
 // prop in a peer_signal signal, both peers walk to it and aim, the host names a GO instant, then both run the grab
 // chain at it; each watches the prop for a few seconds and logs who holds it and which slot drives its copy, and the
 // host judges both and logs VERDICT PASS or FAIL. Modes: "race" (both fire) and "control" (the host alone). Env:
-// VOTVCOOP_RUN_GRAB_RACE=1, VOTVCOOP_RACE_MODE, VOTVCOOP_CAN_DIR, and optionally VOTVCOOP_RACE_FIRE_DELAY_MS with
+// VOTVCOOP_RUN_GRAB_RACE=1, VOTVCOOP_RACE_MODE, VOTVCOOP_CAN_DIR, optionally VOTVCOOP_RACE_THING=heavy|light (the host
+// lays an order box or a roll of tape for the race) and VOTVCOOP_RACE_FIRE_DELAY_MS with
 // VOTVCOOP_RACE_DELAY_ROLE (the peer it holds back); each peer's role is the session's. Greppable as "grab-race:".
 void RunGrabRace();
 DWORD WINAPI GrabRaceThread(LPVOID arg);

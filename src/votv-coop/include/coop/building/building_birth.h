@@ -1,4 +1,4 @@
-// coop/building/building_birth.h -- the host tells its clients of the walls, posters and nails it builds, changes and loses.
+// coop/building/building_birth.h -- the host tells its clients of the walls, posters, rugs and nails it builds, changes and loses.
 //
 // A piece is born through the spawn's finish, which the spawn watcher hands this lane (host_spawn_watcher::
 // RegisterFamily) before its prop filter drops it. The finish only queues it: the piece's own body has not run yet, a wall
@@ -33,11 +33,8 @@ bool IsFamilyPiece(void* cls);
 // off the host and for an actor that is no family piece. `damaged` latches the row's DamagedSinceLoad at the drain.
 void MarkChanged(void* actor, bool damaged);
 
-// Registers the family with the spawn watcher. Idempotent; called once when the lane is installed.
+// Registers the family with the spawn watcher and, once, the watches on the bodies that change a piece. Idempotent.
 void Install();
-
-// Per tick: the watches on the bodies that change a piece are registered and settled. A latched read once they have.
-void TickWatches();
 
 // A piece's actor ended its play (the death seam): its row announces it, before the row is released.
 void OnPieceEnd(const coop::element::death_seam::Death& death);

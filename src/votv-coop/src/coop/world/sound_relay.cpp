@@ -4,11 +4,15 @@
 
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"  // the sound drill's red arm of the send, impact_far_off
+#include "coop/creatures/creature_show_table.h"  // a parked creature's own sounds cross with its shows
+#include "coop/creatures/npc_mirror_brain.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "coop/props/prop_rest_park.h"
 #include "coop/props/prop_sound.h"        // ScopedSuppress2D::PlaceAt plays a cancelled sound at its actor
+#include "coop/requester_feedback/requester_feedback.h"  // the slot a host-run verb is for
+#include "coop/world/act_sounds.h"
 #include "coop/world/sound_catalog.h"
 #include "coop/world/sound_judge.h"
 
@@ -54,7 +58,7 @@ UE_FACT_FN(kRowPlaySound2D, "sound_relay", L"GameplayStatics", L"PlaySound2D", D
 UE_FACT_FN(kRowSpawnSoundAt, "sound_relay", L"GameplayStatics", L"SpawnSoundAtLocation", Dispatch);
 UE_FACT_FN(kRowDistanceTo, "sound_relay", L"Actor", L"GetDistanceTo", Declared);
 
-constexpr uint64_t kRefusalSayMs = 10000;
+constexpr uint64_t kRepeatSayMs = 10000;  // how often a repeating line is said
 
 // The Blueprint functions whose sounds are relayed, with the class that declares each. kOwnPlayer: sent by the machine
 // whose own player ran it, either role. kHostWorld: an actor that lives on the host alone, sent by the host. kGrime: a
@@ -70,7 +74,7 @@ struct Caller {
     const wchar_t* cls;
     const wchar_t* fn;
     From from;
-    uint8_t bit;
+    uint16_t bit;
 };
 constexpr Caller kCallers[] = {
     {L"mainPlayer_C", L"attack", From::kOwnPlayer, C::kAttack},   // a melee hit's impact sound
@@ -79,13 +83,15 @@ constexpr Caller kCallers[] = {
     // ubergraph holds every PlaySoundAtLocation of the chime, so that is the frame the call is seen from.
     {L"church_C", L"ExecuteUbergraph_church", From::kHostWorld, C::kBell},
     {L"grime_C", L"ExecuteUbergraph_grime", From::kGrime, C::kGrime},   // a scrubbed decal's squelch (its clean's Sound)
-    // The Ariral follower (Ghezra/Multivoid#63), the lantern prank's slapper among them: the npc lane's puppet on a client
-    // runs none of it, so its eating, swing, scream, slap, a door's punch (SpawnSoundAtLocation) and its laugh are the
-    // host's. A subclass's calls are this function's.
+    // The Ariral follower (Ghezra/Multivoid#63), the lantern prank's slapper among them: the punched door's impact sound
+    // (SpawnSoundAtLocation), which comes from the door's surface and so stands in none of the class's own lists. Its other
+    // sounds are in them and cross with its shows (coop/creatures/creature_show_host). A subclass's calls are this function's.
     {L"npc_arirFollower_C", L"ExecuteUbergraph_npc_arirFollower", From::kHostWorld, C::kArir},
     // A prop's impact sound (hitcpp, a custom event, so its frame is the component's ubergraph): the struck surface's
     // sound from the impact column, played where the game played it, after every test the game made there.
     {L"comp_physicsImpact_C", L"ExecuteUbergraph_comp_physicsImpact", From::kHostProp, C::kImpact},
+    // The sparks a lightning analyzer throws over its point before it strikes; the host's roll bears it.
+    {L"lightningHeightAnalyzer_C", L"ExecuteUbergraph_lightningHeightAnalyzer", From::kHostWorld, C::kSpark},
 };
 constexpr int kCallerCount = static_cast<int>(sizeof(kCallers) / sizeof(kCallers[0]));
 
@@ -108,6 +114,7 @@ std::unordered_set<void*> g_notCaller;   // functions judged not to be a listed 
 bool g_cancelSaid[kCallerCount] = {};
 bool g_notReadySaid = false;
 Counts g_counts;
+std::unordered_map<uint16_t, uint32_t> g_playedOf;   // [dev] by index, how often a peer's sound played here
 uint64_t g_nextRefusalSayMs[static_cast<int>(Refusal::kCount)] = {};
 std::unordered_set<std::wstring> g_uncataloguedSaid;
 std::unordered_set<std::wstring> g_loadFailedSaid;
@@ -147,6 +154,12 @@ bool NearOwnImpact(const float at[3]) {
 
 bool SendOff() {
     static const bool s = coop::config::ResolveFlag(coop::config_registry::rows::sound_send_off);
+    return s;
+}
+
+// The strike drill's red arm: a lightning analyzer's sparks are not sent.
+bool SparksOff() {
+    static const bool s = coop::config::ResolveEnum(::coop::config_registry::rows::strike_red) == "no_sparks";
     return s;
 }
 
@@ -234,20 +247,53 @@ void OnDistanceToPost(void* /*context*/, void* source, void* /*result*/) {
     ++g_counts.impactTestsForClient;
 }
 
-// Counts a refusal and says it, the first of its kind at once and then at most every kRefusalSayMs.
+// An analyzer throws fifty sparks in seven seconds, and no receiver can tell one analyzer's from another's, so each
+// per-sound line of an entry a spark may play is said at most every kRepeatSayMs, the rest counted.
+struct Repeat {
+    uint64_t nextMs = 0;
+    unsigned held = 0;
+};
+Repeat g_sparkPlayedHere, g_sparkSent, g_sparkPlayed;
+
+// Whether to say `entry`'s line now; `held` is how many went unsaid since the last one said.
+bool SayNow(const C::Entry& entry, Repeat& r, unsigned& held) {
+    held = 0;
+    if (!(entry.callers & C::kSpark)) return true;
+    const uint64_t now = ::GetTickCount64();
+    if (now < r.nextMs) {
+        ++r.held;
+        return false;
+    }
+    r.nextMs = now + kRepeatSayMs;
+    held = r.held;
+    r.held = 0;
+    return true;
+}
+
+// Counts a refusal and says it, the first of its kind at once and then at most every kRepeatSayMs.
 void Refuse(int senderSlot, Refusal why, unsigned index) {
     const int w = static_cast<int>(why);
     ++g_counts.refused[w];
     const uint64_t now = ::GetTickCount64();
     if (now < g_nextRefusalSayMs[w]) return;
-    g_nextRefusalSayMs[w] = now + kRefusalSayMs;
+    g_nextRefusalSayMs[w] = now + kRepeatSayMs;
     UE_LOGI("sound_relay: refused %s -- slot %d's sound index %u (%u so far)", RefusalName(why), senderSlot, index,
             g_counts.refused[w]);
 }
 
 // True when the table does not hold the sound for that caller (said once per path); the caller may then skip it by name.
-bool SendSound(N::Session& s, void* sound, uint8_t bit, const float at[3], float volume, float pitch, const wchar_t* cls,
+bool SendSound(N::Session& s, void* sound, uint16_t bit, const float at[3], float volume, float pitch, const wchar_t* cls,
                const wchar_t* fn);
+void SendIndex(N::Session& s, uint16_t index, const C::Entry& entry, uint16_t bit, const float at[3], float volume, float pitch,
+               int skipSlot);
+
+// Whether `source` is a parked creature whose own lists hold `sound`: its shows carry it to every copy.
+bool ShownByCreature(void* source, void* sound) {
+    void* const cls = source ? R::ClassOf(source) : nullptr;
+    if (!cls || !coop::npc_mirror_brain::IsParkedClass(cls)) return false;
+    const coop::creature_show_table::Lists* const lists = coop::creature_show_table::Peek(cls);
+    return lists && coop::creature_show_table::AssetIndex(*lists, sound) >= 0;
+}
 
 Verdict OnPlacedPre(const PlacedFn& at, void* source, const uint8_t* parms) {
     const int i = CallerIndex(H::CurrentCallerFrame().function);
@@ -295,7 +341,7 @@ Verdict OnPlacedPre(const PlacedFn& at, void* source, const uint8_t* parms) {
                                  : s->role() != N::Role::Host)
         return Verdict::Run;
     void* const sound = *reinterpret_cast<void* const*>(parms + at.offSound);
-    if (!sound) return Verdict::Run;
+    if (!sound || ShownByCreature(source, sound)) return Verdict::Run;
     float loc[3];
     std::memcpy(loc, parms + at.offLoc, sizeof(loc));
     SendSound(*s, sound, kCallers[i].bit, loc, at.offVol >= 0 ? *reinterpret_cast<const float*>(parms + at.offVol) : 1.f,
@@ -329,6 +375,7 @@ void OnSpawnSoundAtPost(void* /*context*/, void* source, void* result) {
         if (g_offAcSound < 0) return;
     }
     void* const sound = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(ac) + g_offAcSound);
+    if (ShownByCreature(source, sound)) return;
     ue_wrap::FVector where{};
     if (!sound || !ue_wrap::engine::TryGetComponentLocation(ac, where)) return;
     const float at[3] = {where.X, where.Y, where.Z};
@@ -337,7 +384,7 @@ void OnSpawnSoundAtPost(void* /*context*/, void* source, void* result) {
 }
 
 // A sound this machine played for a listed caller, sent by its index when the table holds it for that caller.
-bool SendSound(N::Session& s, void* sound, uint8_t bit, const float at[3], float volume, float pitch, const wchar_t* cls,
+bool SendSound(N::Session& s, void* sound, uint16_t bit, const float at[3], float volume, float pitch, const wchar_t* cls,
                const wchar_t* fn) {
     // Until this peer's table is built it sends nothing (the next sound tries again), and says so once.
     if (!C::Ready()) {
@@ -358,28 +405,57 @@ bool SendSound(N::Session& s, void* sound, uint8_t bit, const float at[3], float
                     "relayed", path.c_str(), cls, fn);
         return true;
     }
+    SendIndex(s, index, *entry, bit, at, volume, pitch, -1);
+    return false;
+}
+
+// The table's sound at `index`, played here at `at`, to every other peer: a client's to the host, the host's to every client
+// but `skipSlot`.
+void SendIndex(N::Session& s, uint16_t index, const C::Entry& entry, uint16_t bit, const float at[3], float volume, float pitch,
+               int skipSlot) {
     ++g_counts.playedHere;
     g_counts.lastPlayedHere = index;
     const bool impact = bit == C::kImpact;   // a pile lands in dozens: counted, said at the session's end
-    if (!impact) UE_LOGI("sound_relay: played here index %u '%ls'", static_cast<unsigned>(index), path.c_str());
+    unsigned held = 0;
+    if (!impact && SayNow(entry, g_sparkPlayedHere, held))
+        UE_LOGI("sound_relay: played here index %u '%ls' (%u unsaid before it)", static_cast<unsigned>(index),
+                entry.path.c_str(), held);
     if (SendOff()) {
         UE_LOGI("sound_relay: sound_send_off: index %u is not sent", static_cast<unsigned>(index));
-        return false;
+        return;
     }
+    if (SparksOff() && (entry.callers & C::kSpark)) return;
     N::SoundAtPayload p{};
     p.sound = index;
     std::memcpy(p.loc, at, sizeof(p.loc));
     p.volume = volume;
     p.pitch = pitch;
     p.catalogue = C::Digest();
-    s.SendReliable(N::ReliableKind::SoundAt, &p, sizeof(p));
+    s.SendReliable(N::ReliableKind::SoundAt, &p, sizeof(p), skipSlot);
     ++g_counts.sent;
     if (impact) {
         if (++g_impactSent <= 3) UE_LOGI("sound_relay: a prop's impact sent, index %u (#%u)", static_cast<unsigned>(index), g_impactSent);
-    } else {
-        UE_LOGI("sound_relay: sent index %u at (%.0f,%.0f,%.0f)", static_cast<unsigned>(index), p.loc[0], p.loc[1], p.loc[2]);
+    } else if (SayNow(entry, g_sparkSent, held)) {
+        UE_LOGI("sound_relay: sent index %u at (%.0f,%.0f,%.0f) (%u unsaid before it)", static_cast<unsigned>(index),
+                p.loc[0], p.loc[1], p.loc[2], held);
     }
-    return false;
+}
+
+// An act's sound (coop/world/act_sounds) to the other peers, at the device that plays it, or at this player for its body, its
+// hand's item and a thing its own act just destroyed.
+void SendAct(N::Session& s, const coop::act_sounds::Row& row, void* source, bool held, float volume, float pitch, int skipSlot) {
+    if (!C::Ready()) {
+        ++g_counts.notReadyHere;
+        return;
+    }
+    const uint16_t index = C::IndexOf(row.path);
+    const C::Entry* const entry = C::Find(index);
+    void* const me = coop::players::Registry::Get().Local();
+    ue_wrap::FVector where{};
+    const bool atSource = !held && ue_wrap::engine::TryGetActorLocation(source, where);
+    if (!entry || (!atSource && (!me || !ue_wrap::engine::TryGetActorLocation(me, where)))) return;
+    const float at[3] = {where.X, where.Y, where.Z};
+    SendIndex(s, index, *entry, C::kAct, at, volume, pitch, skipSlot);
 }
 
 // A 2D sound (GameplayStatics::PlaySound2D) is heard by this machine's player alone, wherever it is. The item in this player's
@@ -421,7 +497,27 @@ constexpr int kKeptCancelled = 8;
 CancelledSound g_kept[kKeptCancelled];
 int g_keptCount = 0;
 
+// Actors whose 2D sounds this machine must not hear (Mute2DFrom): a flesh rain the host runs for a far client.
+constexpr int kMutedMax = 8;
+void* g_muted[kMutedMax] = {};
+
+bool Muted(void* source) {
+    if (!source) return false;
+    for (void*& m : g_muted) {
+        if (m && !R::IsLive(m)) m = nullptr;
+        if (m && m == source) return true;
+    }
+    return false;
+}
+
 Verdict OnPlaySound2DPre(void* /*context*/, void* source, const uint8_t* parms) {
+    if (Muted(source)) {
+        static uint32_t s_muted = 0;
+        if (++s_muted <= 3 || (s_muted & (s_muted - 1)) == 0)
+            UE_LOGI("sound_relay: a 2D sound of %ls not heard here -- it is another player's (#%u)", R::ClassNameOf(source).c_str(),
+                    s_muted);
+        return Verdict::Cancel;
+    }
     if (g_suppress2DDepth > 0) {
         ++g_suppress2DCancelled;
         void* const sound = g_off2DSound >= 0 ? *reinterpret_cast<void* const*>(parms + g_off2DSound) : nullptr;
@@ -434,9 +530,20 @@ Verdict OnPlaySound2DPre(void* /*context*/, void* source, const uint8_t* parms) 
     if (!s || !s->connected() || !source) return Verdict::Run;
     void* const me = coop::players::Registry::Get().Local();
     ue_wrap::engine::MainPlayerGrabState gs{};
-    if (!me || !ue_wrap::engine::ReadMainPlayerGrabState(me, gs) || !gs.holdingActor || gs.holdingActor != source)
-        return Verdict::Run;
+    if (!me) return Verdict::Run;
+    const bool held = ue_wrap::engine::ReadMainPlayerGrabState(me, gs) && gs.holdingActor && gs.holdingActor == source;
     void* const sound = *reinterpret_cast<void* const*>(parms + g_off2DSound);
+    // A verb the host runs for a client is that client's act: its feedback scope sends it (OnFeedbackSound).
+    if (!coop::act_sounds::Off() && coop::requester_feedback::CurrentSlot() == 0xFF) {
+        const coop::act_sounds::Row* const row = coop::act_sounds::Match(source, sound, held);
+        if (row && coop::act_sounds::IsBody(*row) && source != me) return Verdict::Run;   // a puppet's body
+        if (row) {
+            SendAct(*s, *row, source, held, g_off2DVol >= 0 ? *reinterpret_cast<const float*>(parms + g_off2DVol) : 1.f,
+                    g_off2DPitch >= 0 ? *reinterpret_cast<const float*>(parms + g_off2DPitch) : 1.f, -1);
+            return Verdict::Run;
+        }
+    }
+    if (!held) return Verdict::Run;
     ue_wrap::FVector where{};
     if (!sound || !ue_wrap::engine::TryGetActorLocation(me, where)) return Verdict::Run;
     const float at[3] = {where.X, where.Y, where.Z};
@@ -534,6 +641,16 @@ const char* RefusalName(Refusal r) {
 
 Counts GetCounts() { return g_counts; }
 
+void Mute2DFrom(void* actor) {
+    if (!actor) return;
+    for (void*& m : g_muted)
+        if (!m || !R::IsLive(m)) {
+            m = actor;
+            return;
+        }
+    g_muted[0] = actor;
+}
+
 ScopedSuppress2D::ScopedSuppress2D() : m_before(g_suppress2DCancelled), m_keptBase(g_keptCount) { ++g_suppress2DDepth; }
 ScopedSuppress2D::~ScopedSuppress2D() {
     if (--g_suppress2DDepth == 0) g_keptCount = 0;
@@ -546,6 +663,35 @@ int ScopedSuppress2D::PlaceAt(void* actor) {
         if (coop::prop_sound::PlaySoundAtActor(actor, g_kept[i].sound, g_kept[i].volume, g_kept[i].pitch)) ++played;
     g_keptCount = m_keptBase;
     return played;
+}
+
+int ScopedSuppress2D::PlaceForAll(void* actor, const wchar_t* sound) {
+    N::Session* const s = g_session.load(std::memory_order_acquire);
+    const bool host = s && s->connected() && s->role() == N::Role::Host;
+    int played = 0;
+    for (int i = m_keptBase; host && i < g_keptCount; ++i) {
+        const CancelledSound& k = g_kept[i];
+        const coop::act_sounds::Row* const row = coop::act_sounds::Match(actor, k.sound, /*held=*/false);
+        if (!row || !R::NameEquals(R::NameOf(k.sound), sound)) continue;
+        SendAct(*s, *row, actor, /*held=*/false, k.volume, k.pitch, -1);
+        if (coop::prop_sound::PlaySoundAtActor(actor, k.sound, k.volume, k.pitch)) ++played;
+    }
+    g_keptCount = m_keptBase;
+    return played;
+}
+
+void OnFeedbackSound(void* source, void* sound, float volume, float pitch, uint8_t slot) {
+    N::Session* const s = g_session.load(std::memory_order_acquire);
+    if (!s || !s->connected() || !source || !R::IsLive(source) || coop::act_sounds::Off()) return;
+    const coop::act_sounds::Row* const row = coop::act_sounds::Match(source, sound, /*held=*/false);
+    if (!row || coop::act_sounds::IsBody(*row)) return;
+    SendAct(*s, *row, source, /*held=*/false, volume, pitch, slot);
+    coop::prop_sound::PlaySoundAtActor(source, sound, volume, pitch);
+}
+
+uint32_t PlayedOf(uint16_t index) {
+    const auto it = g_playedOf.find(index);
+    return it == g_playedOf.end() ? 0 : it->second;
 }
 
 void Install(N::Session* session) {
@@ -617,10 +763,13 @@ void OnSoundAt(int senderSlot, const N::SoundAtPayload& p) {
     C::Clamp(*entry, out.volume, out.pitch);
     ue_wrap::engine::PlaySoundAtLocation(local, sound, {out.loc[0], out.loc[1], out.loc[2]}, att, out.volume, out.pitch);
     ++g_counts.played;
+    ++g_playedOf[p.sound];
+    if (entry->callers & C::kSpark) ++g_counts.playedSparks;
     g_counts.lastPlayed = p.sound;
-    if (!impact || g_impactPlayed <= 3)
-        UE_LOGI("sound_relay: slot %d's index %u played '%ls' at (%.0f,%.0f,%.0f)", senderSlot, static_cast<unsigned>(p.sound),
-                entry->path.c_str(), p.loc[0], p.loc[1], p.loc[2]);
+    unsigned held = 0;
+    if ((!impact || g_impactPlayed <= 3) && SayNow(*entry, g_sparkPlayed, held))
+        UE_LOGI("sound_relay: slot %d's index %u played '%ls' at (%.0f,%.0f,%.0f) (%u unsaid before it)", senderSlot,
+                static_cast<unsigned>(p.sound), entry->path.c_str(), p.loc[0], p.loc[1], p.loc[2], held);
     // The host sends a client's judged sound to every other client, with the digest and the values it played.
     if (host) s->SendReliable(N::ReliableKind::SoundAt, &out, sizeof(out), senderSlot);
 }

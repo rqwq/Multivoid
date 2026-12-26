@@ -2,7 +2,7 @@
 // resolved live via reflection (version-portable); the Alpha 0.9.0-n values are logged fallbacks.
 //
 // What the wrapper reaches:
-//   - the power and boot axis: isOpened, powered, and the native power-button press
+//   - the power and boot axis: isOpened, powered, anim, beginplayTurnOn and the chain's own shortener
 //   - the file-buffer quad (floppyData, floppyBuffer, floppyBufferUIDs, floppyReadwrites), and the
 //     widget rebuild a write to it must be followed by
 //
@@ -21,20 +21,21 @@
 
 namespace ue_wrap::laptop {
 
-// Resolve classes/offsets/functions (1 Hz retry backoff inside). True once ready.
+// Resolve classes/offsets/functions: the first call asks class_ready to do it when laptop_C is loaded (at once when it
+// is). True once ready.
 bool EnsureResolved();
 
 // The single placed stationary laptop (cached ptr + IsLiveByIndex re-check).
 void* Instance();
 
-// The loose props whose transforms laptop_C owns in getPCPartsData.
-enum class EquipmentPart : uint8_t { Case, Keyboard, Mouse, ZipSlot, Speaker, Count };
-void* EquipmentActor(EquipmentPart part);
-bool OwnsEquipmentActor(void* actor);
-
-// Connect the cable joints to the rigid bodies and constrain their host-side grab targets.
-bool BindEquipmentCables();
-void EndEquipmentCableDrive();
+// The five loose parts of a laptop: the child actors of its pcpart_* components, in the game's own order (the case,
+// the keyboard, the mouse, the speaker, the ZIP slot).
+inline constexpr int kPartCount = 5;
+const wchar_t* PartComponent(int i);
+void* PartOf(void* laptop, int i);  // null when the component or its child is not there. Game thread.
+// The laptop's setPcPartsDefaults, the settings screen's reset of the five to their places. False when the call did
+// not run. Game thread.
+bool CallResetParts(void* laptop);
 
 // The actor the laptop's interface is shown on: the laptop itself, or a portable PC a player works it through as
 // its remote terminal (the interface widget's nearestActor, which each writes as a player enters it); null before
@@ -46,14 +47,16 @@ struct PowerState {
     bool powered  = false;  // wall power (mirrors gamemode.powerChanged)
     bool isOpened = false;  // PC booted/ON
     bool anim     = false;  // boot/shutdown latent in progress
+    int8_t beginplayTurnOn = -1;  // BeginPlay presses the button a second later; -1: the field did not resolve
 };
-bool ReadPower(PowerState& out);
+bool ReadPower(PowerState& out);  // the placed laptop
+// A laptop_C instance the caller holds (a call's own object). False when null or unresolved. Game thread.
+bool ReadPowerOf(void* laptop, PowerState& out);
 
-// Reflected actionOptionIndex(player=null, hit={}, action=b8, lookAt=null) -- the native
-// power-button press. The hit frame is never read on this path: the game's own self-call
-// passes a default-initialised FHitResult with the same action byte, and the ubergraph
-// stores that parameter without ever reading it.
-bool CallPowerToggle();
+// The game's own shortener of a chain its button press has just started: `instantHit` set makes the second delay a
+// tenth of a second, and the start-up sound component is deactivated. Written after the press, which clears the flag.
+// False when the class or the fields did not resolve. Game thread.
+bool SkipChainWait(void* laptop);
 
 // [dev] The laptop's own insert, as the game's overlap runs it with no player: processFloppy through its floppy
 // hitbox with `disc` as the manual actor, which casts it to a disc and runs insertFloppy (the disc destroyed, the

@@ -1,79 +1,57 @@
 # Multivoid
 
-> **Multiplayer for Voices of the Void.**
-> A mod that adds drop-in co-op to a single-player game —
-> **no original game files are modified**.
+**Multiplayer for Voices of the Void.** Drop-in co-op for a single-player Unreal Engine 4.27 game, with no original game files modified.
 
-## Play together
+Voices of the Void (VOTV) is a single-player game about running a signal observatory alone. Multivoid lets you run it together: host your save, and friends join your world. It is in **alpha**: builds are dev prereleases for game version **0.9.0n**.
 
-1. **Install with the mod manager.** It sets up the loader for you; there is nothing
-   else to configure.
-2. **Launch the game.** A **Multiplayer** button appears in the main menu.
-3. **One of you hosts** — pick a save, choose who may join, press Host.
-4. **The others join** — pick the lobby in the browser, or type the host's address
-   into Direct Connect. If the host set a password, type it in the box beside it.
+## Requirements
 
-That is the whole setup. Everyone needs their own copy of Voices of the Void on the
-version this build targets (**0.9.0n**), and the same Multivoid build — the server
-browser marks mismatched lobbies before you click.
+- Your own copy of **Voices of the Void 0.9.0n** ([free on itch.io](https://mrdrnose.itch.io/votv)), on Windows or on Linux through Proton.
+- Multivoid runs on game version 0.9.0n only. The 0.10 alpha preview is not supported yet.
+- Every player in a game needs the same Multivoid build. A mismatched build is told why before it joins.
 
-| | |
-|--|--|
-| **Game target** | Voices of the Void Alpha **0.9.0n** |
-| **Players** | up to **8** (host + 7) — LAN + Internet, no port forwarding needed |
-| **Status** | Alpha — dev builds; everyone playing one is a tester |
-| **Website** | [multivoid.dev](https://multivoid.dev) |
-| **Community** | [Discord](https://discord.gg/bA6tGBvGMN) — questions, bug reports, people to play with |
-| **Source** | [github.com/VOTV-MP/Multivoid](https://github.com/VOTV-MP/Multivoid) (MIT) |
+## Install and update
 
-## What you get
+Install Multivoid through the mod manager (r2modman or the Thunderstore Mod Manager). It sets up the loader for you; there is nothing else to configure. **Back up your saves** first. Update the same way, but note that **an update empties the mod's folder**, where your settings, player key, bans and your guests' inventories are. To keep them, copy them out before the update and back after it: [which files](https://github.com/VOTV-MP/Multivoid/blob/main/docs/install.md#your-files).
 
-- **Co-op over LAN or Internet** — one host and up to fifteen friends (the host sets the limit, two by default); join by direct IP or
-  through the built-in server browser backed by the official master server.
-- **Real remote players** — full body and animations, per-player skins, nameplates with
-  live ping, chat, and 3D positional **voice chat**.
-- **A shared world** — physics props, trash collection, NPCs and kerfurs, world events,
-  weather, doors, lights, terminals, sleep, damage. The host's world is the world.
-- **The signal pipeline, end to end** — dishes, pings, downloads, decoding, playback,
-  drives, the laptop, the signal database.
-- **Join at any time** — a connecting client receives the host's full world state;
-  joining mid-event, mid-download, mid-anything is a supported case by design.
-- **Starter skins** — four bundled scientist player models to pick from.
+Start the game: a **Join a game** button appears in the main menu. Manual install and troubleshooting: [install guide](https://github.com/VOTV-MP/Multivoid/blob/main/docs/install.md).
 
-## Installing without the mod manager
+## How to play
 
-The steps above are the managed lane. Manual install, updating and troubleshooting:
-[install guide](https://github.com/VOTV-MP/Multivoid/blob/main/docs/install.md).
+- **Host:** **Start game** in the main menu, pick a save, then **Host this game (multiplayer)**. For a new world, make it with New game first. You set the player limit, yourself included: 2, 4 (the default), 8 or 16.
+- **Join:** **Join a game** in the main menu opens the **server browser**: pick a game there, or use **Join by code**, or **Join by IP** with the host's address.
+- **Online services** are on by default, so the server list, join codes and joining without an open port work right away. They run on our server, `master.multivoid.dev`. Multivoid contacts it when the server browser opens, when you host a game, and when you join one from the list or by code, not when you just start the game. It lists games, introduces you to the host, relays the traffic of an Automatic game when two players cannot connect directly, and answers the update and credits checks. You need no account, and there is no telemetry. The server keeps connection logs: internet addresses, the key that identifies your copy of the mod, the names of hosted games, and which game was joined.
+- **What the list shows about a game:** its name (the host's nickname and "'s game", unless they type another or hide their nickname), the save's name, the day and mode, the version, the player count, the host's description, and whether it has a password, cheats or custom content. It also shows the nicknames of everyone in it and how long they have played, unless the game has a password or the host turns off **Show the players of my game in the list** (Settings > Multiplayer: Hosting). To keep your own nickname out of the player lists, the name search and the default name of a game you host, turn off **Show my name in server lists** (Settings > Multiplayer: Profile). It takes full effect from the next game you join or host.
+- **Who can learn an address:** the list never shows one. But anyone who tries to join an Open port game, or an Automatic one whose host has not chosen **Always use the relay** (Settings > Multiplayer: Connection > Your address), can learn the host's address. A host sees the address of a player who connects directly.
+- **To turn them off:** Settings > Multiplayer: Connection > Online services (the **Multiplayer** button in the game's Settings opens the mod's settings). Then Multivoid contacts no server, unless you set a custom server list yourself. Playing on your own network, with Join by IP, or over a VPN LAN such as Radmin still works. Turned off during a game, it takes effect when that game ends.
+- **Ports:** an **Automatic** game needs Online services and no other setup: the server list introduces you, so nobody forwards a port. In an **Open port** game friends connect straight to the host's PC: the host forwards a UDP port to it, or you all play on your own network, where no forwarding is needed. Choose it in Settings > Multiplayer: Connection > How friends reach your game.
+- **Not in the server list:** untick **Show in the server browser** when you host, and only friends with your join code find the game. So that the code works, it still registers its address, name (by default with your nickname, unless you hide it in server lists), version and player count with our server, but not who is playing. With Online services off, nothing is sent to our server and there is no code: host an Open port game with that box unticked, and friends use Join by IP on your own network or over a VPN LAN such as Radmin.
+- **F1** opens the server browser in the main menu, and in a world the cheat menu, once "Cheats" is turned on in Settings > Multiplayer: Co-op rules (it is off by default); with cheats on, **Home** turns the free camera on and off. **T** opens chat and **F12** saves a screenshot. These keys and the voice keys can be changed in Settings > Binds. Voice chat is built in.
 
-## Versions and joining
+## What works
 
-A build's identity is the pair **game version + build number** — shown in the main
-menu and on every lobby row. **Joining needs the exact same pair on both sides**;
-the server browser marks mismatched lobbies before you click. Updates are never
-forced: old versions keep playing together on their own builds.
+- **Players you can see and hear:** full bodies with your skins, animation, nameplates with health, hunger and sleep, text chat and 3D voice chat.
+- **Join at any time:** a joiner receives the host's whole world, even mid-event, mid-download or mid-drive.
+- **One shared world:** physics props, trash, creatures and NPCs, world events and weather, doors, lights, terminals, sleep, damage, food, the ATV.
+- **The signal work, together:** the dish, ping, downloads, decoding, the playback deck, drives, the laptop and the signal database.
 
-## Bugs
+Known limit: clients cannot build yet; only the host places, fixes or takes walls, posters, rugs and nails.
 
-There is no stable release yet — expect rough edges. Report what you hit on
-[Discord](https://discord.gg/bA6tGBvGMN) or in
-[GitHub issues](https://github.com/VOTV-MP/Multivoid/issues); reports that change
-the mod get credited in the project's public credit ledger.
+## Bug reports
 
-## Credits
+Open **Settings > Multiplayer: Help > Report a bug**: it saves a zip of the logs, with other players' addresses and your user folder replaced by placeholders. Open an [issue on GitHub](https://github.com/VOTV-MP/Multivoid/issues/new) and attach the zip. Bug reports are taken on GitHub only; Discord is for chat and finding people to play with.
 
-Multivoid is its own codebase, and it owes ideas to other people's published work. Several of its
-networking shapes follow design that **Moddy** publishes for **Relay**, a Blueprint networking
-API for Voices of the Void:
-[Relay on Thunderstore](https://thunderstore.io/c/voices-of-the-void/p/Moddy/Relay/) ·
-[Relay on GitHub](https://github.com/modestimpala/Relay). Everyone whose code, reports or review
-changed the mod is in the
-[credit ledger](https://github.com/VOTV-MP/Multivoid/blob/main/docs/credits.md).
+## Links
+
+- [GitHub](https://github.com/VOTV-MP/Multivoid) (source, releases, issues)
+- [Website](https://multivoid.dev)
+- [Discord](https://discord.gg/bA6tGBvGMN)
+- [Support on Boosty](https://boosty.to/pelmentor)
+
+Multivoid is published on Thunderstore and on the [GitHub Releases page](https://github.com/VOTV-MP/Multivoid/releases).
+
+Everyone who made Multivoid is in the [credits](https://github.com/VOTV-MP/Multivoid/blob/main/docs/credits.md).
 
 ## Legal
 
-Hook-only mod: it contains **no VOTV code or assets** and never modifies the game's
-own files. The source is MIT-licensed; the optional starter-skin pak
-(`scientists.pak`) is a community conversion of third-party assets and is **not**
-covered by the MIT license. Unaffiliated with the VOTV authors.
-
-<sub>Multivoid is alpha software. Back up your saves before testing.</sub>
+Hook-only mod: it contains no VOTV code or assets. The code is under the MIT License. The optional starter-skin pak (`scientists.pak`) is a community conversion of third-party assets and is not covered by the MIT license. Not affiliated with the VOTV authors.

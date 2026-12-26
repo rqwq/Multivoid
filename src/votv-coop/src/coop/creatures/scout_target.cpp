@@ -48,6 +48,10 @@ constexpr const wchar_t* kBall = L"tentacleBall_C";
 UE_FACT_FN(kRowBodyAnim, "scout_target", L"mainPlayer_C", L"firstPersonBodyAnimation", Declared);
 UE_FACT_FN(kRowCameraManager, "scout_target", L"GameplayStatics", L"GetPlayerCameraManager", Declared);
 constexpr int kTag = 0x53434F55;   // 'SCOU'
+// Why a pass five times a second and not an event: a ball not yet chasing is served whoever stands nearest, which moves
+// with every player's step, and nothing in the game announces it; serving at the ball's own GetPlayerPawn(0) read would
+// need served_player (upstream's seam) to measure from the reading robot rather than a fixed anchor. The balls are the
+// world_instances list of one class, a few at most.
 constexpr uint64_t kPeriodMs = 200;
 
 std::atomic<N::Session*> g_session{nullptr};
@@ -164,13 +168,17 @@ void ServeBalls() {
 
 }  // namespace
 
-void Install(N::Session* session) { g_session.store(session, std::memory_order_release); }
+void Install(N::Session* session) {
+    g_session.store(session, std::memory_order_release);
+    if (!g_watched && session && session->role() == N::Role::Host && !RedHost()) {
+        if ((g_watched = sg::WatchName(kRowBodyAnim, kTag, &OnBodyAnimPre, nullptr))) UE_LOGI("scout: a player's body animation is watched");
+        else UE_LOGE("scout: the gate took no watch on a player's body animation");
+    }
+}
 
 void Tick() {
     N::Session* const s = g_session.load(std::memory_order_acquire);
     if (!s || !s->running() || s->role() != N::Role::Host || RedHost()) return;
-    if (!g_watched && (g_watched = sg::WatchName(kRowBodyAnim, kTag, &OnBodyAnimPre, nullptr)))
-        UE_LOGI("scout: a player's body animation is watched");
     if (!g_hooked && (g_hooked = UH::InstallPostHook(ue_wrap::facts::Resolve(kRowCameraManager), &OnCameraManagerPost,
                                                       false)))
         UE_LOGI("scout: a ball's camera read is hooked, disarmed");

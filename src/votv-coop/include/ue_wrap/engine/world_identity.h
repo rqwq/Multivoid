@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace ue_wrap::world_identity {
 
@@ -36,12 +37,6 @@ void* CurrentWorld();
 // dereferences it.
 void* WorldOf(void* obj);
 
-// Whether `obj` belongs to a gameplay world (the untitled map, WorldKind::Gameplay) rather than the menu, the preload or
-// a tutorial map, by the world its own outer chain names, not the current world's refreshed answer: a watch inside a level
-// load asks it of the object being loaded. False when `obj` is not world-scoped or its world is not live. `obj` must be live
-// at the call. Game thread.
-bool IsGameplayWorldOf(void* obj);
-
 // Which of the game's worlds is current, the question every world gate actually asks,
 // answered by the one reader a dying world cannot hold alive. Computed inside the refresh, at
 // the instant the pointer comes out of the engine's own field, because the identity above
@@ -51,12 +46,29 @@ bool IsGameplayWorldOf(void* obj);
 // on a peer in the middle of a level load. Every consumer decides what Unknown means for it:
 // a gate that starts something wants a positive Gameplay, a gate that ends something wants a
 // positive Other, and neither may fire on Unknown.
+//
+// A world is what its own game mode says, never its name: a mainGamemode_C past its begin play, not the menu, that began
+// with a save (`editor` false; the preload world and the menu have it set). Any map name, a sandbox map included.
 enum class WorldKind : uint8_t {
-    Unknown = 0,  // not determinable this instant: boot, mid-travel, or Degraded()
-    Gameplay,     // the untitled_1 map -- every mode; the SAVE selects story vs sandbox
-    Other,        // a world that is not the gameplay map: menu, preLoad, a tutorial map
+    Unknown = 0,  // not determinable this instant: boot, mid-travel, a game mode that has not begun play, or Degraded()
+    Gameplay,     // a world whose game mode is mainGamemode_C, is not the menu and began with a save -- every mode and map
+    Other,        // a world whose game mode is not mainGamemode_C, or whose mainGamemode_C is the menu or began with no save
 };
 WorldKind CurrentWorldKind();
+
+// The kind of the world `obj` belongs to by its outer chain, not the current world's refreshed answer: a watch inside a
+// level load asks it of the object being loaded. Unknown when `obj` is not world-scoped, its world is not live or its game
+// mode has not decided. `obj` must be live at the call. Game thread.
+WorldKind KindOfWorldOf(void* obj);
+
+// The name of the world the game is running, as the engine names the map's world ("Untitled_1", "flatgrass"), read at the
+// call and not kept; empty when no live world can be determined. Compare it ignoring case, as the engine does: the game asks
+// for "untitled_1". For a dev judge that asks which map came up. Game thread.
+std::wstring CurrentWorldName();
+
+// The local player's controller off the same chain, read at the call and not kept; null while the chain cannot be read. A
+// read of the engine's own fields, no call into the engine, so it is cheap enough for a tick. Game thread.
+void* LocalController();
 
 // Bumped every time CurrentWorld is observed to change: a cheap staleness token for callers
 // that would rather compare one integer than two pointers. Starts at 1, so a zero-initialised
@@ -72,9 +84,26 @@ uint32_t Generation();
 using WorldChangeFn = void (*)() noexcept;
 bool AddWorldChangeListener(WorldChangeFn fn);
 
+// A function told, on the game thread, once per world: the first refresh that reads this world's kind as Gameplay (a game mode
+// that has begun play, is not the menu and began with a save), after the generation bump that named the world. It never fires
+// for a world that reads Unknown or Other, and not twice for one world however the kind flickers after. It runs inside the
+// refresh under the same brake and rules as the world-change listeners: a plain function, noexcept, any number, none removed,
+// one entry when registered twice. False only for a null function. Game thread.
+using GameplayFn = void (*)() noexcept;
+bool AddGameplayListener(GameplayFn fn);
+
+// A function told, on the game thread, once per world: the first refresh that reads this world's kind as Other (the menu, a
+// world that began with no save, a game mode that is not the game's own), after the generation bump that named the world. A
+// world that reads Unknown (a travel, a game mode that has not begun play) tells nothing, so this is the positive "this world
+// is not a gameplay world" that a gate ending something waits for. Same rules as AddGameplayListener. False only for a null
+// function. Game thread.
+using OtherFn = void (*)() noexcept;
+bool AddOtherListener(OtherFn fn);
+
 // True when the reflection lookups this module needs could not be resolved (a recook renamed
 // the owning-world, player-controller or local-players property, or either of the two classes
-// the chain needs). In that state CurrentWorld returns null, and every world term that guards
+// the chain needs, or the game's game mode class is listed while the four classes of the chain are not all ready: a class
+// that is never listed once the world is up ends here, with no clock). In that state CurrentWorld returns null, and every world term that guards
 // a cached object read must fail open: degrading to the liveness-only behaviour is a
 // performance defect, while failing closed would make every cached actor read as dead and
 // take the whole mod down. The exception: a gate that decides whether to act on the world,

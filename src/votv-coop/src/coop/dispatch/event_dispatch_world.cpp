@@ -9,8 +9,9 @@
 
 #include "coop/building/building_laid_ask.h"  // a client's put or take of a laid piece, asked of the host
 #include "coop/building/building_snapshot.h"  // the host's building pieces, to a joiner
-#include "coop/building/building_state.h"     // the host's walls and posters, born, changed and ended
+#include "coop/building/building_state.h"     // the host's walls, posters and rugs, born, changed and ended
 #include "coop/comms/chat_sync.h"
+#include "coop/comms/mute_notice.h"
 #include "coop/commands/command_sync.h"
 #include "coop/world/alarm_sync.h"
 #include "coop/interactables/serverbox_sync.h"  // the host-authoritative signal-server state
@@ -33,6 +34,8 @@
 #include "coop/world/weather_redsky.h"
 #include "coop/world/creature_event_relay.h"
 #include "coop/world/weather_badsun.h"
+#include "coop/player/run_end_deliver.h"
+#include "coop/world/evil_ending_sync.h"
 #include "coop/world/weather_sync.h"
 
 #include "ue_wrap/core/game_thread.h"
@@ -167,8 +170,8 @@ bool HandleWorldEvent(const net::Session::ReliableMessage& msg) {
         // The host-authoritative signal-server state, host to clients only; the client drives the
         // real actor (a raw write of the broken flag and the reflected check). A client's copy is
         // refused at the host's receive edge (client_authorship.h).
-        if (msg.payloadLen < sizeof(net::ServerStatePayload)) {
-            UE_LOGW("event_feed: ServerState payload too short (%zu < %zu)",
+        if (msg.payloadLen != sizeof(net::ServerStatePayload)) {
+            UE_LOGW("event_feed: ServerState payload of the wrong size (%zu, not %zu)",
                     static_cast<size_t>(msg.payloadLen), sizeof(net::ServerStatePayload));
             break;
         }
@@ -180,8 +183,8 @@ bool HandleWorldEvent(const net::Session::ReliableMessage& msg) {
     case net::ReliableKind::ServerRepair: {
         // A client's finished repair of a server box, client to host only; the module runs it or answers the
         // presser with the state row, and drops it on a client.
-        if (msg.payloadLen < sizeof(net::ServerRepairPayload)) {
-            UE_LOGW("event_feed: ServerRepair payload too short (%zu < %zu)", static_cast<size_t>(msg.payloadLen),
+        if (msg.payloadLen != sizeof(net::ServerRepairPayload)) {
+            UE_LOGW("event_feed: ServerRepair payload of the wrong size (%zu, not %zu)", static_cast<size_t>(msg.payloadLen),
                     sizeof(net::ServerRepairPayload));
             break;
         }
@@ -191,20 +194,28 @@ bool HandleWorldEvent(const net::Session::ReliableMessage& msg) {
         break;
     }
     case net::ReliableKind::ServerUpgradeState: {
-        // A box's upgrade op (client to host), every box's level (host to all) or a refusal (host to
-        // the op's author). Role and trust gates live in server_upgrade_sync::OnState.
-        if (msg.payloadLen < sizeof(net::ServerUpgradeStatePayload)) {
-            UE_LOGW("event_feed: ServerUpgradeState payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::ServerUpgradeStatePayload));
-            break;
-        }
-        net::ServerUpgradeStatePayload up{};
-        std::memcpy(&up, msg.payload, sizeof(up));
+        // A box's upgrade op (client to host) or a refusal (host to the op's author), and a page of every box's level
+        // (host to all), told apart by the op byte. Role and trust gates live in server_upgrade_sync.
         const uint8_t upslot =
             (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
                 ? static_cast<uint8_t>(msg.senderPeerSlot)
                 : static_cast<uint8_t>(0xFF);
-        coop::server_upgrade_sync::OnState(up, upslot);
+        const bool page = msg.payloadLen >= 1 && msg.payload[0] == net::kServerUpgradeCanonical;
+        const size_t want = page ? sizeof(net::ServerUpgradeCanonicalPayload) : sizeof(net::ServerUpgradeOpPayload);
+        if (msg.payloadLen != want) {
+            UE_LOGW("event_feed: ServerUpgradeState payload of the wrong size (%zu, not %zu)",
+                    static_cast<size_t>(msg.payloadLen), want);
+            break;
+        }
+        if (page) {
+            net::ServerUpgradeCanonicalPayload cp{};
+            std::memcpy(&cp, msg.payload, sizeof(cp));
+            coop::server_upgrade_sync::OnCanonical(cp, upslot);
+        } else {
+            net::ServerUpgradeOpPayload op{};
+            std::memcpy(&op, msg.payload, sizeof(op));
+            coop::server_upgrade_sync::OnOp(op, upslot);
+        }
         break;
     }
     case net::ReliableKind::PowerGridState: {
@@ -248,8 +259,8 @@ bool HandleWorldEvent(const net::Session::ReliableMessage& msg) {
     }
     case net::ReliableKind::RoachState: {
         // The host-authoritative roach-infestation snapshot, paged. The client assembles the pages
-        // and applies by ordinal (driving location and scale, or rebuilding through the game's own
-        // add and delete). A client's copy is refused at the host's receive edge (client_authorship.h).
+        // and applies by ordinal (driving location, rotation and scale, or rebuilding through the game's
+        // own add and delete). A client's copy is refused at the host's receive edge (client_authorship.h).
         if (msg.payloadLen < sizeof(net::RoachStatePayload)) {
             UE_LOGW("event_feed: RoachState payload too short (%zu < %zu)",
                     static_cast<size_t>(msg.payloadLen), sizeof(net::RoachStatePayload));
@@ -314,6 +325,14 @@ bool HandleWorldEvent(const net::Session::ReliableMessage& msg) {
         coop::chat_sync::OnChatLine(lp);
         break;
     }
+    case net::ReliableKind::ChatChannels:
+        // The host's channel table, host to client. The receipt judges the size and every field before it takes it.
+        coop::chat_sync::OnTable(msg.payload, msg.payloadLen);
+        break;
+    case net::ReliableKind::ChatAnswer:
+        // The host's answer to this client's own line, host to client; judged whole by the receipt.
+        coop::chat_sync::OnChatAnswer(msg.payload, msg.payloadLen);
+        break;
     case net::ReliableKind::WorldSaved: {
         // The host saved its world or tried to, host to client. Only the host authors: the host's receive edge refuses a
         // client's copy (client_authorship.h).
@@ -330,6 +349,29 @@ bool HandleWorldEvent(const net::Session::ReliableMessage& msg) {
             break;
         }
         coop::save_notice::OnWorldSaved(sp);
+        break;
+    }
+    case net::ReliableKind::EvilEnding:    // HOST->CLIENT -- the Evil's ending (coop/world/evil_ending_sync)
+    case net::ReliableKind::EvilEndDone: {  // CLIENT->HOST -- a client finished it
+        if (msg.payloadLen != sizeof(net::EvilEndingPayload)) {
+            UE_LOGW("event_feed: %s dropped (length %zu)", msg.kind == net::ReliableKind::EvilEnding ? "EvilEnding" : "EvilEndDone",
+                    static_cast<size_t>(msg.payloadLen));
+            break;
+        }
+        net::EvilEndingPayload p{};
+        std::memcpy(&p, msg.payload, sizeof(p));
+        if (msg.kind == net::ReliableKind::EvilEnding) coop::evil_ending_sync::OnEnding(p.op);
+        else if (p.op == net::kEvilEndDone) coop::evil_ending_sync::OnDone(msg.senderPeerSlot);
+        break;
+    }
+    case net::ReliableKind::RunEndDeliver: {  // HOST->CLIENT -- a run-ending that is this client's (coop/player/run_end_deliver)
+        if (msg.payloadLen != sizeof(net::RunEndDeliverPayload)) {
+            UE_LOGW("event_feed: RunEndDeliver dropped (length %zu)", static_cast<size_t>(msg.payloadLen));
+            break;
+        }
+        net::RunEndDeliverPayload p{};
+        std::memcpy(&p, msg.payload, sizeof(p));
+        coop::run_end_deliver::OnDeliver(p.kind);
         break;
     }
     case net::ReliableKind::CommandRequest: {
@@ -357,6 +399,10 @@ bool HandleWorldEvent(const net::Session::ReliableMessage& msg) {
         coop::command_sync::OnReply(rp);
         break;
     }
+    case net::ReliableKind::MuteNotice:
+        // The host's word to this player about their own mute: one feed line, checked whole where it is read.
+        coop::mute_notice::OnNotice(msg.payload, msg.payloadLen);
+        break;
     case net::ReliableKind::SkyState: {
         // The host-authoritative night-sky orientation, moon phase and eye, host to client, refused from a client
         // at the host's receive edge like the clock. The client writes the sky mesh's world rotation and the moon
@@ -462,10 +508,8 @@ bool HandleWorldEvent(const net::Session::ReliableMessage& msg) {
         break;
     }
     case net::ReliableKind::LightningStrike: {
-        // The discrete lightning strike: the host's POST observer on the deferred spawn caught a
-        // strike spawn (a blueprint-internal spawn inside the cycle's lightning timer) and
-        // broadcast its world location. The client suppressed its own lightning timer through the
-        // interceptor, so no local strike happened; this packet drives the visual.
+        // A lightning strike of the host's world, sent as its begin play left it on the ground: the client
+        // bears its own copy there, a show only (coop/world/weather_lightning).
         if (msg.payloadLen < sizeof(net::LightningStrikePayload)) {
             UE_LOGW("event_feed: LightningStrike payload too short (%zu < %zu)",
                     static_cast<size_t>(msg.payloadLen), sizeof(net::LightningStrikePayload));
@@ -563,7 +607,7 @@ bool HandleWorldEvent(const net::Session::ReliableMessage& msg) {
         break;
     }
     case net::ReliableKind::BuildingSnapshot: {
-        // The host's walls, nails and posters, to a joining client at its connect replay. Exact length and op here;
+        // The host's walls, nails, posters and rugs, to a joining client at its connect replay. Exact length and op here;
         // the sender, the ranges and the class are judged on the game thread (coop/building/building_snapshot).
         net::BuildingSnapshotPayload p{};
         if (msg.payloadLen != sizeof(p)) {

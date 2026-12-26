@@ -8,6 +8,7 @@
 #include "ue_wrap/core/sdk_profile.h"
 #include "ue_wrap/engine/engine.h"  // GetWorldContext -- the Slate library calls are static
 #include "ue_wrap/engine/image_header.h"
+#include "ue_wrap/engine/widget_state.h"   // WidgetVisibility, WidgetParent -- the visibility chain's reads
 
 #include <windows.h>
 
@@ -42,7 +43,7 @@ void* Resolve(FnCache& c) {
     c.ptr = R::FindFunction(k, c.fn);
     if (!c.ptr)
         UE_LOGE("umg: %ls::%ls unresolved -- FindFunction matches the OWNING class only "
-                "(reflection.cpp:493); is this the right owner after a recook?", c.cls, c.fn);
+                "(reflection_find.cpp); is this the right owner after a recook?", c.cls, c.fn);
     return c.ptr;
 }
 
@@ -56,22 +57,20 @@ FnCache g_childIndex {L"PanelWidget",   L"GetChildIndex",    nullptr, false};
 FnCache g_swSetIdx   {L"WidgetSwitcher", L"SetActiveWidgetIndex", nullptr, false};
 FnCache g_swGetIdx   {L"WidgetSwitcher", L"GetActiveWidgetIndex", nullptr, false};
 FnCache g_imgTint    {L"Image",          L"SetBrushTintColor",    nullptr, false};
+FnCache g_btnBackground{L"Button",       L"SetBackgroundColor",   nullptr, false};
 FnCache g_imgSetTex  {L"Image",          L"SetBrushFromTexture",  nullptr, false};
 FnCache g_sbHeight   {L"SizeBox",        L"SetHeightOverride",    nullptr, false};
 FnCache g_sbWidth    {L"SizeBox",        L"SetWidthOverride",     nullptr, false};
 FnCache g_sbMaxWidth {L"SizeBox",        L"SetMaxDesiredWidth",   nullptr, false};
-FnCache g_scStretch  {L"ScaleBox",       L"SetStretch",           nullptr, false};
-FnCache g_scDir      {L"ScaleBox",       L"SetStretchDirection",  nullptr, false};
 FnCache g_setClip    {L"Widget",         L"SetClipping",          nullptr, false};
 FnCache g_scrollSet  {L"ScrollBox",      L"SetScrollOffset",      nullptr, false};
 FnCache g_scrollGet  {L"ScrollBox",      L"GetScrollOffset",      nullptr, false};
 FnCache g_scrollEnd  {L"ScrollBox",      L"GetScrollOffsetOfEnd", nullptr, false};
 FnCache g_scrollInto {L"ScrollBox",      L"ScrollWidgetIntoView", nullptr, false};
 FnCache g_scrollFrac {L"ScrollBox",      L"GetViewOffsetFraction", nullptr, false};
+FnCache g_scrollToEnd{L"ScrollBox",      L"ScrollToEnd",           nullptr, false};
 FnCache g_cachedGeom {L"Widget",         L"GetCachedGeometry",    nullptr, false};
-FnCache g_getVis     {L"Widget",         L"GetVisibility",        nullptr, false};
-FnCache g_getEnabled {P::name::WidgetClass, P::name::WidgetGetIsEnabledFn, nullptr, false};
-FnCache g_getParent  {L"Widget",         L"GetParent",            nullptr, false};
+FnCache g_setEnabled {P::name::WidgetClass, P::name::WidgetSetIsEnabledFn, nullptr, false};
 FnCache g_localSize  {L"SlateBlueprintLibrary", L"GetLocalSize",   nullptr, false};
 FnCache g_absSize    {L"SlateBlueprintLibrary", L"GetAbsoluteSize", nullptr, false};
 FnCache g_localToAbs {L"SlateBlueprintLibrary", L"LocalToAbsolute", nullptr, false};
@@ -187,6 +186,13 @@ bool ScrollOffset(void* scrollBox, float& out) {
     return true;
 }
 
+bool ScrollToEnd(void* scrollBox) {
+    void* fn = Resolve(g_scrollToEnd);
+    if (!scrollBox || !fn) return false;
+    ParamFrame f(fn);
+    return Call(scrollBox, f);
+}
+
 bool ScrollOffsetOfEnd(void* scrollBox, float& out) {
     void* fn = Resolve(g_scrollEnd);
     if (!scrollBox || !fn) return false;
@@ -218,18 +224,24 @@ void CloneButtonStyle(void* dstButton, void* srcButton) {
         *reinterpret_cast<FLinearColor*>(s + P::off::UButton_BackgroundColor);
 }
 
-std::optional<uint8_t> WidgetVisibility(void* widget) {
-    void* fn = Resolve(g_getVis);
-    if (!widget || !fn) return std::nullopt;
-    ParamFrame f(fn);
-    if (!Call(widget, f)) return std::nullopt;
-    return f.Get<uint8_t>(L"ReturnValue");
+bool WrapFlat(void* button, void* content) {
+    if (!button || !content || !SetContent(button, content)) return false;
+    auto* b = reinterpret_cast<uint8_t*>(button);
+    *reinterpret_cast<FLinearColor*>(b + P::off::UButton_BackgroundColor) = FLinearColor{0.f, 0.f, 0.f, 0.f};
+    // A click on a row must not take the keyboard from a text box, and Space or Enter must not press the row again.
+    *(b + P::off::UButton_IsFocusable) = 0;
+    std::memset(b + P::off::UButton_WidgetStyle + P::off::FButtonStyle_NormalPadding, 0, 2 * sizeof(float) * 4);
+    // SetContent created the UButtonSlot, whose defaults centre and pad the content: Fill both ways, no padding.
+    auto* slot = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(content) + P::off::UWidget_Slot);
+    if (!slot) return false;
+    *(slot + P::off::UButtonSlot_HAlign) = 0;   // EHorizontalAlignment::Fill
+    *(slot + P::off::UButtonSlot_VAlign) = 0;   // EVerticalAlignment::Fill
+    std::memset(slot + P::off::UButtonSlot_Padding, 0, 4 * sizeof(float));
+    return true;
 }
 
 void LogVisibilityChain(const char* tag, void* widget) {
-    void* visFn = Resolve(g_getVis);
-    void* parFn = Resolve(g_getParent);
-    if (!widget || !visFn || !parFn) return;
+    if (!widget) return;
     // The visibility enum, and the two that matter are neighbours, which is how this class of bug
     // hides: hit-test-invisible takes the whole subtree out of the hit grid, and
     // self-hit-test-invisible only the widget itself, what a container wants. A chain that paints
@@ -238,16 +250,11 @@ void LogVisibilityChain(const char* tag, void* widget) {
                                    "HitTestInvisible", "SelfHitTestInvisible"};
     void* w = widget;
     for (int depth = 0; w && depth < 12; ++depth) {
-        uint8_t vis = 255;
-        {
-            ParamFrame f(visFn);
-            if (Call(w, f)) vis = f.Get<uint8_t>(L"ReturnValue");
-        }
+        const uint8_t vis = WidgetVisibility(w).value_or(255);
         UE_LOGW("umg: %s chain[%d] %ls '%ls' visibility=%u (%s)", tag, depth,
                 R::ClassNameOf(w).c_str(), R::ToString(R::NameOf(w)).c_str(), vis,
                 vis < 5 ? kNames[vis] : "UNREAD");
-        ParamFrame p(parFn);
-        w = Call(w, p) ? p.Get<void*>(L"ReturnValue") : nullptr;
+        w = WidgetParent(w);
     }
 }
 
@@ -256,8 +263,8 @@ void LogVisibilityChain(const char* tag, void* widget) {
 // the window's client origin and the viewport's UI scale, which this file must not assume; the
 // screen-to-absolute call is Slate's own inverse of the transform that produced the rects, so
 // both sides of the comparison come from one source. The position is viewport pixels
-// (screen-to-client first); the window position is excluded because the rects compared
-// against are the plain local-to-absolute ones. False if the function or the context is
+// (screen-to-client first); the answer is desktop pixels (client origin included), the space
+// of the plain local-to-absolute rects. False if the function or the context is
 // unavailable, leaving `out` untouched, so the caller decides what a missing conversion means.
 bool CursorToWidgetAbsolute(const FVector2D& screenPos, FVector2D& out) {
     void* fn = Resolve(g_screenToAbs);
@@ -282,6 +289,8 @@ bool CursorToWidgetAbsolute(const FVector2D& screenPos, FVector2D& out) {
     }
     f.Set<void*>(L"WorldContextObject", ctx);
     f.Set<FVector2D>(L"ScreenPosition", screenPos);
+    // False, measured: the answer is already desktop space, client pixels plus the client origin, the space of the rects. With
+    // true it is not (the scrim self-check and every posted aim miss), so the flag is never asked for.
     if (f.ParamOffset(L"bIncludeWindowPosition") >= 0)
         f.Set<bool>(L"bIncludeWindowPosition", false);
     if (!Call(sLib, f)) return false;
@@ -292,13 +301,11 @@ bool CursorToWidgetAbsolute(const FVector2D& screenPos, FVector2D& out) {
 namespace {
 
 // The library's functions are static, so they dispatch on the class default object, as the
-// engine's own function-library calls do. Latched, and that is the difference between a read
-// and a full-array scan: the default-object lookup is the uncached object find, which walks
-// the whole array rendering every object's name, and this is called per row per moving frame
-// by the browser's hover pass. A default object never moves for the life of the process, so
-// one resolve is all there is; a dynamic-initialiser static runs it exactly once, including
-// when it fails, where a latch of success only would re-walk on every call with an
-// unthrottled error log beside it (which the log flushes on every non-info line).
+// engine's own function-library calls do. Latched: this is called per row per moving frame by
+// the browser's hover pass, and a default object never moves for the life of the process, so
+// one resolve is all there is. A dynamic-initialiser static runs it exactly once, a failure
+// included, where a latch of success only would ask again on every call, with an unthrottled
+// error log beside it (which the log flushes on every non-info line).
 void* SlateLibrary() {
     static void* const sLib = [] {
         void* lib = R::FindClassDefaultObject(L"SlateBlueprintLibrary");
@@ -399,13 +406,14 @@ bool WidgetLocalSize(void* widget, FVector2D& outSize) {
 }
 
 // The parameter names are the engine's own (UScrollBox::ScrollWidgetIntoView(WidgetToFind, AnimateScroll,
-// ScrollDestination, Padding)); the destination and the padding stay at the zeroed frame's IntoView and 0. The frame
-// resolves by name, so a name the live class does not carry fails the Set here instead of scrolling nowhere.
-bool ScrollWidgetIntoView(void* scrollBox, void* widget, bool animate) {
+// ScrollDestination, Padding)); the padding stays at the zeroed frame's 0, and so does the destination unless one is asked for.
+// The frame resolves by name, so a name the live class does not carry fails the Set here instead of scrolling nowhere.
+bool ScrollWidgetIntoView(void* scrollBox, void* widget, bool animate, ScrollWhere where) {
     void* fn = Resolve(g_scrollInto);
     if (!scrollBox || !widget || !fn) return false;
     ParamFrame f(fn);
     if (!f.Set<void*>(L"WidgetToFind", widget) || !f.Set<bool>(L"AnimateScroll", animate)) return false;
+    if (where != ScrollWhere::IntoView && !f.Set<uint8_t>(L"ScrollDestination", static_cast<uint8_t>(where))) return false;
     return Call(scrollBox, f);
 }
 
@@ -470,16 +478,15 @@ std::optional<int32_t> SwitcherIndex(void* switcher) {
     return f.Get<int32_t>(L"ReturnValue");
 }
 
-std::optional<bool> WidgetIsEnabled(void* widget) {
-    void* fn = Resolve(g_getEnabled);
-    if (!widget || !fn) return std::nullopt;
+bool SetWidgetEnabled(void* widget, bool enabled) {
+    void* fn = Resolve(g_setEnabled);
+    if (!widget || !fn) return false;
     ParamFrame f(fn);
-    if (!Call(widget, f)) {
-        static uint32_t said = 0;
-        if (FirstTime(said, 0)) UE_LOGE("umg: WidgetIsEnabled (GetIsEnabled)'s dispatch was refused or faulted");
-        return std::nullopt;
-    }
-    return f.Get<bool>(L"ReturnValue");
+    f.Set<bool>(L"bInIsEnabled", enabled);
+    if (Call(widget, f)) return true;
+    static uint32_t said = 0;
+    if (FirstTime(said, 0)) UE_LOGE("umg: SetWidgetEnabled (SetIsEnabled)'s dispatch was refused or faulted");
+    return false;
 }
 
 void ZeroBrushHandles(void* styleBase, const size_t* brushOffsets, int brushCount) {
@@ -510,6 +517,17 @@ bool SetImageTint(void* image, const FLinearColor& tint) {
     ParamFrame f(fn);
     f.SetRaw(L"TintColor", sc, sizeof(sc));
     return Call(image, f);
+}
+
+bool SetButtonBackground(void* button, const FLinearColor& tint) {
+    void* fn = Resolve(g_btnBackground);
+    if (!button || !fn) return false;
+    ParamFrame f(fn);
+    f.SetRaw(L"InBackgroundColor", &tint, sizeof(FLinearColor));
+    if (Call(button, f)) return true;
+    static uint32_t said = 0;
+    if (FirstTime(said, 0)) UE_LOGE("umg: SetButtonBackground (SetBackgroundColor)'s dispatch was refused or faulted");
+    return false;
 }
 
 bool SetImageTintRaw(void* image, const FLinearColor& tint) {
@@ -622,60 +640,12 @@ bool SetSizeBoxMaxWidth(void* sizeBox, float width) {
     return Call(sizeBox, f);
 }
 
-bool SetScaleBoxFit(void* scaleBox, uint8_t stretch, uint8_t direction) {
-    void* fnStretch = Resolve(g_scStretch);
-    void* fnDir = Resolve(g_scDir);
-    if (!scaleBox || !fnStretch || !fnDir) return false;
-    ParamFrame s(fnStretch);
-    s.Set<uint8_t>(L"InStretch", stretch);
-    ParamFrame d(fnDir);
-    d.Set<uint8_t>(L"InStretchDirection", direction);
-    return Call(scaleBox, s) && Call(scaleBox, d);
-}
-
 bool SetClipping(void* widget, uint8_t clipping) {
     void* fn = Resolve(g_setClip);
     if (!widget || !fn) return false;
     ParamFrame f(fn);
     f.Set<uint8_t>(L"InClipping", clipping);
     return Call(widget, f);
-}
-
-bool StyleTextBlock(void* textBlock, int32_t fontSize, const FLinearColor& color,
-                    uint8_t justify) {
-    if (!textBlock) return false;
-    // A bounded retry, neither a plain null check nor a hard once-latch: a font is an asset,
-    // absent on one call and present on a later one, so the negative cannot be latched forever,
-    // but the object find is an uncached walk of the whole object array rendering every name, and
-    // this runs several times per row, so an unbounded retry on a long list is hundreds of full
-    // walks in a frame. The attempts span several frames of widget building, long enough for a
-    // late-loading font and short enough to be free, then it says so once.
-    static void* sFont = nullptr;
-    static int   sFontTries = 0;
-    if (!sFont && sFontTries < 16) {
-        sFont = R::FindObject(P::name::MenuFontName, P::name::FontClassName);
-        if (!sFont && ++sFontTries == 16)
-            UE_LOGW("umg: font '%ls' not found after %d attempts -- text blocks keep whatever "
-                    "face they already carry, and this stops looking (the lookup is a full "
-                    "object-array walk and runs 5x per row)",
-                    P::name::MenuFontName, sFontTries);
-    }
-    auto* d = reinterpret_cast<uint8_t*>(textBlock);
-    auto* font = d + P::off::UTextBlock_Font;
-    // The menu font is loaded whenever the menu is up; if it somehow is not, leave whatever the
-    // block already has rather than fall back to a different face, since a wrong font is a
-    // visible defect and a default one a silent one.
-    if (sFont) *reinterpret_cast<void**>(font) = sFont;
-    *reinterpret_cast<int32_t*>(font + P::off::FSlateFontInfo_Size) = fontSize;
-    *reinterpret_cast<int32_t*>(font + P::off::FSlateFontInfo_OutlineSettings +
-                                P::off::FFontOutlineSettings_OutlineSize) = 0;
-    *reinterpret_cast<FLinearColor*>(d + P::off::UTextBlock_ColorAndOpacity) = color;
-    *(d + P::off::UTextBlock_ColorAndOpacity + P::off::FSlateColor_ColorUseRule) = 0;
-    *(d + P::off::UTextLayoutWidget_Justification) = justify;
-    *reinterpret_cast<FVector2D*>(d + P::off::UTextBlock_ShadowOffset) = FVector2D{2.f, 2.f};
-    *reinterpret_cast<FLinearColor*>(d + P::off::UTextBlock_ShadowColorAndOpacity) =
-        FLinearColor{0.f, 0.f, 0.f, 1.f};
-    return true;
 }
 
 bool SetSlotAlign(void* slot, size_t hAlignOff, size_t vAlignOff, uint8_t h, uint8_t v) {
@@ -693,9 +663,32 @@ bool SetAutoWrapText(void* textBlock, bool wrap) {
         return c ? R::FindFunction(c, L"SetAutoWrapText") : nullptr;
     }();
     if (!sFn) return false;
+    // ETextWrappingPolicy: 1 lets a word longer than the whole line break inside itself, 0 cuts it off.
+    static const int32_t sPolicyAt = [] {
+        const int32_t at = R::FindPropertyOffset(R::FindClass(P::name::TextBlockClass), L"WrappingPolicy");
+        if (at < 0) UE_LOGW("umg: a text block has no WrappingPolicy -- a word longer than its line is cut off");
+        return at;
+    }();
+    if (sPolicyAt >= 0) *(static_cast<uint8_t*>(textBlock) + sPolicyAt) = wrap ? 1 : 0;
     ParamFrame f(sFn);
     f.Set<bool>(L"InAutoTextWrap", wrap);
     return Call(textBlock, f);
+}
+
+bool SetScrollBoxAlwaysShowBar(void* scrollBox, bool always) {
+    if (!scrollBox) return false;
+    static void* const sFn = [] {
+        void* c = R::FindClass(L"ScrollBox");
+        void* f = c ? R::FindFunction(c, L"SetAlwaysShowScrollbar") : nullptr;
+        if (!f)
+            UE_LOGE("umg: UScrollBox::SetAlwaysShowScrollbar did not resolve -- a table's header columns "
+                    "shift by the bar's width while its list fits");
+        return f;
+    }();
+    if (!sFn) return false;
+    ParamFrame f(sFn);
+    f.Set<bool>(L"NewAlwaysShowScrollbar", always);
+    return Call(scrollBox, f);
 }
 
 namespace {
@@ -703,7 +696,7 @@ namespace {
 // A slot's own setter, resolved against its runtime class and cached per class and function: every
 // slot type declares its own, and FindFunction does no super-walk. A small linear table is the whole
 // structure this needs; it never grows past the slot types in the tree times the setters asked for
-// (two today). `fnName` must be a literal: the table keeps the pointer.
+// (one today). `fnName` must be a literal: the table keeps the pointer.
 void* SlotSetter(void* slot, const wchar_t* fnName) {
     void* cls = R::ClassOf(slot);
     if (!cls) return nullptr;
@@ -731,15 +724,6 @@ void* SlotSetter(void* slot, const wchar_t* fnName) {
 }
 
 }  // namespace
-
-bool SetSlotHAlignLive(void* slot, uint8_t h) {
-    if (!slot) return false;
-    void* fn = SlotSetter(slot, L"SetHorizontalAlignment");
-    if (!fn) return false;
-    ParamFrame f(fn);
-    f.Set<uint8_t>(L"InHorizontalAlignment", h);
-    return Call(slot, f);
-}
 
 bool SetSlotPaddingLive(void* slot, float left, float top, float right, float bottom) {
     if (!slot) return false;

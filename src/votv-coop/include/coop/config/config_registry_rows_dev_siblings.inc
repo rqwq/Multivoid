@@ -29,11 +29,10 @@
 #include "coop/config/config_registry_rows_dev_pi.inc"
 // The NPC-spawner arc's native-spawn probe (NB): the same shape, the last rows of the list.
 #include "coop/config/config_registry_rows_dev_nb.inc"
-// The Vulkan overlay arc's probes and the ambient drills' red arms: a file each, one concept each, as _dev_nb.inc is above.
-#include "coop/config/config_registry_rows_dev_vulkan.inc"
+// The ambient drills' red arms: their own file, one concept, included as _dev_nb.inc is above.
 #include "coop/config/config_registry_rows_dev_ambient.inc"
 
-// The cremator probe's and lever lane's rows: their own file, one concept, included as _dev_vulkan.inc is above.
+// The cremator probe's and lever lane's rows: their own file, one concept, included as _dev_nb.inc is above.
 #include "coop/config/config_registry_rows_dev_cremator.inc"
 // The cremator's fuel lane: its red arms, their own file, one concept.
 #include "coop/config/config_registry_rows_dev_cremator_fuel.inc"
@@ -48,6 +47,7 @@
 #include "coop/config/config_registry_rows_dev_prop_props.inc"
 // The held item's record drill and its red arms: their own file, one concept.
 #include "coop/config/config_registry_rows_dev_hand_record.inc"
+#include "coop/config/config_registry_rows_dev_hand_copy.inc"
 // The held-subclass arms' red: its own file, one concept.
 #include "coop/config/config_registry_rows_dev_held_class.inc"
 // The disc drills' rows: their own file, one concept.
@@ -68,6 +68,14 @@
 #include "coop/config/config_registry_rows_dev_cargo_lift.inc"
 // The ambient UFOs' drill and red arm: their own file, one concept.
 #include "coop/config/config_registry_rows_dev_ufo.inc"
+// The coloured wisps' drill and red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_wisp.inc"
+// The creature births' drill and red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_births.inc"
+// The census of what creatures show: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_show_census.inc"
+// The creature shows' drill and its red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_show_drill.inc"
 // The black orb's drill and red arm: their own file, one concept.
 #include "coop/config/config_registry_rows_dev_orb.inc"
 // The earth teleport's sky drill and red arm: their own file, one concept.
@@ -127,10 +135,10 @@
 #include "coop/config/config_registry_rows_dev_ragdoll_drill.inc"
 // The fire drill's red arms: their own file, one concept.
 #include "coop/config/config_registry_rows_dev_prop_act_fire.inc"
+// The prop health drill, its arms and its two red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_prop_health.inc"
 // The families ported from the prop verb lane onto prop_act, their drill and its red arms: their own file, one concept.
 #include "coop/config/config_registry_rows_dev_prop_act_port.inc"
-// The overlay texture probe and its red arm: its own file, one concept.
-#include "coop/config/config_registry_rows_dev_overlay_texture.inc"
 // The save kit selftest and its red arm: their own file, one concept.
 #include "coop/config/config_registry_rows_dev_save_kit.inc"
 // The save backups selftest and its red arm: their own file, one concept.
@@ -142,7 +150,130 @@
 #include "coop/config/config_registry_rows_dev_camera_lane.inc"
 // The joint lane's drill and its red arms: their own file, one concept.
 #include "coop/config/config_registry_rows_dev_joint.inc"
-// The hosting window's drill: its own file, one concept.
-#include "coop/config/config_registry_rows_dev_host_window.inc"
-// The server browser's resize drill: its own file, one concept.
-#include "coop/config/config_registry_rows_dev_browser_resize.inc"
+// The world-kind probe's row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_world_kind.inc"
+// The object index's class-callback probe and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_object_index.inc"
+// The walking pyramid's drill and red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_pyramid.inc"
+// The client loops' red arms (alarm, media, fuse tower, Omega camera, car charger cord): one CFG_FLAG each, where
+// one shared env list of arm names stood.
+#include "coop/config/config_registry_rows_dev_client_loop.inc"
+// The class-load probe's row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_class_load.inc"
+// The class-ready drill's rows: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_class_ready.inc"
+// The server browser filter drill's red row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_browser_filter.inc"
+// The Join a game button's click drill and its red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_multiplayer_click.inc"
+// The native text box drill and its red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_text_field.inc"
+// The nameplate probe's row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_nameplate_probe.inc"
+// The nameplate drill's row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_nameplate_drill.inc"
+// The skin thumbnail probe's row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_skin_thumb_probe.inc"
+// The mod-settings drill's profile arm red: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_mod_settings_profile.inc"
+// The widget event probe's row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_widget_event_probe.inc"
+// The direct-join password drill's row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_direct_password.inc"
+// The lobby-facts drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_lobby_facts.inc"
+// The solo tilde drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_solo_tilde.inc"
+// The env host's visibility row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_env_host.inc"
+// The host-start probe and its slot: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_hs_drill.inc"
+// The offline drill's rows: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_offline.inc"
+// The join-by-code hand-off rows: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_join_code.inc"
+// The Players page drill and its red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_pause_players.inc"
+// The hint feed drill and its reds: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_hint_feed.inc"
+// The native dialog drill's row and its red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_native_dialog.inc"
+// The settings check drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_settings_check.inc"
+// The turn-on drill's rows: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_turn_on.inc"
+// The host's join code state and its drill: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_host_code.inc"
+// The Mushroom Duende drill's row: its own file, one concept.
+// The network stats drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_netstats.inc"
+// The voice lines drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_voice_lines.inc"
+// The other-mods drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_mods.inc"
+// The rules window drill and its reds: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_world_rules.inc"
+#include "coop/config/config_registry_rows_dev_ping.inc"
+// The report window drill and its reds: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_report_window.inc"
+// The Players page's Custom content button drill: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_content_button.inc"
+// The voice keys' drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_voice_keys.inc"
+// The Tools window drill and its red: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_host_tools.inc"
+// The menu key drill in the main menu and its red: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_menu_key.inc"
+// The drill of the rebindable keys and its red: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_keys.inc"
+// The hurt tint drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_hurt_tint.inc"
+// The object labels' layer rows, drill and red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_object_labels.inc"
+// The mute drill, its reds and its second life: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_mute.inc"
+// The present hook's red row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_presented_frame.inc"
+// The game's-language probe and drill: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_language.inc"
+// The Cookier drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_cookier.inc"
+// The kerfus possessor drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_possessor.inc"
+// The radio rule drill and its reds: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_radio_rule.inc"
+// The main desk's visitors drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_visit.inc"
+// The carried drill and the life of its client: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_carried.inc"
+// The key's drill arm: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_identity.inc"
+// The helper drill's rows: its own file, one concept, included as _dev_pile.inc is above.
+#include "coop/config/config_registry_rows_dev_helper.inc"
+// The bunkhouse door drill and its red arm: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_child_prop.inc"
+// The engine holes drill: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_engine_holes.inc"
+// The tick probe and its two rows: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_tick_probe.inc"
+// The red of the frame's phase scopes: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_frame.inc"
+// The red of the fade after a revive: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_death_fade.inc"
+// The backup skin's drill and its red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_backup_skin.inc"
+// The servers' respawn drill: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_dish_server.inc"
+// The four creature rows' drill and its reds: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_rows.inc"
+// The /save command's row: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_spots.inc"
+// The away mark's drill: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_away.inc"
+// The drill of a password changed while the game runs, and its reds: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_access.inc"
+// The skin list drill: its own file, one concept.
+#include "coop/config/config_registry_rows_dev_skin_list_drill.inc"
+// The living Erie's drill and red arms: their own file, one concept.
+#include "coop/config/config_registry_rows_dev_erie.inc"

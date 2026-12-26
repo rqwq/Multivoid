@@ -14,6 +14,7 @@
 #include "coop/player/hit_intent.h"
 #include "coop/player/players_registry.h"
 #include "coop/props/hit_target_prop.h"
+#include "coop/dev/rpg_hardening_drill.h"
 #include "coop/shots/rpg_sync.h"
 #include "coop/shots/shot_counters.h"
 #include "coop/shots/shot_cue.h"
@@ -91,19 +92,8 @@ struct BodyDef {
 // The row id of body `b`, defined with the table.
 uint8_t RowIdOf(int b);
 
-// The install runs off the pump every tick, so a watch that is refused is retried on a one-second throttle, at most 30
-// tries, then said once; never a per-tick retry.
-constexpr uint64_t kResolveRetryMs  = 1000;
-constexpr int      kMaxResolveTries = 30;
-
-struct Watch {
-    bool registered = false;
-    bool live       = false;
-    bool gaveUp     = false;
-    int  tries      = 0;
-};
-Watch    g_watch[kBodies];
-uint64_t g_nextTryMs = 0;
+// The install runs off the pump every tick: the watches are asked once.
+bool g_watchTried = false;
 
 std::atomic<coop::net::Session*> g_session{nullptr};
 
@@ -213,7 +203,8 @@ bool TakeBornOrigin(Body& b) {
     if (!std::isfinite(loc.X) || !std::isfinite(loc.Y) || !std::isfinite(loc.Z)) return false;
     if (b.row->id == kRpgRow) {
         FRotator rot{};
-        if (ue_wrap::engine::TryGetActorRotation(actor, rot) && std::isfinite(rot.Pitch) &&
+        if (!coop::dev::rpg_hardening_drill::FailRotationRead() && ue_wrap::engine::TryGetActorRotation(actor, rot) &&
+            std::isfinite(rot.Pitch) &&
             std::isfinite(rot.Yaw) && std::isfinite(rot.Roll))
             b.launchRotation = rot;
         else
@@ -234,7 +225,9 @@ void SettleOrigin(Body& b) {
 FVector EndOf(const Body& b) {
     const Row& row = *b.row;
     if (row.id == kRpgRow) {
-        const FRotator rot = b.launchRotation ? *b.launchRotation : FacingOf(b.dir);
+        namespace H = coop::dev::rpg_hardening_drill;
+        // [dev] the rotation arm's red: an unread rotation is a zero one, as before the aim stood in for it.
+        const FRotator rot = b.launchRotation ? *b.launchRotation : H::Red(H::Fault::Rotation) ? FRotator{} : FacingOf(b.dir);
         return {ue_wrap::NormalizeAxis(rot.Pitch), ue_wrap::NormalizeAxis(rot.Yaw), ue_wrap::NormalizeAxis(rot.Roll)};
     }
     if (row.kind == Kind::Hitscan && b.nEntries > 0)
@@ -510,7 +503,7 @@ bool RouteShotCall(const SG::Call& c, SG::Verdict& verdict) {
     bool                    byProp = false;
     uint32_t eid = coop::hit_target_creature::ClientClaim(c, swing);
     if (eid == coop::element::kInvalidId) {
-        eid    = coop::hit_target_prop::ClientClaim(c, swing);
+        eid    = coop::hit_target_prop::ClientClaim(c, swing, /*swung=*/false);
         byProp = true;
     }
     verdict = SG::Verdict::Run;
@@ -554,12 +547,6 @@ static_assert(sizeof(kDefs) / sizeof(kDefs[0]) == kBodies, "every watched body h
 
 uint8_t RowIdOf(int b) { return kDefs[b].rowId; }
 
-bool AllSettled() {
-    for (const Watch& w : g_watch)
-        if (!w.live && !w.gaveUp) return false;
-    return true;
-}
-
 bool AnyOpen() {
     for (const Body& b : g_body)
         if (b.open) return true;
@@ -599,43 +586,17 @@ void Install(coop::net::Session* s) {
     hosted::Install(s);
     effect::Install(s);
     coop::hit_intent::SetShotRouter(&RouteShotCall);
-    if (AllSettled()) return;
-    const uint64_t now = coop::net::NowMs();
-    if (now < g_nextTryMs) return;
-    g_nextTryMs = now + kResolveRetryMs;
-    bool anyRegistered = false;
+    if (g_watchTried) return;
+    g_watchTried = true;
+    // A refusal is final for this game build: one attempt per body, the outcome said once.
+    int refused = 0;
     for (int i = 0; i < kBodies; ++i) {
-        Watch& w = g_watch[i];
-        if (w.live || w.gaveUp) continue;
-        if (kDefs[i].row == &kRowFireFireball && FireballBodyOff()) {
-            w.gaveUp = true;   // the red: the fireball gun's body is not watched
-            continue;
-        }
-        if (!w.registered) {
-            if (SG::WatchName(*kDefs[i].row, kTagFire, kDefs[i].pre, kDefs[i].post)) {
-                w.registered = true;
-            } else if (++w.tries >= kMaxResolveTries) {
-                w.gaveUp = true;
-                UE_LOGE("shots: fire watch %ls gave up: the script gate refused it %d times", kDefs[i].name,
-                        kMaxResolveTries);
-            }
-        }
-        anyRegistered = anyRegistered || w.registered;
+        if (kDefs[i].row == &kRowFireFireball && FireballBodyOff()) continue;   // the red: the fireball gun's body is not watched
+        if (SG::WatchName(*kDefs[i].row, kTagFire, kDefs[i].pre, kDefs[i].post)) continue;
+        ++refused;
+        UE_LOGE("shots: fire watch %ls was refused by the script gate", kDefs[i].name);
     }
-    // WatchName returns at registration; the watch intercepts only once its name resolved.
-    if (!anyRegistered) return;
-    SG::ResolvePendingNames();
-    for (int i = 0; i < kBodies; ++i) {
-        Watch& w = g_watch[i];
-        if (!w.registered || w.live || w.gaveUp) continue;
-        if (SG::NameWatchLive(*kDefs[i].row, kTagFire)) {
-            w.live = true;
-            UE_LOGI("shots: fire watch %ls live", kDefs[i].name);
-        } else if (SG::NameWatchSettled(*kDefs[i].row, kTagFire)) {
-            w.gaveUp = true;
-            UE_LOGE("shots: fire watch %ls gave up: it settled dead in the script gate", kDefs[i].name);
-        }
-    }
+    if (!refused) UE_LOGI("shots: the %d fire-body watches are registered", kBodies);
 }
 
 // A body still open while the gate's scope of its function is gone lost its post: the tick runs from the pump, outside
@@ -721,6 +682,20 @@ uint16_t LastSeq() { return g_lastSeq; }
 uint16_t SeqOf(void* actor) {
     registry::Info info{};
     return registry::Find(actor, info) ? info.seq : uint16_t{0};
+}
+
+bool RpgLaunchForDrill(void* rocket, const FVector& dir, FVector& origin, FVector& end) {
+    Body b{};
+    b.row = FindRow(kRpgRow);
+    b.first.Set(rocket);
+    b.dir = dir;
+    b.nBorn = 1;
+    b.viewRead = true;
+    SettleOrigin(b);
+    if (!b.viewRead) return false;
+    origin = b.origin;
+    end = EndOf(b);
+    return true;
 }
 
 void OnWorldChange() {

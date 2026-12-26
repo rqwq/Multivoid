@@ -159,6 +159,12 @@ void* PropertyArrayInnerStruct(void* owningClass, const wchar_t* propName);
 // property is not found, is a plain byte, or no slot validates. Cache the result.
 void* PropertyEnum(void* owningStruct, const wchar_t* propName);
 
+// The signature function (a UFunction*) behind a delegate property on `owningClass` (FDelegateProperty or
+// FMulticastDelegateProperty::SignatureFunction, the first payload member after the FProperty base): the one the engine
+// itself checks a binding against, so no name is guessed. Both boundary slots are probed and the candidate is validated as a
+// live function object. Null if the property is not found, is not a delegate, or no slot validates. Cache the result.
+void* PropertySignature(void* owningClass, const wchar_t* propName);
+
 // The size in bytes of one instance of `structOrClass` (UStruct::PropertiesSize): what a whole-value
 // copy of a struct property moves. 0 for null.
 int32_t StructSize(void* structOrClass);
@@ -187,5 +193,25 @@ std::vector<StructFieldInfo> EnumerateStructFields(void* structOrClass);
 // Cache the result.
 bool FindBoolProperty(void* owningStruct, const wchar_t* propName,
                       int32_t& outByteOffset, uint8_t& outMask);
+
+// The functions `cls` itself declares (UStruct::Children), its super classes' not included. Appends to `out`. Game thread.
+void ClassFunctions(void* cls, std::vector<void*>& out);
+
+// The objects UStruct::ScriptAndPropertyObjectReferences of `ustruct` (a UFunction or a UClass) names, appended to
+// `out`, nulls and dead ones skipped. False, `out` untouched, when the array's header does not read as an array (its
+// count against its capacity and a bound, its data against the count). Game thread.
+bool ScriptObjectReferences(void* ustruct, std::vector<void*>& out);
+
+// One object property a struct declares itself: its name, its offset and the class it is typed with.
+struct ObjectPropertyInfo {
+    std::wstring name;
+    int32_t offset;
+    void* propertyClass;
+};
+// The ObjectProperty members `ustruct` (a UClass) itself declares, in declaration order. Game thread.
+std::vector<ObjectPropertyInfo> ObjectProperties(void* ustruct);
+// The live objects `instance` holds in the object arrays `ustruct` (a UClass it is of) itself declares, appended to
+// `out`; nothing until the struct calibration has run (ArrayElementType). Game thread.
+void ObjectArrayValues(void* ustruct, const void* instance, std::vector<void*>& out);
 
 }  // namespace ue_wrap::reflection

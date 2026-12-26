@@ -35,14 +35,17 @@ enum class ClientAuthorship : uint8_t { Client, Host, NotAKind };
 constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     switch (k) {
     case ReliableKind::Join:
+    case ReliableKind::BuildSignature:  // a client's signature of its build claim, ahead of its Join
     case ReliableKind::PropRelease:
     case ReliableKind::FoodBite:
     case ReliableKind::FoodRelease:
     case ReliableKind::FoodHand:
     case ReliableKind::MediaDeviceState:
+    case ReliableKind::PropActState:   // the host's, and one kind a client reports: its authored prop's health (prop_act_state::OnReport)
     case ReliableKind::PlantEdit:
     case ReliableKind::HandRecord:
     case ReliableKind::RoombaIntent:
+    case ReliableKind::FileWant:      // a client asks for a file the host announced
     case ReliableKind::RdroneAsk:
     case ReliableKind::BucketPourAsk:
     case ReliableKind::BucketFillAsk:
@@ -51,7 +54,6 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::CameraNameAsk:
     case ReliableKind::TvCameraAsk:
     case ReliableKind::BuildPieceAsk:
-    case ReliableKind::PictureWant:   // a client asks for the picture of an id the host announced
     case ReliableKind::PhotoFlashAsk:
     case ReliableKind::SoapUseAsk:
 
@@ -70,8 +72,6 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::WirePulse:
     case ReliableKind::WeldAsk:
     case ReliableKind::GstAsk:
-    case ReliableKind::PhotoImage:  // op 1 a client's print; op 2 is the host's, its handler checks the role
-    case ReliableKind::TapeAsk:
     case ReliableKind::PhotoAsk:
     case ReliableKind::AtmAsk:
     case ReliableKind::AwardClaim:
@@ -80,6 +80,8 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::FurfurSeen:
     case ReliableKind::VelocityStickAsk:
     case ReliableKind::NestFeedAsk:
+    case ReliableKind::EvilEndDone:
+    case ReliableKind::CaveBreatherAsk:
     case ReliableKind::GlueAsk:
     case ReliableKind::CoverIntent:
     case ReliableKind::FireExtIntent:
@@ -118,7 +120,6 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::BulkChunk:
     case ReliableKind::BulkEnd:
     case ReliableKind::ClientWorldReady:
-    case ReliableKind::TrashPileState:
     case ReliableKind::InventoryPickup:
     case ReliableKind::ChatMessage:
     case ReliableKind::LockerDoorState:
@@ -132,7 +133,6 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::PropStickState:
     case ReliableKind::DeskLogLine:
     case ReliableKind::SleepState:
-    case ReliableKind::PlayerInventoryBlob:
     case ReliableKind::KerfurCommand:
     case ReliableKind::BuryAsk:           // a client's dig: the host judges it and makes the hole
     case ReliableKind::BuryCarry:         // the held item of a client's use of a hole: the host judges it with the ask
@@ -142,6 +142,7 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::NameplateChange:
     case ReliableKind::AlarmState:
     case ReliableKind::NickColorChange:
+    case ReliableKind::NickChange:
     case ReliableKind::HandItem:
     case ReliableKind::PropDropIntent:
     case ReliableKind::RoachConsumed:
@@ -153,7 +154,9 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::ReelSlot:
     case ReliableKind::ReelEjectIntent:
     case ReliableKind::DeskSndFx:
-    case ReliableKind::LaptopState:
+    case ReliableKind::PortablePcLidState:
+    case ReliableKind::LaptopPowerIntent:
+    case ReliableKind::PcPartsResetIntent:  // a client's reset of the computer's parts, which the host performs
     case ReliableKind::PlayDeckEvent:
     case ReliableKind::PhysModsState:
     case ReliableKind::DriveSlotState:
@@ -190,6 +193,8 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::UpgradeIntent:
     case ReliableKind::WindowStroke:
     case ReliableKind::WindowWant:    // a client asks for the window's picture
+    case ReliableKind::PingAsk:       // a client asks the host to mark a spot
+    case ReliableKind::WispTouchAnswer:  // whether a wisp's scene began for the player it touched
     case ReliableKind::DoorVerbIntent:
     case ReliableKind::SleepingbagIntent:
     case ReliableKind::KeypadIntent:
@@ -231,10 +236,9 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::PropActCommit:
     case ReliableKind::ContainerActRequest:
     case ReliableKind::ContainerActCommit:
-    case ReliableKind::SusHoleIntent:
+    case ReliableKind::SpawnerRollIntent:
     case ReliableKind::CameraToggleIntent:
     case ReliableKind::LaptopTabReport:
-    case ReliableKind::LaptopEquipmentIntent:
     case ReliableKind::PropDriveEnd:
     case ReliableKind::PropSyncClaim:
     case ReliableKind::DevParityReport:
@@ -247,6 +251,7 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::AtvSpawnAsk:
     case ReliableKind::ArirRepIntent:
     case ReliableKind::PryAsk:
+    case ReliableKind::ChildPropHitAsk:
     case ReliableKind::ChipScrapAsk:
     case ReliableKind::AnomalyAsk:
     case ReliableKind::OvenProgressState:
@@ -269,6 +274,7 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::AssignPeerSlot:
     case ReliableKind::RosterRow:
     case ReliableKind::PlayerHit:
+    case ReliableKind::WispTouch:
     case ReliableKind::BalanceSync:
     case ReliableKind::KeypadState:
     case ReliableKind::SnapshotBegin:
@@ -283,7 +289,6 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::KerfurDressState:
     case ReliableKind::KerfurHoldState:
     case ReliableKind::KerfurHoldAnswer:
-    case ReliableKind::ZombieState:
     case ReliableKind::HalloweenPumpkins:
     case ReliableKind::EriePlushAnswer:
     case ReliableKind::CaveRockState:
@@ -329,6 +334,7 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::DishHashcodes:
     case ReliableKind::ServerSetting:
     case ReliableKind::CommandReply:
+    case ReliableKind::MuteNotice:    // the host's word to a player about their own mute
     case ReliableKind::PermissionGrants:
     case ReliableKind::CoinGunResult:
     case ReliableKind::OrderRefused:
@@ -338,6 +344,8 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::PropSaveData:
     case ReliableKind::EventCue:
     case ReliableKind::ChatSpeaker:
+    case ReliableKind::ChatChannels:  // the host's channel table
+    case ReliableKind::ChatAnswer:    // the host's answer to one client's line
     case ReliableKind::PileResyncRequest:
     case ReliableKind::SkySignalCatch:
     case ReliableKind::DeskState:
@@ -357,11 +365,15 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::VelocityStick:
     case ReliableKind::SkullzoneState:
     case ReliableKind::ChurchState:
+    case ReliableKind::WorldSpeed:
+    case ReliableKind::EvilEnding:
+    case ReliableKind::RunEndDeliver:
+    case ReliableKind::RadioJam:
+    case ReliableKind::SnowballScale:
     case ReliableKind::NestFeedAnswer:
     case ReliableKind::LockerHeadState:
     case ReliableKind::LaptopTabState:
-    case ReliableKind::LaptopEquipmentState:
-    case ReliableKind::LaptopEquipmentAnswer:
+    case ReliableKind::LaptopPowerState:  // the computer's level is the host's: a client asks with LaptopPowerIntent
     case ReliableKind::AtvSetComplete:
     case ReliableKind::PropSyncAnswer:
     case ReliableKind::PropHoldRefused:
@@ -379,11 +391,13 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::CameraNameState:
     case ReliableKind::TvCameraState:
     case ReliableKind::SoapCount:
-    case ReliableKind::PropActState:
     case ReliableKind::BuildPieceAnswer:
     case ReliableKind::PictureId:     // the host's picture table: no client authors a row
-    case ReliableKind::PictureDeny:   // the host's refusal of a Want: no client authors one
+    case ReliableKind::FileDeny:      // the host's refusal of a Want: no client authors one
+    case ReliableKind::ContentListEnd: // the host has announced every file it offers: no client authors it
+    case ReliableKind::PrinterModelRow: // the file the host made of its printer model: no client authors a row
     case ReliableKind::WindowDraw:    // the host's numbered draw of its window: no client authors one
+    case ReliableKind::Ping:          // the host's mark for everybody: a client's copy is a forged ping
     case ReliableKind::CraftRecipe:
     case ReliableKind::CrematorFuel:
     case ReliableKind::WireBorn:
@@ -392,7 +406,6 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::WeldBorn:
     case ReliableKind::GstTie:
     case ReliableKind::GlueBorn:
-    case ReliableKind::TapeState:
     case ReliableKind::PhotoGrant:
     case ReliableKind::AtmAnswer:
     case ReliableKind::CoverState:
@@ -400,13 +413,13 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::DeskShortState:
     case ReliableKind::GarbageBinState:
     case ReliableKind::MinerState:
+    case ReliableKind::CreatureShow:   // what a host creature showed: a client authors none
+    case ReliableKind::HandGive:       // a prop the host made for one guest's hand: a client gives none
     case ReliableKind::SpillState:
     case ReliableKind::SpillPour:
     case ReliableKind::SwingerRestPose:
     case ReliableKind::GeomOctaEvent:
-    case ReliableKind::NpcMontage:
     case ReliableKind::FishState:
-    case ReliableKind::RadioJam:
     case ReliableKind::DevLoadFiller:
     case ReliableKind::VentCrawlState:
     case ReliableKind::CrematorState:
@@ -418,6 +431,7 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::OrbEvent:
     case ReliableKind::UfoEvent:
     case ReliableKind::CheatResult:
+    case ReliableKind::CheatNotice:   // the host's word on a guest's cheats: a client authors none
     case ReliableKind::PryState:
     case ReliableKind::DingusFound:
     case ReliableKind::BucketState:
@@ -431,6 +445,7 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::BuryState:
     case ReliableKind::BuryAnswer:
     case ReliableKind::ShotEffect:
+    case ReliableKind::ChildPropBreak:
         return ClientAuthorship::Host;
     }
     return ClientAuthorship::NotAKind;  // a value that names no kind: refused like Host

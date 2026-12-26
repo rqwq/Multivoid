@@ -1,18 +1,21 @@
 // coop/dispatch/event_dispatch_state.cpp -- the keyed device-state reliable-kind case bodies:
 // the keyed toggle family, the keypad, the power panel, the ATV, the drone, the window and
-// grime scalars, the trash pile counters, the kerfur convert, the device claim, the PC user's tab, sleep, email,
-// inventory, voice, the host's server-scope settings, a machine's local dev grants, and an admin's stat orders and queries. The client-to-host intent cases live in
-// event_dispatch_intent.cpp and the signal-pipeline cases in event_dispatch_signal.cpp; see
-// coop/dispatch/event_dispatch.h.
+// grime scalars, the kerfur convert, the device claim, the PC user's tab, sleep, email,
+// voice, the host's server-scope settings, a machine's local dev grants, and an admin's stat orders and queries. The
+// client-to-host intent cases live in event_dispatch_intent.cpp and event_dispatch_device_intent.cpp, the
+// signal-pipeline cases in event_dispatch_signal.cpp; see coop/dispatch/event_dispatch.h.
 
 #include "event_dispatch.h"  // co-located private header (src tree, not include/)
 
+#include "coop/interactables/atv_passenger.h"
 #include "coop/interactables/atv_sync.h"
 #include "coop/player/sleep_sync.h"
+#include "coop/props/hand_give.h"  // HOST->CLIENT a prop the host made for this player's hand
 #include "coop/interactables/device_occupancy.h"
 #include "coop/world/email_sync.h"
 #include "coop/world/decal_inbox.h"
 #include "coop/items/player_inventory_sync.h"  // the inventory blob receiver
+#include "coop/voice/jam_notice.h"
 #include "coop/voice/voice_chat.h"
 #include "coop/interactables/drone_sync.h"
 #include "coop/interactables/grime_decal_wire.h"  // the grime decal wire's receive boundary
@@ -24,14 +27,14 @@
 #include "coop/creatures/kerfur_convert_client.h"
 #include "coop/creatures/kerfus_state.h"  // HOST->CLIENT a Kerfus's on, charging and energy
 #include "coop/interactables/keypad_sync.h"
+#include "coop/interactables/laptop_power.h"  // HOST->CLIENT the base computer's power level
 #include "coop/interactables/laptop_tab.h"  // HOST->CLIENT the PC user's tab
-#include "coop/interactables/laptop_parts.h"
+#include "coop/interactables/portable_pc_lid.h"  // a portable PC's lid, both directions
 #include "coop/world/power_panel.h"
 #include "coop/session/grants_sync.h"  // this machine's local dev grants, from the host
 #include "coop/player/stat_orders.h"  // an admin's orders to a player's stats and effects, and their answers
 #include "coop/session/server_settings_sync.h"  // the host's server-scope rows on a client
 #include "coop/props/container_contents_sync.h"  // the container stack slice lane
-#include "coop/props/trash_pile_sync.h"
 #include "coop/interactables/turbine_sync.h"
 #include "coop/interactables/window_draw_stream.h"
 #include "coop/object_content/kinds/window_grime.h"  // WindowWant: the host answers with the window's picture
@@ -175,7 +178,8 @@ bool HandleStateEvent(net::Session& session,
     case net::ReliableKind::AtvAnswer: {
         // HOST->CLIENT: the host's verdict on this client's AtvSeat or AtvTakeover, with the seat and the syncer
         // it holds for that ATV. Host-authored: a client's copy is refused at the host's receive edge
-        // (client_authorship.h) and the host relays none. coop::atv_sync::OnAnswer.
+        // (client_authorship.h) and the host relays none. coop::atv_sync::OnAnswer, or, when it names a
+        // passenger seat, coop::atv_passenger::OnAnswer.
         if (session.role() != net::Role::Client) {
             UE_LOGW("event_feed: AtvAnswer received on the host -- dropping");
             break;
@@ -187,7 +191,8 @@ bool HandleStateEvent(net::Session& session,
         }
         net::AtvAnswerPayload aap{};
         std::memcpy(&aap, msg.payload, sizeof(aap));
-        coop::atv_sync::OnAnswer(aap);
+        if (aap.passengerSeat != 0) coop::atv_passenger::OnAnswer(aap);
+        else coop::atv_sync::OnAnswer(aap);
         break;
     }
     case net::ReliableKind::AtvSpawn: {
@@ -383,34 +388,6 @@ bool HandleStateEvent(net::Session& session,
         }
         break;
     }
-    case net::ReliableKind::TrashPileState: {
-        // The trash pile collect counters. Symmetric, keyed by the pile's save key; the host relays
-        // a client's collect. The receiver applies a per-component minimum for a live edge, or the
-        // values as sent for the host's adopt snapshot, trust-gated inside.
-        if (msg.payloadLen < sizeof(net::TrashPileStatePayload)) {
-            UE_LOGW("event_feed: TrashPileState payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::TrashPileStatePayload));
-            break;
-        }
-        net::TrashPileStatePayload tp{};
-        std::memcpy(&tp, msg.payload, sizeof(tp));
-        if (tp.amountA < 0 || tp.amountA > 10000 || tp.amountB < 0 || tp.amountB > 10000) {
-            UE_LOGW("event_feed: TrashPileState amounts (%d,%d) out of range -- dropping",
-                    static_cast<int>(tp.amountA), static_cast<int>(tp.amountB));
-            break;
-        }
-        if (tp.adopt != 0 && tp.adopt != 1) {
-            UE_LOGW("event_feed: TrashPileState adopt=%u out of range -- dropping",
-                    static_cast<unsigned>(tp.adopt));
-            break;
-        }
-        const uint8_t tpSlot =
-            (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
-                ? static_cast<uint8_t>(msg.senderPeerSlot)
-                : static_cast<uint8_t>(0xFF);
-        coop::trash_pile_sync::OnReliable(tp, tpSlot);
-        break;
-    }
     case net::ReliableKind::TurbineState: {
         // The wind-turbine driver floats. Host-authoritative at about 1 Hz, refused from a client at the
         // host's receive edge like the drone (a client never legitimately sends it, and it is not relayed). The finite
@@ -466,28 +443,42 @@ bool HandleStateEvent(net::Session& session,
         coop::laptop_tab::OnState(session, p, tslot);
         break;
     }
-    case net::ReliableKind::LaptopEquipmentState: {
-        if (session.role() != net::Role::Client || msg.senderPeerSlot != 0 ||
-            msg.payloadLen != sizeof(net::LaptopEquipmentStatePayload)) break;
-        net::LaptopEquipmentStatePayload p{};
+    case net::ReliableKind::LaptopPowerState: {
+        // HOST->CLIENT: the base computer's power level. Host authored: the host's receive edge refuses a client's copy
+        // (client_authorship.h) and the host relays none. The values are checked here; coop::laptop_power::OnState.
+        if (session.role() != net::Role::Client || msg.senderPeerSlot != 0) {
+            UE_LOGW("event_feed: LaptopPowerState dropped (role or sender slot %d)", msg.senderPeerSlot);
+            break;
+        }
+        if (msg.payloadLen < sizeof(net::LaptopPowerStatePayload)) {
+            UE_LOGW("event_feed: LaptopPowerState payload too short (%zu < %zu)",
+                    static_cast<size_t>(msg.payloadLen), sizeof(net::LaptopPowerStatePayload));
+            break;
+        }
+        net::LaptopPowerStatePayload p{};
         std::memcpy(&p, msg.payload, sizeof(p));
-        coop::laptop_parts::OnState(p);
+        if (p.chain > 1 || p.target > coop::laptop_power::kTargetUnknown) {
+            UE_LOGW("event_feed: LaptopPowerState chain=%u target=%u out of range -- dropping",
+                    static_cast<unsigned>(p.chain), static_cast<unsigned>(p.target));
+            break;
+        }
+        coop::laptop_power::OnState(p);
         break;
     }
-    case net::ReliableKind::LaptopEquipmentIntent: {
-        if (session.role() != net::Role::Host || msg.senderPeerSlot <= 0 || msg.senderPeerSlot >= net::kMaxPeers ||
-            msg.payloadLen != sizeof(net::LaptopEquipmentIntentPayload)) break;
-        net::LaptopEquipmentIntentPayload p{};
+    case net::ReliableKind::PortablePcLidState: {
+        // A portable PC's lid: a client's edge to the host, and the host's lines to every client. The held line, the
+        // apply and the host's send on live in coop::portable_pc_lid::OnLid.
+        if (msg.payloadLen < sizeof(net::PortablePcLidPayload)) {
+            UE_LOGW("event_feed: PortablePcLidState payload too short (%zu < %zu)",
+                    static_cast<size_t>(msg.payloadLen), sizeof(net::PortablePcLidPayload));
+            break;
+        }
+        net::PortablePcLidPayload p{};
         std::memcpy(&p, msg.payload, sizeof(p));
-        coop::laptop_parts::OnIntent(session, static_cast<uint8_t>(msg.senderPeerSlot), p);
-        break;
-    }
-    case net::ReliableKind::LaptopEquipmentAnswer: {
-        if (session.role() != net::Role::Client || msg.senderPeerSlot != 0 ||
-            msg.payloadLen != sizeof(net::LaptopEquipmentAnswerPayload)) break;
-        net::LaptopEquipmentAnswerPayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        coop::laptop_parts::OnAnswer(p);
+        const uint8_t lslot = (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
+                                  ? static_cast<uint8_t>(msg.senderPeerSlot)
+                                  : static_cast<uint8_t>(0xFF);
+        coop::portable_pc_lid::OnLid(p, lslot);
         break;
     }
     case net::ReliableKind::SwingerRestPose: {
@@ -524,7 +515,7 @@ bool HandleStateEvent(net::Session& session,
         coop::swinger_join_pose::OnReliable(rp);
         break;
     }
-    // The signal-pipeline kinds (the sky signals, the desk, the dish, the laptop, the saved
+    // The signal-pipeline kinds (the sky signals, the desk, the dish, the laptop's files, the saved
     // signals, the refiner) are in event_dispatch_signal.cpp.
     case net::ReliableKind::SleepState: {
         // A client's rest state to the host, the host's sleeping flag and one peer's rest state to
@@ -553,24 +544,6 @@ bool HandleStateEvent(net::Session& session,
                 ? static_cast<uint8_t>(msg.senderPeerSlot)
                 : static_cast<uint8_t>(0xFF);
         coop::email_sync::OnReliable(ep, eslot);
-        break;
-    }
-    case net::ReliableKind::PlayerInventoryBlob: {
-        // A client streams its serialised inventory to the host, chunked. Assembly and persistence
-        // (the per-guid file, with a magic, a checksum and a backup, rate-limited) live in the
-        // module. Host-terminal; never relayed.
-        if (msg.payloadLen < sizeof(net::BlobChunkPayload)) {
-            UE_LOGW("event_feed: PlayerInventoryBlob payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::BlobChunkPayload));
-            break;
-        }
-        net::BlobChunkPayload ip{};
-        std::memcpy(&ip, msg.payload, sizeof(ip));
-        const uint8_t islot =
-            (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
-                ? static_cast<uint8_t>(msg.senderPeerSlot)
-                : static_cast<uint8_t>(0xFF);
-        coop::player_inventory_sync::OnReliable(ip, islot);
         break;
     }
     case net::ReliableKind::ContainerContents: {
@@ -609,6 +582,15 @@ bool HandleStateEvent(net::Session& session,
         coop::email_sync::OnDelete(dp, dslot);
         break;
     }
+    case net::ReliableKind::RadioJam: {
+        // [fork] This client's radio jammed or clear, the host's word (coop/voice/jam_notice). A client's only; exact length.
+        if (session.role() != net::Role::Client || msg.payloadLen != sizeof(net::RadioJamPayload)) break;
+        net::RadioJamPayload rp{};
+        std::memcpy(&rp, msg.payload, sizeof(rp));
+        if ((rp.why & ~(net::kRadioJamEvent | net::kRadioJamAway)) || rp._pad[0] || rp._pad[1] || rp._pad[2]) break;
+        coop::voice::jam_notice::OnRadioJam(rp);
+        break;
+    }
     case net::ReliableKind::VoiceState: {
         // The voice mute and disabled display state, player-symmetric and host-relayed.
         if (msg.payloadLen < sizeof(net::VoiceStatePayload)) {
@@ -625,18 +607,9 @@ bool HandleStateEvent(net::Session& session,
         coop::voice_chat::OnVoiceState(vp, slot);
         break;
     }
-    case net::ReliableKind::RadioJam: {
-        // The radios jammed or clear, the host's word (coop/voice/voice_chat). A client's only; exact length.
-        if (session.role() != net::Role::Client || msg.payloadLen != sizeof(net::RadioJamPayload)) break;
-        net::RadioJamPayload rp{};
-        std::memcpy(&rp, msg.payload, sizeof(rp));
-        if (rp.jammed > 1 || rp.pad[0] || rp.pad[1] || rp.pad[2]) break;
-        coop::voice_chat::OnRadioJam(rp);
-        break;
-    }
-    // The client-to-host requests (the door open, the kerfur convert and command, the grab and
+    // The client-to-host requests (the kerfur convert and command, the grab and
     // throw intents, the prop drop, and the pile resync kept for its planned sender) are in
-    // event_dispatch_intent.cpp.
+    // event_dispatch_intent.cpp, the door open in event_dispatch_device_intent.cpp.
     case net::ReliableKind::KerfurConvert: {
         // The host-to-all kerfur form-transition broadcast, the sole conversion-transition signal. Client-only
         // apply: the host converged its own conversion inline through the silent element ops, so it never applies
@@ -729,6 +702,18 @@ bool HandleStateEvent(net::Session& session,
         // A client's answer to a query, matched to its token on the host. coop::stat_orders.
         coop::stat_orders::HandleQueryReply(session, msg);
         break;
+    case net::ReliableKind::HandGive: {
+        // A prop the host made for this player's hand; a client's copy is refused at the host's receive edge.
+        if (msg.payloadLen != sizeof(net::HandGivePayload)) {
+            UE_LOGW("event_feed: HandGive payload %zu bytes, wanted %zu -- dropping",
+                    static_cast<size_t>(msg.payloadLen), sizeof(net::HandGivePayload));
+            break;
+        }
+        net::HandGivePayload give{};
+        std::memcpy(&give, msg.payload, sizeof(give));
+        coop::hand_give::OnGive(give.eid);
+        break;
+    }
     default:
         return false;  // not a state-family kind -> event_feed tries the next family
     }

@@ -26,7 +26,7 @@ Nothing about a prop is reflected as replication, so the mod watches four seams:
 | A prop that | Is caught by |
 |---|---|
 | came from the save | the shared discovery pass at world start (`coop/element/object_scan_hub`, over the object index the engine's own notifications keep) |
-| was born by a spawner (mushrooms, pinecones, forage) | the prop's initialisation on the host; a client's shared-world spawners are refused (`coop/world/spawn_authority`) and the host mirrors what its own produce (`coop/props/host_spawn_watcher`) |
+| was born by a spawner (mushrooms, pinecones, forage) | the prop's initialisation on the host; a client's shared-world spawners are refused (`coop/world/spawn_authority`) and the host mirrors what its own produce (`coop/props/host_spawn_watcher`); a client's forest drop is never born on it, and the host makes it from the client's place (`coop/world/spawner_roll_intent`) |
 | was spawned by the spawn menu or extracted from a container on the host | the engine's finish-spawning call, because those births run their initialisation inside the Blueprint and that call is where the actor is finished |
 | was destroyed | the engine's destroy call on either role: eaten, broken, picked up into a pocket (`coop/props/prop_lifecycle`); a prop that vanishes inside a Blueprint (the truck, culling, a lifespan) is caught by the host's death-watch and destroyed by id on every peer (`coop/props/registry_reaper`) |
 
@@ -100,8 +100,8 @@ back down the ordinary birth broadcast.
 - **Births the client cannot avoid.** A reel ejected from a caddy, a module or a drive taken from
   a rack, an item extracted from a container all materialise on the client first; they go
   through the same door, class-checked at the host, born asleep where the class needs it.
-- **Births a player asked for.** The spawn menu, the toolgun, the scrap a hacksaw cuts (the saw runs only where it
-  is held), and the crowbar a pry hands back (its begin destroys the held one and its end spawns a new one on the
+- **Births a player asked for.** The spawn menu, the toolgun, the scrap a hacksaw cuts from a prop with no key (a keyed
+  prop's cut is the host's), and the crowbar a pry hands back (its begin destroys the held one and its end spawns a new one on the
   prying player's game only). Not by class -- the menu is the whole catalog, and the world mints those same classes
   per peer, so a class test would double the world. They are admitted on AUTHORSHIP instead: the birth seam asks
   whether a player's own spawn verb is on the stack, which is a fact only that instant holds, since the VM still has
@@ -128,32 +128,36 @@ is the client's pile cone described in [piles.md](piles.md).
 
 ### Holding, throwing, dropping
 
-While a prop is held, its holder owns it. The holder streams the held prop's world transform every frame, unreliable and
-newest-wins, under a generation it mints at the grab (`coop/player/local_streams`). A receiver resolves the prop by key,
-turns its physics off, and follows the stream with a fixed-delay snapshot interpolation that renders one interval behind
-the newest pose on its own clock (`coop/props/remote_prop`, `coop/props/active_drive`). A grab changes the prop as well
-as moving it, on the grabbing machine only: the base prop's grab prelude clears its lifespan, broadcasts that it was
-touched and wakes and unfreezes it, and a prop carrying the wall-attach component runs the component's unstick instead.
-So the first pose of a hold runs the same prelude on the receiver's copy -- a fire extinguisher on its wall mount, a
-drive in a slot, a prop the toolgun froze or a save left asleep, a spawner's prop on a lifespan -- the unstick with the
-tool, since the holder had the prop off the wall. The release closes the hold, as do a stick and a slot that takes the
-prop from the hand, so a pose still in flight from an ended hold starts nothing: MTA's sync time context, minted here by
-the holder rather than assigned. A driven copy the game here switches back to simulating, as a laptop exit does to a
-chair another peer carries, is re-latched kinematic. A copy static here with no unstick is not driven, since the game
-cannot hold a body that does not simulate; the refusal is logged once per hold. On release, a reliable message carries
-the prop's transform, its frozen and sleep and its linear and angular velocity at that instant -- the game's throw is
-not an impulse but the tracking velocity the physics engine accumulated while the player flicked the camera. The
-receiver's copy takes the flags and lets go from the holder's transform, so lost last poses still end where the holder's
-did, and gets the velocity back unless it ended frozen in a slot or a mount, where it stays; a stuck wall-attachable
-keeps the place its stick gave it. A release for a prop something else moves now -- this peer's own grab, another hold,
-the host's driven-prop channel -- changes nothing but its own hold. A release the holder numbered also makes the
-receiver call the prop's own thrown event, so the sound and the trail come from the engine. A stream that stops for half
-a second, or a holder that switches to another prop, is an implicit release. A release that is not a throw coasts on
-the host until it rests ([prop-coasting.md](prop-coasting.md)). Grab and throw sounds the game plays only for
-the local player are synthesised on the receiver at the prop's position (`coop/props/prop_sound`), and the pocket blip
-is relayed (`coop/items/inventory_pickup_sync`).
+While a prop is held, its holder owns it. The holder streams the held prop's world transform every
+frame, unreliable and newest-wins, under a generation it mints at the grab
+(`coop/player/local_streams`). A receiver resolves the prop by key, turns its physics off, and
+follows the stream with a snapshot interpolation that shows the copy two pose intervals (35 to 200 ms)
+behind on its own clock (`coop/props/remote_prop`, `coop/props/active_drive`). A grab changes
+the prop as well as moving it, on the grabbing machine only: the base prop's grab prelude clears its
+lifespan, broadcasts that it was touched and wakes and unfreezes it, and a prop carrying the
+wall-attach component runs the component's unstick instead. So the first pose of a hold runs the
+same prelude on the receiver's copy -- a fire extinguisher on its wall mount, a drive in a slot, a
+prop the toolgun froze or a save left asleep, a spawner's prop on a lifespan -- the unstick with the
+tool, since the holder had the prop off the wall. The release closes the hold, as do a stick and a
+slot that takes the prop from the hand, so a pose still in flight from an ended hold starts nothing:
+MTA's sync time context, minted here by the holder rather than assigned. A driven copy the game here
+switches back to simulating, as a laptop exit does to a chair another peer carries, is re-latched
+kinematic. A copy static here with no unstick is not driven, since the game cannot hold a body that
+does not simulate; the refusal is logged once per hold. On release, a reliable message carries the
+prop's transform, its frozen and sleep and its linear and angular velocity at that instant -- the
+game's throw is not an impulse but the tracking velocity the physics engine accumulated while the
+player flicked the camera. The receiver's copy takes the flags and lets go from the holder's
+transform, so lost last poses still end where the holder's did, and gets the velocity back unless it
+ended frozen in a slot or a mount, where it stays; a stuck wall-attachable keeps the place its stick
+gave it. A release for a prop something else moves now -- this peer's own grab, another hold, the
+host's driven-prop channel -- changes nothing but its own hold. A release the holder numbered also
+makes the receiver call the prop's own thrown event, so the sound and the trail come from the engine.
+A stream that stops for half a second, or a holder that switches to another prop, is an implicit release.
+Grab and throw sounds the game plays only for the local player are synthesised on the receiver at
+the prop's position (`coop/props/prop_sound`), and the pocket blip is relayed
+(`coop/items/inventory_pickup_sync`).
 
-A keyed prop has one holder at a time (`coop/props/prop_hold_claim`). A grab runs on the grabbing machine before any
+A keyed prop or a printed object has one holder at a time (`coop/props/prop_hold_claim`). A grab runs on the grabbing machine before any
 message leaves it, so the mod settles a second grab after the fact. A peer whose copy another hold already drives lets
 its own player's grab go at once: nothing streams, the deny click plays and the feed names the holder. Inside one round
 trip both grabs can still start, so the host judges every remote hold before its drive starts and keeps the one it saw
@@ -199,12 +203,13 @@ the throw drill reads it.
 
 A prop nobody is holding can still be in motion: a hook's constraint pulls it, a broom pushes it, a body walks into it, it is
 born falling, or a hand lets go of it without a throw. The host keeps the set of such props and streams each one's pose
-while it moves, then one reliable end edge with the final pose (`coop/props/prop_drive_host`). The feeders, the cap, the
+while it moves, and once a second while it stands still under an open row, then one reliable end edge with the final pose (`coop/props/prop_drive_host`). The feeders, the cap, the
 rest rule and the receiver's side are on [prop-coasting.md](prop-coasting.md).
 
-A mirror's physics and collision are set to what the game's own initialisation would have produced on this peer
-(`coop/props/prop_wire_parity`); a fresh mirror starts kinematic while it is remote-owned. A spawn or destroy the
-receiver applied is marked so the symmetric observer does not broadcast it back (`coop/props/prop_echo_suppress`).
+A mirror's physics and collision are set to what the game's own initialisation would have
+produced on this peer (`coop/props/prop_wire_parity`): it simulates unless static, frozen or
+asleep by its flag, and is kinematic while a peer drives it. A spawn or destroy the receiver applied is marked so the symmetric observer
+does not broadcast it back (`coop/props/prop_echo_suppress`).
 
 ### Frozen and static by the toolgun
 
@@ -297,9 +302,11 @@ same drive does, until the container changes. A client's own copy of the call on
 calls it (the container's own overlap graph, a drone sack's trigger, a cleaner's own graph, which a client never runs), since the mirror is display only. A joiner needs no replay: the put is one host step, so a joiner seeded
 before it receives the prop's destroy and the container's publication, and one seeded after receives the container with
 the record `[?]`. The open and closed state is a keyed-device channel like a
-door's ([devices.md](devices.md)). The single-slot verbs are reverse-engineered and designed and not built.
+door's ([devices.md](devices.md)). The single-slot verbs are reverse-engineered and designed and not built. A guest
+putting on a backpack asks the host (`coop/props/pack_handover`), which writes the pack with its contents into the guest's
+stored profile and destroys the prop; the guest files it from the profile stream's news `[?]`.
 
-A container that breaks spills its records, then is destroyed. A client's lethal hit on a container it authors is cancelled and sent to the host (`ContainerBreakRequest`), which breaks its own copy when the sender authors it and it is in reach. A client's hacksaw cut (`coop/props/hacksaw_cut`, any keyed prop) is asked before it completes: the saw's ReceiveTick is cancelled on the tick that would finish it, the host grants it (a saw in the sender's applied hand, the prop live and not granted to another slot, its surface within 200 cm + 100 cm of the puppet's eye), and the client's saw runs the scrap, the destroy and its end, the host's copy breaking first when that destroy arrives; a refusal gives the game's own hint and ends the cut `[?]`. `[V]` `autotest_container_gaps`, `autotest_hacksaw`.
+A container that breaks spills its records, then is destroyed. A client's lethal hit on a container it authors is cancelled and sent to the host (`ContainerBreakRequest`), which breaks its own copy when the sender authors it and it is in reach. A client's hacksaw cut (`coop/props/hacksaw_cut`, any keyed prop) is asked before it completes: the saw's ReceiveTick is cancelled on the tick that would finish it and on every one after, and the host makes the whole cut on its own prop (`coop/props/saw_cut_host`), named by element id with its key agreeing, when the sender lives and holds a saw, the prop is live and unheld, the game's own saw would start on it (not static or frozen, heavy, a surface it saws, `isNotSawable` false) and its surface is within 200 cm + 100 cm of the puppet's eye: the scrap of the mesh's surface is born on the host, the prop's `broken` runs there, the prop ends on every peer, and the client's saw then ends its cut; a refusal gives the game's own hint and ends it `[?]`. A saw of any peer in a shared world, the host's too, has its tick cancelled once its target is gone, so a second cut spawns nothing; the saw's own timer ends it `[?]`. `[V]` `autotest_container_gaps`.
 
 ### A record that changes in place
 
@@ -442,18 +449,18 @@ its temperature in 0 to 2000, its ripeness finite and in -1 to 1e9, and its use 
 one whose copy is not born yet waits 30 s for it, judged against where the sender stood, and a refused release is
 answered like a refused bite. A held food placed down, not thrown, is run by the same drill on both peers `[?]`.
 
-A raw patty, a raw sausage and the burger and hotdog dough convert on action 4, and the lantern prank's notepad on any use:
-the body makes another prop and destroys the one used, so a client's use is asked of the host (`coop/props/prop_act_request`)
-and the host runs the body on its own copy while the client only removes its own (`coop/props/prop_act_host`). What it makes
-is the host's birth and the old one's end the host's destroy, so every peer takes both through the seams, and the Ariral the
-notepad mints is the host's NPC, caught at its spawn (`coop/creatures/npc_world_enum`) and mirrored on the peers in the
-session. A peer that joins afterwards is sent the converted food from the host's live props and never the raw one: the act
-drill's `convert` phase has a rejoined client, judged after its own snapshot is applied, hold a mirror of each of the five
-made props, and it fails when they are left out of the snapshot (`coop/dev/prop_act_drill_convert`). The Ariral's join is the
-NPC lane's: the host's last client leaving drops its NPC elements, and the next join registers a standing NPC under a new id.
+A raw patty or sausage, burger or hotdog dough, a cookie tray and a bread mold bread convert on action 4, and the lantern
+prank's notepad on any use: the body makes other props and destroys the one used, so a client's use is asked of the host
+(`coop/props/prop_act_request`), which runs the body on its own copy while the client only removes its own
+(`coop/props/prop_act_host`). What it makes is the host's birth and the old one's end the host's destroy, so every peer takes
+both through the seams, and the notepad's Ariral is the host's NPC, caught at its spawn (`coop/creatures/npc_world_enum`) and
+mirrored in the session. A later joiner is sent what was made from the host's live props and never the raw one: the act
+drill's `convert` phase has a rejoined client, after its own snapshot, hold a mirror of the first two props of each
+conversion, failing when they are left out (`coop/dev/prop_act_drill_convert`). The Ariral's join is the NPC lane's: the last
+client leaving drops the host's NPC elements, and the next join registers a standing NPC under a new id.
 
 A world bucket's water, a concrete bucket's concrete and a cement bag's units are the host's, the base's mop bucket among them,
-and a client's verbs on them are asked of the host ([props-buckets.md](props-buckets.md)). A placed radio or TV, and the ATV's radio, are the host's too ([radio-and-tv.md](radio-and-tv.md)). A camera's shutter and flash play for every player: a client's photo is told to the host, which plays it and sends it on as EventCue 139 or 140, and every peer plays the shutter and spawns the game's `cameraFlash_C` at the camera (`coop/props/photo_flash_sync`; a photo is an act with no state, so a joiner is sent none; drill arms `shutter` and `shutter_ask` of `coop/dev/event_cue_drill`, red `photo_flash_ask_off`) `[?]`. A light's switch and the hot plate's, with the plate's heat level, are the host's too, and a client's press is asked of the host ([props-switches.md](props-switches.md)). A frame's, a held poster's, a held rug's and a flag's custom picture is the host's too, by its file name, and a client's pick is asked of the host ([props-switches.md](props-switches.md#custom-pictures)). A 3D print and the object it prints are on [props-printer.md](props-printer.md).
+and a client's verbs on them are asked of the host ([props-buckets.md](props-buckets.md)). A placed radio or TV, and the ATV's radio, are the host's too ([radio-and-tv.md](radio-and-tv.md)). A camera's shutter and flash play for every player: a client's photo is told to the host, which plays it and sends it on as EventCue 139 or 140, and every peer plays the shutter and spawns the game's `cameraFlash_C` at the camera (`coop/props/photo_flash_sync`; a photo is an act with no state, so a joiner is sent none; drill arms `shutter` and `shutter_ask` of `coop/dev/event_cue_drill`, red `photo_flash_ask_off`) `[?]`. A light's switch and the hot plate's, with the plate's heat level, are the host's too, and a client's press is asked of the host ([props-switches.md](props-switches.md)). A frame's, a held poster's, a held rug's and a flag's custom picture is the host's too, by its file name, and a client's pick is asked of the host ([props-switches.md](props-switches.md#custom-pictures)). A 3D print and the object it prints are on [props-printer.md](props-printer.md). Opening a loose order box (Alt+E) and unwrapping a burger are the host's too: a client's press is asked of the host (`coop/props/prop_act_opening`), which runs the prop's own graph on its copy, so what it makes is the host's birth and the old prop's end the host's destroy. The save's `burger` advancement counts in the host's save whoever unwraps; the burger that completes it stays, and its opener's own profile takes the achievement. A host's own opening runs as in single player, and a joiner is sent what stands `[?]`.
 
 ## Who owns what
 
@@ -490,7 +497,7 @@ and a client's verbs on them are asked of the host ([props-buckets.md](props-buc
 | `PropHoldRefused` | the host to every client | a hold the host refused, by its holder's slot and generation, the prop's key, and the slot whose hold keeps the prop |
 | `FoodState`, `FoodBite`, `FoodRelease`, `FoodHand` | the host to all; a client to the host; a client to the host; the holder to all | a world food's temperature, ripeness, uses and poison; a client's bite; the condition of a food a client let go; the condition of the food in a hand |
 | `PropPropsIntent`, `PropPropsState` | a client to the host; the host to all, or to the sender alone for a refusal | a client's press of the prop-properties tool with the tool's four values; a prop's static, frozen and sleep read back from the host's copy, or the reason the press was refused `[?]` |
-| `PropDrivePose` (stream) | the host to all; a syncing client to the host | the poses of the props under a hook's drive or a broom's push that moved since their last one, with the claim generation; a client's rows of the prop its own interaction moves, which the host judges before it relays one `[?]` |
+| `PropDrivePose` (stream) | the host to all; a syncing client to the host | the poses of the props under a hook's drive or a broom's push that moved since their last one, a still one's again each second, with the claim generation; a client's rows of the prop its own interaction moves, which the host judges before it relays one `[?]` |
 | `PropDriveEnd` | the host to all; a syncing client to the host | the final pose and velocity of a driven prop that rested or that a hand took; closes its generation; a client's End is admitted when it is the row's syncer `[?]` |
 | `PropSyncClaim`, `PropSyncAnswer` | a client to the host; the host to that client | a client's request to sync a prop its interaction moves, and the host's grant, refusal (with the reason) or revoke (with the generation); the host also grants a thrown prop to its thrower unasked, `seq` being the throw sequence `[?]` |
 | `PropDropIntent`, `ReelEjectIntent` | a client to the host | a place, a throw or an unavoidable birth, for the host to author, with the placed root's velocity and the throw sequence |
@@ -499,7 +506,7 @@ and a client's verbs on them are asked of the host ([props-buckets.md](props-buc
 | `PryAsk` | a client to the host | a client's crowbar pry of a plank, a radiator or a security TV, asked instead of run: the prop's key and the crowbar's right vector (the host renormalises it); never relayed |
 | `PryState` | the host to all clients | a pried prop's whole state each time: pried, and which of a radiator's or TV's four joints the host has broken; never relayed; a joiner's prop row carries the same two values |
 | `PropSnapPos` | the host to one joiner | a position correction for a save-authoritative prop moved in the join window, with a keyed prop's frozen and sleep; it carries the host's drive context for the prop (claim generation and open), the client drops one older than a drive END still on its copy, and a prop a hand held after its correction went out gets a follow-up after the release `[?]` |
-| `ContainerState`, `ContainerContents`, `ContainerBreakRequest` | the presser; the host; a client to the host (op 1) and the host to the requester (op 2 refusal, op 3 grant of a cut) | open or closed; one slice of the host's object array, its nested containers' contents in its tail; a break the host makes for a client, its refusal with a reason, or the grant of a saw's cut |
+| `ContainerState`, `ContainerContents`, `ContainerBreakRequest` | the presser; the host; a client to the host (op 1) and the host to the requester (op 2 refusal, op 3 cut made) | open or closed; one slice of the host's object array, its nested containers' contents in its tail; a break or a saw's cut the host makes for a client, or its refusal with a reason |
 | `InventoryPickup` | each peer, relayed | the pocket blip, so others hear a pickup |
 
 ## Late join
@@ -533,7 +540,7 @@ edge that reaches a joiner before the prop it names is kept until the prop resol
 | A prop whose own grab prelude adds to the base one gets only the base one on a receiver: the sprinkler's also detaches its hose; the grabber's own cut reaches the others through the garden hose lane ([deployables.md](deployables.md)), which a grab of the sprinkler has not been driven through on the rig. The glowstick's replaces the base one with its own release, which a receiver runs at a hold's begin (`coop/props/glowstick_sync`) before the base one | `[V]` the sprinkler and glowstick Blueprints: `prop_sprinkler_C`'s prelude calls `prop_C::playerGrabbed_pre` and `hose->detachSprinkler`, `prop_glowstick_C`'s calls `releaseGlowstick` alone; `coop/props/remote_prop` runs the base prelude; `[?]` the sprinkler grab through `coop/world/ground_hose_sync` |
 | Only the prop-properties tool's press crosses. The stacker sets flags on the props it stacks and on its parent, a grab that unfreezes a frozen prop and a wall-mount that writes static and frozen directly each change the peer that did it alone | `[?]` `coop/props/prop_tool_flags` catches `tool_propProps_C::init` only; not yet measured in a two-peer run |
 | Another peer's hold can carry away the chair this peer sits in at the laptop, which single player never allows: the laptop freezes the seat only on the machine whose player sits | `[V]` the laptop Blueprint: `stabilizeSeat` sets the seat frozen, and the exit's `setPropProps` clears it; `coop/props/remote_prop` unfreezes a held copy at the hold's first pose |
-| A nested container's contents travel in container slices only: the player inventory's records and a prop's own record never carry them, so a container a client carries in its inventory across a rejoin, or one whose own record a prop lane sends, still names its slot as before; and several signal photos in one record, slice or inventory can pass that path's bound (a photo is 8.7 to 23.3 KB, a bound 32 to 56 KB), which refuses that carrier whole with a log | `[V]` `ue_wrap/actors/inventory` and `coop/props/prop_save_data` strip the nested contents, `coop/props/container_contents_io` attaches them; `coop/props/container_contents_publish`, `coop/items/player_inventory_sync` refuse | 
+| A nested container's contents travel in container slices and the player's profile only: a prop's own record never carries them, so a container whose own record a prop lane sends still names its slot as before; and several signal photos in one record or slice can pass that path's bound (a photo is 8.7 to 23.3 KB, a bound 32 to 56 KB), which refuses that carrier whole with a log | `[V]` `coop/props/prop_save_data` strips the nested contents, `coop/props/container_contents_io` and `coop/items/player_inventory_sync` attach them; `coop/props/container_contents_publish` refuses a slice past the bound | 
 | A keyed prop a client creates outside the intent door (a place after a pickup, the whitelisted births, a container extract, a player's own spawn verb) never reaches the host. It is logged now: the drain names its exit, and `[dev] prop_birth_key_probe` tallies every exit by name | `[V]` `coop/props/prop_drop_intent` drops it at the drain; `coop/dev/prop_birth_key_probe` |
 | Two peers changing one canned food inside one round trip each publish a whole record, and the last to reach the host stands, so a bite can be lost; a can's `health` travels only with those records, so impact damage short of opening it stays on each peer | `[RD]` `coop/props/prop_can_state` publishes the record and takes no claim |
 | Local-accumulator props other than the tape reel, the world food and the buckets drift between peers | `[V]` `coop/interactables/tape_caddy_sync`, `coop/props/prop_food_sync`, `coop/props/bucket_sync` |
@@ -542,11 +549,11 @@ edge that reaches a joiner before the prop it names is kept until the prop resol
 | A client's food's frost, impact material and freeze sound are painted but only its frozen flag and steam were read back | `[RD]` `ue_wrap/actors/food`, `coop/props/prop_food_sync` |
 | A food subclass's own counter (the shrimp's `shrimps`) and its own tick are not carried, and a heating device's work on a client's copy is local until the host's next value | `[RD]` `coop/props/prop_food_sync` |
 | A refused bite or release leaves the client's hunger and effects as its copy ran them; only the use count is put back | `[RD]` `coop/props/prop_food_sync` |
-| A prop tied by any hook -- a player's, an anchored one, the level's own -- is parked on every client for as long as the tie holds, since the host streams it, so it cannot be grabbed there until the hook lets go. A joiner parks one at rest on the host's ready-edge re-send, a single unreliable datagram: lost, it leaves that prop unparked there until it moves | `[V]` `coop/items/hook_prop_claim` claims every tied prop on the host every pass; `coop/props/prop_drive_stream` parks it; `coop/props/prop_drive_host` re-sends at the ready edge |
+| A prop tied by any hook -- a player's, an anchored one, the level's own -- is under the host's stream on every client for as long as the tie holds; one a client cannot lock (ridden, attached or skinned) is parked there and cannot be grabbed until the hook lets go. A joiner takes one at rest on the host's ready-edge re-send, an unreliable datagram: lost, it leaves that prop untaken there until the row says its pose again, a second later | `[V]` `coop/items/hook_prop_claim` claims every tied prop on the host every pass; `coop/props/prop_drive_host` re-sends at the ready edge; `[?]` `coop/props/prop_drive_stream` locks or parks it (`coop/props/copy_lock`) |
 | A wall-attachable whose stick replay finds no surface here is frozen in place without the attach, so when the thing it stuck to is destroyed it stays in the air here while every other copy falls | `[V]` `coop/props/prop_stick_sync`'s fallback writes the flag without the component's attach or its destroy binding; `[RD]` the stick carries no parent |
-| A prop the driven-prop channel set coasting can come to rest a few centimetres from the host's copy: the host ends a coasting stream half a second after the prop stops moving, before its body sleeps, and the end edge sets the client's copy to the host's pose and hands it back its physics, so each copy settles on its own. The broom drill measured 0 to 6.4 cm, and 12.1 cm for a prop whose support another prop knocked away on the host | `[V]` `coop/props/prop_drive_host` (`kRestMs`), `coop/props/prop_drive_stream` (the end edge restores simulation per `coop/props/prop_wire_parity`); the broom drill's push and dispense phases |
+| A prop the driven-prop channel set coasting can come to rest a few centimetres from the host's copy: the host ends a coasting stream once the prop has stood still for half a second and its body sleeps, and the end edge sets the client's copy to the host's pose, where the body's axis lock holds it asleep (`coop/props/prop_rest_park`, `coop/props/copy_lock`); a copy the lock cannot hold is parked there. A copy the guest hits, walks into or pulls from a stack gets its physics back, and once it is still the host is asked where it rests (`coop/props/prop_rest_sync`). Before the copies were held the broom drill measured 0 to 6.4 cm, and 12.1 cm for a prop whose support another prop knocked away on the host | `[V]` `coop/props/prop_drive_host` (`kRestMs`), `coop/props/prop_drive_stream` (the end edge restores simulation per `coop/props/prop_wire_parity`); the broom drill's push and dispense phases |
 | A prop that a pushed prop knocks moves on the host only: the driven-prop channel is fed by verbs, and a knock is none. One drill run measured a knocked prop moving 25.1 cm on the host and resting 15.9 cm from the client's copy | `[V]` the broom drill's push phases (`harness/autotest/autotest_broomstroke.cpp`); `coop/items/broom_push` streams only what a stroke itself pushed |
-| A prop parked under the host's drive cannot be grabbed on a client while the drag lasts: the park turns the body kinematic and the game's grab needs a simulating one. It is grabbable again after the end edge | `[V]` `coop/props/prop_drive_stream` parks by switching the mesh's simulation off (`ue_wrap/engine/engine_physics`); `coop/props/prop_wire_parity` records why a kinematic mirror is ungrabbable |
+| A prop a client cannot lock under the host's drive -- ridden, attached or with a skinned body -- is parked there and cannot be grabbed while the drag lasts: the park turns the body kinematic and the game's grab needs a simulating one. It is grabbable again after the end edge, which comes once the prop's body sleeps | `[V]` `coop/props/prop_wire_parity` records why a kinematic mirror is ungrabbable; `[?]` `coop/props/prop_drive_stream` and `coop/props/copy_lock` (which copies are locked), `coop/props/prop_drive_host` ends a coast on sleep |
 | A pose can arrive milliseconds before the spawn that names its prop; that is a race, not a defect, and a ledger tells the two apart instead of warning per packet | `[V]` `coop/props/unresolved_pose_ledger` |
 
 ## Code map

@@ -37,7 +37,7 @@ void Install(coop::net::Session* session);
 
 // Host side, game thread.
 
-// The slot name the host's world was loaded from (harness boot or the host picker set it), empty
+// The slot name the host's world was loaded from (the harness boot or the hosted start set it), empty
 // for a New Game that has no file yet. The transfer reads the slot's .sav under the save directory
 // fresh per request.
 void SetHostSlot(const std::wstring& slot);
@@ -123,7 +123,7 @@ void ClientNoteConnected();
 // Poll the state machine; the harness's join wait loop drives the join on it.
 ClientState GetClientState();
 
-// Download progress for the loading screen, in bytes, read from the bulk receiver's stream; the total is 0 until the
+// Download progress for the join's cover, in bytes, read from the bulk receiver's stream; the total is 0 until the
 // begin is admitted, and a written slot reports its full size.
 void GetProgress(uint32_t& doneBytes, uint32_t& totalBytes);
 

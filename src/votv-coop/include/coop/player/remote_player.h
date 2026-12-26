@@ -3,7 +3,7 @@
 // renders through: a mainPlayer_C orphan spawned inert, its per-screen systems stripped, its
 // GameMode pointer nulled and its actor and movement ticks disabled. The puppet's AnimBP reads
 // its own movement component's Velocity for locomotion, and ApplyToEngine writes that field
-// (and MovementMode, which the AnimBP does not read) each tick from the streamed pose, as the
+// (and MovementMode, which the AnimBP does not read) each frame from the streamed pose, as the
 // local player's possessed component does. Engine memory is reached only through ue_wrap.
 
 #pragma once
@@ -43,15 +43,17 @@ public:
                uint8_t peerSlot = players::kPeerIdUnknown);
 
     // Re-skin a live puppet (a mid-session SkinChange, or a Join that raced the first pose). A
-    // no-op when the puppet is not spawned (the skin is per-slot state in player_handshake, read by
-    // the next Spawn) or the name is already applied. Game thread only.
-    void ApplySkin(const std::string& skinName);
+    // no-op without a puppet (the next Spawn reads skin_shown) or with the name already applied.
+    // True when the body wears the name. Game thread only.
+    bool ApplySkin(const std::string& skinName);
 
     bool valid() const;
 
     // Whether a network pose has placed the puppet. Before the first it stands at its spawn
     // placeholder, in front of the local player, which says nothing of where the peer is.
     bool HasPose() const { return hasPose_; }
+    bool Crouched() const { return (curStateBits_ & coop::net::kStateBitCrouched) != 0; }  // by the last pose applied
+    bool Away() const { return (curStateBits_ & coop::net::kStateBitAway) != 0; }  // by the last pose applied
 
     // Receiver-side interpolation, two calls on the game thread. SetTargetPose on each new pose
     // from the wire: computes the error from the current applied pose and opens a kInterpWindowMs
@@ -72,12 +74,11 @@ public:
     // Tear down the puppet (DestroyActor on the engine actor) and its nameplate. Called on peer
     // disconnect; the next remote pose re-spawns a fresh puppet through the pump's auto-spawn path.
     void Destroy();
-    // Ends a hurt flash without a restore, its saved originals let go (their pins released). Destroy runs it, and the
-    // drive runs it for a slot whose puppet is no longer valid, so a body gone mid-flash never keeps a material rooted.
+    // Ends a hurt flash without a restore, its render targets and pins released. Destroy runs it, and the drive runs
+    // it for a slot whose puppet is no longer valid, so a body gone mid-flash keeps nothing of the flash rooted.
     void ReleaseHurtFlash();
 
-    // An absolute position only (a teleport, no sweep), for the harness; the network path is
-    // SetTargetPose and Tick.
+    // An absolute position only (a teleport, no sweep), for the harness; the network path is SetTargetPose and Tick.
     bool SetLocation(const ue_wrap::FVector& location);
 
     // The engine-reported location; false when the puppet is not valid or the read failed.
@@ -91,15 +92,16 @@ public:
         return hasPose_;
     }
 
-    // The world point the nameplate and the voice speaker anchor to: the head bone of the mesh the
-    // peer is rendered by (the ragdoll body while ragdolled, the skin mesh otherwise), lifted above
-    // the skull, its height low-pass filtered (about 70 ms; teleports snap). False when the puppet is
-    // not valid or neither its head bone nor its pivot can be read.
-    bool TryGetHeadPosition(ue_wrap::FVector& out) const;
+    uint64_t LastPoseMs() const { return lastPoseMs_; }  // the newest streamed pose, steady-clock ms; 0 = never
 
-    // The point this peer looks from, for a judge that measures a claim against it: the puppet's camera component
-    // location, else its head bone as it is (no nameplate lift, no filter). False when the puppet is not valid or
-    // neither reads, or the point is not finite. Game thread.
+    // The world point the nameplate and the voice speaker anchor to: the head bone of the mesh the peer is rendered by
+    // (the ragdoll body while ragdolled, the skin mesh otherwise), lifted above the skull, its height low-pass
+    // filtered (about 70 ms; teleports snap). False when the puppet or both bone and pivot cannot be read.
+    bool TryGetPlateAnchor(ue_wrap::FVector& out) const;
+
+    // The point this peer looks from, for a judge of a claim and the mirror of what they hold: the puppet's camera,
+    // lowered while they crouch, else its head bone as it is (no lift, no filter). False when the puppet is not valid
+    // or neither reads finite. Game thread.
     bool TryGetEyePosition(ue_wrap::FVector& out) const;
 
     // The unit forward vector of the puppet's synced aim (curYaw_ plus curHeadYawDelta_,
@@ -122,8 +124,8 @@ public:
     const std::wstring& GetNickname() const { return nickname_; }
 
     // The streamed vitals, each a [0,1] fraction from every PoseSnapshot (health over maxHealth;
-    // food and sleep over kVitalScalarMax). Set from SetTargetPose; the nameplate reads GetHealth
-    // for its bar, and the host's hit judge refuses a swing when it is 0. They never touch a
+    // food and sleep over kVitalScalarMax). Set from SetTargetPose; the nameplate reads all three for its
+    // health, hunger and sleep, and the host's hit judge refuses a swing when health is 0. They never touch a
     // saveSlot, since a puppet write would corrupt the local player's persisted health. SetVitals
     // also edge-detects a health decrease and arms the hurt flash. Game thread only.
     void SetVitals(float health01, float food01, float sleep01);
@@ -163,7 +165,7 @@ private:
     // under pendingSlot_, so the registry knows the body before its BeginPlay runs.
     static void OnBeforeFinish(void* ctx, void* actor);
 
-    // The head bone of the mesh that renders this peer, as the engine reports it; the two head accessors build on it.
+    // The head bone of the rendered mesh, as the engine reports it: the two head accessors and the head look use it.
     bool TryReadHeadBone(ue_wrap::FVector& out) const;
 
     // The owner's burning bit onto this puppet's flame; SetTargetPose is its one caller, so the flame
@@ -254,9 +256,8 @@ private:
     // dereferences it at mainPlayer_C offsets. -1 means no puppet.
     int32_t internalIdx_ = -1;
 
-    // The puppet actor sits at the wire pose with no offset: both ends are mainPlayer_C, so their
-    // settled component chains are identical by class. Spawn logs the live chain as a drift
-    // diagnostic only.
+    // The puppet actor sits at the wire pose with no offset, both ends being mainPlayer_C with identical settled
+    // component chains; Spawn logs the live chain as a drift diagnostic only.
     // The head anchor for the nameplate and voice: the head bone of the rendered mesh. X and Y are
     // raw; only the height runs through the low-pass (head bob, crouch blends, the flop), and
     // teleports snap. Mutable, since the filter advances inside a const getter, keyed to real
@@ -266,8 +267,7 @@ private:
     // The placeholder until the peer's Join lands; the nameplate repaints when SetNickname changes
     // it.
     std::wstring nickname_ = L"...";
-    // The skin applied to actor_ (ApplySkin no-ops on a repeat; reset with the actor in Destroy).
-    // Empty is the native kel.
+    // Last successful appearance on this actor.
     std::string appliedSkin_;
     // The streamed vitals fractions, full by default so a fresh puppet shows a full bar until the
     // first pose.
@@ -276,15 +276,14 @@ private:
     float sleep_ = 1.f;
     // The hurt flash: a deadline in ms rather than a frame count, so its length is FPS-independent.
     // Armed on a detected health drop in SetVitals (the latest hit wins); Tick toggles the
-    // nameplate colour and the body material on the edge of the deadline, one repaint per
+    // nameplate colour and the body tint on the edge of the deadline, one repaint per
     // transition. Both reset in Destroy.
     uint64_t hurtFlashEndMs_ = 0;
     bool     hurtFlashActive_ = false;
     static constexpr uint64_t kHurtFlashMs = 500;     // red for about half a second per hit
     static constexpr float    kHurtEpsilon = 0.006f;  // over one wire quantisation step (1/255), so dequantisation jitter is ignored
-    // The puppet's original materials on both visible meshes, saved on the flash's rising edge
-    // (the engine's hurt material replaces them) and restored on the falling edge; a run-time one
-    // is pinned against collection while it is here (ue_wrap/core/types.h SavedMaterial).
+    // What the hurt tint changed on both visible meshes, saved on the flash's rising edge and put
+    // back on the falling one, with its render targets (ue_wrap/core/types.h SavedMaterial).
     std::vector<ue_wrap::SavedMaterial> hurtSavedMaterials_;
 
     // The interpolation state, game thread only. cur* is what was last applied to the engine,
@@ -333,6 +332,7 @@ private:
     // a snap.
     coop::LerpWindow window_;
     bool             hasPose_ = false;  // first packet snaps; spawn placeholder is fake
+    uint64_t         lastPoseMs_ = 0;   // LastPoseMs
     bool             dirty_ = true;     // true while there's an unapplied change to push to the engine
 };
 

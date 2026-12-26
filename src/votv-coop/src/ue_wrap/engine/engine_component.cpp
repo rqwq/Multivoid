@@ -4,6 +4,7 @@
 // in `namespace ue_wrap::engine`.
 
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_skel_physics.h"
 
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/fname_utils.h"
@@ -246,7 +247,7 @@ bool IsComponentVisible(void* component) {
 }
 
 namespace {
-// One flag's storage on USceneComponent, which every scene component shares: the byte offset and bit mask
+// One flag's storage on a component class, which every subclass shares: the byte offset and bit mask
 // FindBoolProperty reports, latched at the first read that finds them.
 struct FlagSlot {
     bool resolved = false;
@@ -254,11 +255,11 @@ struct FlagSlot {
     uint8_t mask = 0;
 };
 
-bool ReadSceneFlag(FlagSlot& slot, const wchar_t* name, void* component, bool& out) {
+bool ReadFlag(FlagSlot& slot, const wchar_t* className, const wchar_t* name, void* component, bool& out) {
     if (!component || !R::IsLive(component)) return false;
     if (!slot.resolved) {
-        void* sceneClass = R::FindClass(L"SceneComponent");
-        if (!sceneClass || !R::FindBoolProperty(sceneClass, name, slot.off, slot.mask) || slot.off < 0) return false;
+        void* cls = R::FindClass(className);
+        if (!cls || !R::FindBoolProperty(cls, name, slot.off, slot.mask) || slot.off < 0) return false;
         slot.resolved = true;
     }
     out = (static_cast<const uint8_t*>(component)[slot.off] & slot.mask) != 0;
@@ -268,12 +269,25 @@ bool ReadSceneFlag(FlagSlot& slot, const wchar_t* name, void* component, bool& o
 
 bool ReadComponentVisible(void* component, bool& out) {
     static FlagSlot sSlot;
-    return ReadSceneFlag(sSlot, L"bVisible", component, out);
+    return ReadFlag(sSlot, L"SceneComponent", L"bVisible", component, out);
 }
 
 bool ReadComponentHiddenInGame(void* component, bool& out) {
     static FlagSlot sSlot;
-    return ReadSceneFlag(sSlot, L"bHiddenInGame", component, out);
+    return ReadFlag(sSlot, L"SceneComponent", L"bHiddenInGame", component, out);
+}
+
+bool ReadComponentShadowFlags(void* component, bool& cast, bool& dynamic, bool& hidden) {
+    static FlagSlot sCast, sDynamic, sHidden;
+    bool c = false, d = false, h = false;
+    if (!ReadFlag(sCast, L"PrimitiveComponent", L"CastShadow", component, c) ||
+        !ReadFlag(sDynamic, L"PrimitiveComponent", L"bCastDynamicShadow", component, d) ||
+        !ReadFlag(sHidden, L"PrimitiveComponent", L"bCastHiddenShadow", component, h))
+        return false;
+    cast = c;
+    dynamic = d;
+    hidden = h;
+    return true;
 }
 
 bool SetComponentCastShadow(void* component, bool castShadow) {
@@ -312,6 +326,20 @@ bool SetTextureParameterValue(void* materialInstanceDynamic, const wchar_t* para
     return Call(materialInstanceDynamic, f);
 }
 
+void* GetTextureParameterValue(void* materialInstanceDynamic, const R::FName& param) {
+    static void* fn = nullptr;
+    if (!materialInstanceDynamic) return nullptr;
+    if (!fn) {
+        if (!g_midClass) g_midClass = R::FindClass(L"MaterialInstanceDynamic");
+        if (g_midClass) fn = R::FindFunction(g_midClass, L"K2_GetTextureParameterValue");
+    }
+    ParamFrame f(fn);
+    if (!f.valid() || f.ParamOffset(L"ReturnValue") < 0) return nullptr;
+    f.Set<R::FName>(L"ParameterName", param);
+    if (!Call(materialInstanceDynamic, f)) return nullptr;
+    return f.Get<void*>(L"ReturnValue");
+}
+
 bool SetScalarParameterValue(void* materialInstanceDynamic, const R::FName& param, float value) {
     if (!materialInstanceDynamic || !ResolveMidScalarFn()) return false;
     ParamFrame f(g_setScalarParamFn);
@@ -336,6 +364,17 @@ bool GetScalarParameterValue(void* materialInstanceDynamic, const R::FName& para
     if (!Call(materialInstanceDynamic, f)) return false;
     out = f.Get<float>(L"ReturnValue");
     return true;
+}
+
+void* GetTextureParameterValue(void* mid, const wchar_t* paramName) {
+    if (!mid || !paramName || !fname_utils::Resolved()) return nullptr;
+    void* fn = R::FindDispatchFunctionCached(R::ClassOf(mid), L"K2_GetTextureParameterValue");
+    if (!fn) return nullptr;
+    ParamFrame frame(fn);
+    const auto name = fname_utils::StringToFName(paramName);
+    if (!frame.valid() || !name.ComparisonIndex || !frame.Set<R::FName>(L"ParameterName", name) ||
+        !Call(mid, frame)) return nullptr;
+    return frame.Get<void*>(L"ReturnValue");
 }
 
 bool GetVectorParameterValue(void* materialInstanceDynamic, const wchar_t* paramName, FLinearColor& out) {
@@ -397,6 +436,12 @@ bool SetAnimTickAlways(void* component) {
     return true;
 }
 
+bool ReadAnimTickOption(void* component, uint8_t& out) {
+    if (!component || !R::IsLive(component)) return false;
+    out = reinterpret_cast<const uint8_t*>(component)[P::off::USkinnedMesh_VisibilityBasedAnimTickOption];
+    return true;
+}
+
 bool SetSkeletalMesh(void* component, void* skeletalMeshAsset) {
     if (!component || !skeletalMeshAsset || !ResolveMeshFns()) {
         UE_LOGE("engine: SetSkeletalMesh unresolved (comp=%p mesh=%p fn=%p)",
@@ -407,6 +452,22 @@ bool SetSkeletalMesh(void* component, void* skeletalMeshAsset) {
     f.Set<void*>(L"NewMesh", skeletalMeshAsset);
     f.Set<bool>(L"bReinitPose", true);
     return Call(component, f);
+}
+
+bool SetMaterialColor(void* mid, const FLinearColor& value) {
+    if (!mid) return false;
+    // Game thread, input-only native setter. Allocate its frame once when the first MID is dressed.
+    static ParamFrame frame(R::FindDispatchFunctionCached(R::ClassOf(mid), L"SetVectorParameterValue"));
+    static const R::FName color = fname_utils::StringToFName(L"color");
+    return frame.valid() && frame.Set<R::FName>(L"ParameterName", color) &&
+           frame.Set<FLinearColor>(L"Value", value) && Call(mid, frame);
+}
+
+bool ReadMaterialColor(void* mid, FLinearColor& out) {
+    ParamFrame f(mid ? R::FindDispatchFunctionCached(R::ClassOf(mid), L"K2_GetVectorParameterValue") : nullptr);
+    if (!f.valid() || !f.Set<R::FName>(L"ParameterName", fname_utils::StringToFName(L"color")) || !Call(mid, f)) return false;
+    out = f.Get<FLinearColor>(L"ReturnValue");
+    return true;
 }
 
 bool SetAnimClass(void* component, void* animBlueprintClass) {
@@ -492,6 +553,26 @@ void* GetCharacterMovementComponent(void* characterPawn) {
     return (cmc && R::IsLive(cmc)) ? cmc : nullptr;
 }
 
+bool SetCharacterGravityScale(void* characterPawn, float scale) {
+    void* const cmc = GetCharacterMovementComponent(characterPawn);
+    if (!cmc) return false;
+    static R::InstanceOffset sOff(L"GravityScale");
+    const int32_t off = sOff.Of(cmc);
+    if (off < 0) return false;
+    *reinterpret_cast<float*>(static_cast<uint8_t*>(cmc) + off) = scale;
+    return true;
+}
+
+bool ReadCharacterGravityScale(void* characterPawn, float& out) {
+    void* const cmc = GetCharacterMovementComponent(characterPawn);
+    if (!cmc) return false;
+    static R::InstanceOffset sOff(L"GravityScale");
+    const int32_t off = sOff.Of(cmc);
+    if (off < 0) return false;
+    out = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(cmc) + off);
+    return true;
+}
+
 void* GetStaticMeshComponent(void* actor) {
     // The UStaticMeshComponent subobject of `actor` (an AStaticMeshActor's root,
     // or any actor that owns one). Reflection child-walk -- no UFunction. Used to
@@ -519,6 +600,14 @@ bool SetComponentTickEnabled(void* component, bool enabled) {
     return Call(component, f);
 }
 
+bool SetTickableWhenPaused(void* component, bool tickable) {
+    if (!component || !R::IsLive(component)) return false;
+    void* const fn = R::FindDispatchFunctionCached(R::ClassOf(component), P::name::SetTickableWhenPausedFn);
+    if (!fn) return false;
+    ParamFrame f(fn);
+    return f.Set<bool>(L"bTickableWhenPaused", tickable) && Call(component, f);
+}
+
 bool IsComponentTickEnabled(void* component) {
     if (!component || !R::IsLive(component)) return false;
     static void* sFn = nullptr;
@@ -531,11 +620,13 @@ bool IsComponentTickEnabled(void* component) {
     return Call(component, f) && f.Get<bool>(L"ReturnValue");
 }
 
-bool PlayAudioComponent(void* audio) {
+bool PlayAudioComponent(void* audio) { return PlayAudioComponentAt(audio, 0.f); }
+
+bool PlayAudioComponentAt(void* audio, float startTime) {
     if (!audio || !R::IsLive(audio)) return false;
     void* fn = R::FindDispatchFunctionCached(R::ClassOf(audio), L"Play");
     ParamFrame f(fn);
-    return fn && f.valid() && f.Set<float>(L"StartTime", 0.f) && Call(audio, f);
+    return fn && f.valid() && f.Set<float>(L"StartTime", startTime) && Call(audio, f);
 }
 
 bool IsAudioComponentPlaying(void* audio) {
@@ -551,6 +642,28 @@ bool IsOverlappingActor(void* component, void* actor) {
     void* fn = R::FindDispatchFunctionCached(R::ClassOf(component), L"IsOverlappingActor");
     ParamFrame f(fn);
     return fn && f.valid() && f.Set<void*>(L"Other", actor) && Call(component, f) && f.Get<bool>(L"ReturnValue");
+}
+
+bool TryGetComponentBounds(void* component, FVector& outOrigin, FVector& outBoxExtent) {
+    if (!component || !R::IsLive(component)) return false;
+    void* const ksl = R::FindClassDefaultObject(P::name::KismetSystemLibraryClass);
+    void* const fn = ksl ? R::FindDispatchFunctionCached(R::ClassOf(ksl), L"GetComponentBounds") : nullptr;
+    ParamFrame f(fn);
+    if (!fn || !f.valid() || !f.Set<void*>(L"Component", component) || !Call(ksl, f)) return false;
+    outOrigin = f.Get<FVector>(L"Origin");
+    outBoxExtent = f.Get<FVector>(L"BoxExtent");
+    return true;
+}
+
+bool SetComponentWorldLocationAndRotation(void* component, const FVector& location, const FRotator& rotation) {
+    if (!component || !R::IsLive(component)) return false;
+    void* const fn = R::FindDispatchFunctionCached(R::ClassOf(component), P::name::SetWorldLocationAndRotationFn);
+    ParamFrame f(fn);
+    if (!fn || !f.valid() || !f.SetRaw(L"NewLocation", &location, sizeof(location)) || !f.SetRaw(L"NewRotation", &rotation, sizeof(rotation)))
+        return false;
+    f.Set<bool>(L"bSweep", false);
+    f.Set<bool>(L"bTeleport", true);
+    return Call(component, f);
 }
 
 }  // namespace ue_wrap::engine

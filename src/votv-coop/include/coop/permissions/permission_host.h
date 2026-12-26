@@ -15,6 +15,7 @@
 
 #include "coop/permissions/action_log.h"
 #include "coop/permissions/permission_edit.h"
+#include "coop/permissions/rights_view.h"
 
 #include <cstdint>
 #include <functional>
@@ -30,7 +31,9 @@ namespace coop::permissions::host {
 // LuckPerms does, so that subject has no server) and the folder. The store loads whole or not at all
 // (ShouldLoad): with any problem the published model is empty and BROKEN, and every check but the
 // console's is refused until the store is fixed (`Reload` after fixing it). A server with no store
-// is not broken: the defaults apply. `serverId` is the hosted server's id. TimelineThread.
+// is not broken: the defaults apply. The server folder is claimed for this PC before every read of the
+// store (coop/permissions/home_seal.h): another PC's rights are set aside, and a folder that cannot be
+// claimed answers as a broken store. `serverId` is the hosted server's id. TimelineThread.
 void OnHostStart(const std::wstring& serverDir, std::string serverId);
 
 // The decision for `playerId` (32 hex) on `node`: the resolved chain's True / False, else
@@ -41,6 +44,14 @@ bool Allows(std::string_view playerId, std::string_view node, bool defaultGrante
 // True when `node` is set on the player or a group it inherits, with value true; a wildcard that
 // implies it does not count (IsSetExplicitly). Always false with a broken store. GAME THREAD.
 bool HoldsExplicitly(std::string_view playerId, std::string_view node);
+
+// Whether the player is a moderator, whom nobody but the host acts on (coop/permissions/moderators), against a
+// player the host has said nothing about. Always false with a broken store, which refuses every guest. GAME THREAD.
+bool ModeratesOf(std::string_view playerId);
+
+// What each told line of the rights table is for the player `id` (coop/permissions/rights_view.h). All off with a
+// broken store. It copies the model: ask it only when the answers may have moved. GAME THREAD.
+rights_view::Lines RightsOf(std::string_view playerId);
 
 // The clock the checks use: unix seconds. Any thread.
 int64_t NowSeconds();
@@ -70,8 +81,9 @@ struct ApplyResult {
 };
 
 // One edit of one holder, in this order: no running hosted session (NoSession); adopt a pending
-// publish; no server folder; read the store's texts from DISK (a folder or a file it cannot read,
-// a stem that is no group name or player id, each refuse the edit before anything else); PlanEdit
+// publish; no server folder; read the store's texts from DISK (a server folder that cannot be claimed, a
+// folder or a file it cannot read, a stem that is no group name or player id, each refuse the edit
+// before anything else); PlanEdit
 // with the host's own id as the owner and the live subject; then NoChange publishes the disk's
 // reading, a refusal answers its reason, a change is written (one file, whole), published (the
 // loader's reading of the files), logged and appended to `<folder>\permissions\actions.jsonl` as
@@ -86,8 +98,8 @@ ApplyResult Apply(const HolderKey& key, const std::function<bool(Model& copy, st
 
 // Reads the store from disk and, when it loads whole, makes it the live model (and clears the
 // broken flag): the lines say "Reloaded: <g> groups, <u> users." or the problems, the live model
-// kept. Empty when there is no running hosted session: the caller answers that. `actorId` is
-// logged. GAME THREAD.
+// kept. Empty when there is no running hosted session: the caller answers that. `actorId` is logged.
+// GAME THREAD.
 std::vector<std::string> Reload(const std::string& actorId);
 
 // The live model, for `info` and `listgroups`. Valid until the next Apply, Reload or adoption: read
@@ -95,8 +107,12 @@ std::vector<std::string> Reload(const std::string& actorId);
 // empty one. GAME THREAD.
 const Model& Live();
 
-// The live model is the empty one of a store that did not load at the host start (and no reload has
-// loaded it since). GAME THREAD.
+// The live model is the empty one of a store that is not in force: it did not load at the host start, and
+// no reload has loaded it since. GAME THREAD.
 bool StoreBroken();
+
+// Whether the broken store is one the host start could not read because the server folder's `home` file cannot be
+// compared with this PC. GAME THREAD.
+bool SealUnjudged();
 
 }  // namespace coop::permissions::host

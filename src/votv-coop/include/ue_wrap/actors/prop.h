@@ -32,9 +32,8 @@ bool IsClassDescendantOfProp(void* cls);
 bool WalksToBase(void* cls, void* base);
 
 // The Is* tests below: a missing class (the prop base or a trash base) is resolved on the game
-// thread (unless provably off it; before its id is known every thread passes); another thread (a
-// ProcessEvent observer on an animation worker) is answered from the published pointers, and
-// the first ask of an unresolved class there is logged once.
+// thread (unless provably off it; before its id is known every thread passes); another thread is
+// answered from the published pointers, and the first ask of an unresolved class there is logged once.
 // True if `obj`'s class is a prop-shaped interactable lineage: Aprop_C, or one of the trash
 // families with the same BP interaction protocol (GetKey, canBeUsedHold, playerTryToHold):
 // AactorChipPile_C, Aprop_garbageClump_C, AtrashBitsPile_C and their _erie, _leaves and
@@ -83,21 +82,12 @@ void* GarbageClumpClass();
 // on it rather than testing an instance. Null until the class is loaded. Game thread.
 void* TrashBitsPileClass();
 
-// The AtrashBitsPile_C test and its collect counters, amountA and amountB
-// (raw int32); the displayed count is their sum, formatted live by lookAt, so raw writes are
-// consistent (no refresh verb exists). The pair returns false for any other actor.
+// The AtrashBitsPile_C test; its counters and its verb are ue_wrap/actors/trash_pile.
 bool IsTrashBitsPile(void* obj);
-// A readiness probe for the scan hub: attempts the extra-base resolve once and says whether
-// trashBitsPile_C is known, so the hub benches that consumer instead of letting IsTrashBitsPile
-// re-ask per memo-missed class per pass. A resolved class is stored for good; a class that is not
-// loaded costs one class-index lookup on every call.
-bool EnsureTrashBitsPileResolved();
 
 // True once the Aprop base class resolves; IsKeyedInteractable is vacuously false before that,
 // and the re-seed consumer sits the pass out.
 bool EnsurePropBaseResolved();
-bool ReadTrashPileAmounts(void* actor, int32_t& a, int32_t& b);
-bool WriteTrashPileAmounts(void* actor, int32_t a, int32_t b);
 
 // The per-class Key reader for keyed interactables: an Aprop_C reads its own Key FName, a
 // trashBitsPile or a building piece the Aactor_save_C one, and a chipPile or clump has no native
@@ -114,14 +104,18 @@ std::wstring GetInteractableKeyString(void* obj);
 // offset. "" when `obj` is not an actor_save descendant; a field read, any thread.
 std::wstring GetActorSaveKeyString(void* obj);
 
+// The same field with no class gate: for a caller that knows `obj` descends from actor_save_C. One memory read, with
+// no engine call or resolve, so it is safe inside the engine's end of play. NAME_None for null.
+reflection::FName ReadActorSaveKey(void* obj);
+
 // The building pieces: nail_C, customWall_C, customWall_unfinished_C, poster_C, rug_C, sticker_C, xmaslight_C, faucet_C
-// and candle_C with their subclasses, the actor_save_C children a player builds, hangs or lays. Each root is resolved on the
-// game thread, asked again while it is not loaded (class_reask::Latch), and published to an atomic; another thread is answered from
-// what is published. A piece is not a keyed interactable: no family test above accepts it. GetInteractableKey
+// and candle_C with their subclasses, the actor_save_C children a player builds, hangs or lays. Each root is a class_ready
+// group made on the game thread at the first ask, published to an atomic when its class is listed and withdrawn when it is
+// unlisted; another thread is answered from what is published. A piece is not a keyed interactable: no family test above accepts it. GetInteractableKey
 // reads its actor_save key. False for null.
 bool IsClassBuildPiece(void* cls);
 
-// A counter that moves each time one of the four roots is published (first resolved, or again after the class index
+// A counter that moves each time one of the five roots is published (first resolved, or again after the class index
 // unlisted a class). A class asked before its root was published may read "not a piece" only for that reason, so a
 // memo of the answer is dropped when this moves. Any thread.
 uint64_t PieceRootsEpoch();

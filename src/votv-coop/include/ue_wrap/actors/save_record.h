@@ -52,8 +52,9 @@ struct SaveRecord {
     std::vector<std::vector<uint8_t>>               bytes;
     std::vector<std::vector<std::wstring>>          names;    // FName
     // A container record's contents, carried with it where its GObjStack index cannot travel (the index names a slot of
-    // the sender's array): container_inventory::AttachNested fills them at a send site and clears the index, and
-    // WriteSaveRecord gives them a slot of this machine's array (container_inventory::PlaceNested). Unset elsewhere.
+    // the sender's array): container_inventory::AttachNested fills them at a send site and clears the index, a wire
+    // codec fills them where it parses, and WriteSaveRecord gives them a slot of this machine's array
+    // (container_inventory::PlaceNested). Unset elsewhere.
     std::vector<SaveRecord>                         nested;
     bool                                            nestedCarried = false;
 };
@@ -290,7 +291,8 @@ bool CaptureRecordVia(void* actor, void* recordFn, SaveRecord& out);
 bool ApplyRecordVia(void* actor, void* loadFn, const SaveRecord& r, ClassLoad load,
                     const class_resolve::Family& ownClass = prop::PropFamily());
 
-// Drop the cached class lookups (level change / disconnect).
+// Drop the per-class verb answers (level change / disconnect). The prop_C class itself is not dropped: class_ready sets it
+// when it loads and again when it loads again.
 void ResetCodecCache();
 
 }  // namespace ue_wrap::save_record

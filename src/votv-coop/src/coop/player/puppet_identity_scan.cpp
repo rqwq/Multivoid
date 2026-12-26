@@ -1,10 +1,14 @@
-// coop/player/puppet_identity_scan.cpp -- the six native seams of coop/player/puppet_identity: the three scans a
-// Blueprint reads the result of (birch's overlap loop, the angry erie's sphere, the shower's trace), which drop a
-// puppet from what the Blueprint is about to read, and the three natives a touch ends in that belong to the
-// toucher's own machine alone (the grunt's camera turn, the purple wisp's 2D sound and flashbang), refused while a
-// puppet's touch of that creature is running.
+// coop/player/puppet_identity_scan.cpp -- the four native seams of coop/player/puppet_identity: the scans a
+// Blueprint reads the result of (birch's overlap loop, the angry erie's sphere, the radiation component's pawn
+// sphere, the shower's trace), which drop a puppet from what the Blueprint is about to read, and the native the
+// grunt's touch ends in that belongs to the toucher's own machine alone (its camera turn), refused while a
+// puppet's touch of the grunt is running.
 
 #include "puppet_identity_internal.h"  // the rows and seams shared with the main file (src-local)
+
+#include "coop/creatures/birch_sync.h"
+#include "coop/creatures/erie_hunt_sync.h"
+#include "coop/player/players_registry.h"
 
 #include "ue_wrap/core/caller_locals.h"
 #include "ue_wrap/core/log.h"
@@ -38,15 +42,11 @@ UE_FACT_FN(kRowPuppetSphereOverlapActors, "puppet_identity", L"KismetSystemLibra
 UE_FACT_FN(kRowPuppetLineTraceSingleForObjects, "puppet_identity", L"KismetSystemLibrary",
            L"LineTraceSingleForObjects", Declared);
 UE_FACT_FN(kRowPuppetSetControlRotation, "puppet_identity", L"Controller", L"SetControlRotation", Declared);
-UE_FACT_FN(kRowPuppetPlaySound2D, "puppet_identity", L"GameplayStatics", L"PlaySound2D", Declared);
-UE_FACT_FN(kRowPuppetAddToViewport, "puppet_identity", L"UserWidget", L"AddToViewport", Declared);
 
 void OnOverlapPost(void* context, void* sourceObject, void* result);
 void OnSpherePost(void* context, void* sourceObject, void* result);
 void OnTracePost(void* context, void* sourceObject, void* result);
 sg::Verdict OnSetRotationPre(void* context, void* sourceObject, const uint8_t* parms);
-sg::Verdict OnPlaySoundPre(void* context, void* sourceObject, const uint8_t* parms);
-sg::Verdict OnAddToViewportPre(void* context, void* sourceObject, const uint8_t* parms);
 
 // One native: a post hook that watches the scan, or a pre hook armed only while its window is open (`window`).
 struct Seam {
@@ -59,14 +59,12 @@ struct Seam {
     bool                            armed;  // a pre hook's last arming
     int                             triedGen;
 };
-enum SeamIndex : int { kOverlap, kSphere, kTrace, kSetRotation, kPlaySound, kAddViewport, kSeamCount };
+enum SeamIndex : int { kOverlap, kSphere, kTrace, kSetRotation, kSeamCount };
 Seam g_seams[kSeamCount] = {
     {&kRowPuppetGetOverlappingActors, &OnOverlapPost, nullptr, -1, nullptr, false, false, -1},
     {&kRowPuppetSphereOverlapActors, &OnSpherePost, nullptr, -1, nullptr, false, false, -1},
     {&kRowPuppetLineTraceSingleForObjects, &OnTracePost, nullptr, -1, nullptr, false, false, -1},
     {&kRowPuppetSetControlRotation, nullptr, &OnSetRotationPre, kGruntWindow, nullptr, false, false, -1},
-    {&kRowPuppetPlaySound2D, nullptr, &OnPlaySoundPre, kWispPWindow, nullptr, false, false, -1},
-    {&kRowPuppetAddToViewport, nullptr, &OnAddToViewportPre, kWispPWindow, nullptr, false, false, -1},
 };
 
 // One scan: the Blueprint function whose pinned calls of the native write the out local, and where that local
@@ -87,7 +85,7 @@ struct ScanRow {
     int            endCount;
     bool           ready;
 };
-enum ScanIndex : int { kBirchRow, kErieRow, kShowerRow, kScanCount };
+enum ScanIndex : int { kBirchRow, kErieRow, kShowerRow, kRadiationRow, kScanCount };
 ScanRow g_scan[kScanCount] = {
     {kBirch, kOverlap, L"birch_C", L"ExecuteUbergraph_birch", L"CallFunc_GetOverlappingActors_OverlappingActors", 5,
      nullptr, 0, nullptr, -1, {}, 0, false},
@@ -95,6 +93,8 @@ ScanRow g_scan[kScanCount] = {
      L"CallFunc_SphereOverlapActors_OutActors", 1, nullptr, 0, nullptr, -1, {}, 0, false},
     {kShower, kTrace, L"prop_shower_C", L"ExecuteUbergraph_prop_shower", L"CallFunc_LineTraceSingleForObjects_OutHit",
      1, nullptr, 0, nullptr, -1, {}, 0, false},
+    {kRadiation, kSphere, L"comp_radiation_C", L"ExecuteUbergraph_comp_radiation",
+     L"CallFunc_SphereOverlapActors_OutActors_1", 1, nullptr, 0, nullptr, -1, {}, 0, false},
 };
 
 constexpr uint64_t kNoVersion = UINT64_MAX;
@@ -108,35 +108,56 @@ void* NativeFn(Seam& seam) {
     return seam.fn;
 }
 
-// Is the call this post reports one of the row's pinned calls: the row resolved, the caller the row's
-// ubergraph, the code standing at one of the calls' ends, and the row's class not unloaded since the resolve
-// (tested last, once the call is known to be the row's). Fills `frame` with the caller's frame.
-bool OwnCall(const ScanRow& row, UH::CallerFrame& frame) {
-    if (!row.ready) return false;
-    frame = UH::CurrentCallerFrame();
-    if (frame.function != row.ubergraph || !frame.locals) return false;
+// Is the call from `frame` one of the row's pinned calls: the row resolved, the caller the row's ubergraph, the
+// code standing at one of the calls' ends, and the row's class not unloaded since the resolve (tested last, once
+// the call is known to be the row's).
+bool PinnedCall(const ScanRow& row, const UH::CallerFrame& frame) {
+    if (!row.ready || frame.function != row.ubergraph || !frame.locals) return false;
     for (int i = 0; i < row.endCount; ++i)
         if (frame.codeOffset == row.ends[i]) return ClassStands(row.resolvedCls, row.resolvedListing);
     return false;
 }
 
-// Birch's five overlap scans of its kill loop: the puppets leave the list the loop is about to walk.
+// PinnedCall for a seam of one row, which reads no frame until that row is resolved. Fills `frame`.
+bool OwnCall(const ScanRow& row, UH::CallerFrame& frame) {
+    if (!row.ready) return false;
+    frame = UH::CurrentCallerFrame();
+    return PinnedCall(row, frame);
+}
+
+// Birch's five overlap scans of its kill loop: the puppets leave the list the loop is about to walk, except on the host, whose birch kills a body as the game does,
+// its punch delivered to that client and the rest of the kill refused (coop/creatures/birch_sync).
 void OnOverlapPost(void*, void*, void*) {
     const ScanRow& row = g_scan[kBirchRow];
     UH::CallerFrame frame;
-    if (!OwnCall(row, frame)) return;
+    if (!OwnCall(row, frame) || coop::birch_sync::HostKillsBodies()) return;
     if (CL::RemoveActors(frame.locals, row.outOffset, &IsPuppetBodyFn, nullptr) > 0) NoteRefused(row.counter, nullptr);
 }
 
-// The angry erie's sphere: the puppets leave the list, and the answer the Blueprint tests is whether any is left.
-void OnSpherePost(void*, void*, void*) {
-    const ScanRow& row = g_scan[kErieRow];
-    UH::CallerFrame frame;
-    if (!OwnCall(row, frame)) return;
+// The angry flesh's kill sphere under coop/creatures/erie_hunt_sync: every player's body leaves it but the one the flesh may
+// kill here (on the host the player it is served, on a client none), so only the host's flesh kills, and only its target.
+bool AngerDropFn(void* flesh, void* actor) {
+    if (!IsPuppetBodyFn(nullptr, actor) && !coop::players::Registry::Get().IsLocal(actor)) return false;
+    return actor != coop::erie_hunt_sync::KillTarget(flesh);
+}
+
+// The two spheres, the angry erie's and the radiation component's pawn sphere: the puppets leave the list. The
+// erie's Blueprint tests the answer, whether any is left; the radiation graph reads the list alone, and without
+// the puppet each machine's source acts on its own player, whose hazsuit is the one it asks about. A call of
+// neither costs the frame read and two pointer compares.
+void OnSpherePost(void*, void* source, void*) {
+    const UH::CallerFrame frame = UH::CurrentCallerFrame();
+    const ScanRow* row = nullptr;
+    if (frame.function == g_scan[kErieRow].ubergraph) row = &g_scan[kErieRow];
+    else if (frame.function == g_scan[kRadiationRow].ubergraph) row = &g_scan[kRadiationRow];
+    if (!row || !PinnedCall(*row, frame)) return;
     int remaining = -1;
-    if (CL::RemoveActors(frame.locals, row.outOffset, &IsPuppetBodyFn, nullptr, &remaining) > 0)
-        NoteRefused(row.counter, nullptr);
-    if (remaining < 0) return;
+    // The erie's: every body but its target, while that lane runs (above).
+    const bool anger = row->counter == kErie && coop::erie_hunt_sync::Active();
+    if (CL::RemoveActors(frame.locals, row->outOffset, anger ? &AngerDropFn : &IsPuppetBodyFn, anger ? source : nullptr,
+                         &remaining) > 0)
+        NoteRefused(row->counter, nullptr);
+    if (row->counter != kErie || remaining < 0) return;
     if (bool* answer = static_cast<bool*>(UH::CurrentResult())) *answer = remaining > 0;
 }
 
@@ -166,20 +187,6 @@ sg::Verdict OnSetRotationPre(void* context, void*, const uint8_t*) {
     if (!s_pcClass) s_pcClass = OI::ClassByName(P::name::PlayerControllerClassName);
     if (!s_pcClass || !R::IsDescendantOfAny(R::ClassOf(context), &s_pcClass, 1)) return sg::Verdict::Run;
     NoteRefused(kGrunt, nullptr);
-    return sg::Verdict::Cancel;
-}
-
-// The purple wisp's 2D sound and flashbang are heard and seen on this machine alone: refused while a puppet's
-// touch of a wisp_p runs on the host. The touch's world half (the clock's rewind) runs on.
-sg::Verdict OnPlaySoundPre(void*, void*, const uint8_t*) {
-    if (!InWispPScope()) return sg::Verdict::Run;
-    NoteRefused(kWispP, nullptr);
-    return sg::Verdict::Cancel;
-}
-
-sg::Verdict OnAddToViewportPre(void*, void*, const uint8_t*) {
-    if (!InWispPScope()) return sg::Verdict::Run;
-    NoteRefused(kWispP, nullptr);
     return sg::Verdict::Cancel;
 }
 
@@ -303,7 +310,6 @@ void Clear() {
     }
     g_scanVer = kNoVersion;
     ArmWindow(kGruntWindow, false);
-    ArmWindow(kWispPWindow, false);
 }
 
 }  // namespace coop::puppet_identity::scan

@@ -7,11 +7,13 @@
 // AbstractConfigurateStorage.java:411-504 (MIT, THIRD-PARTY-NOTICES.md): the three permission
 // forms, the three parent forms, the attributes. The store is edited by hand or by the in-game
 // edit, read at each host start and at each edit, and written one holder at a time
-// (`WriteHolderFile`).
+// (`WriteHolderFile`). Every one of those reads claims the server folder first
+// (coop/permissions/home_seal.h): rights made on another PC are set aside and not read.
 #pragma once
 
 #include "coop/atomic_file/atomic_file.h"
 #include "coop/permissions/model.h"
+#include "l10n/mark.h"
 
 #include <filesystem>
 #include <string>
@@ -20,10 +22,23 @@
 
 namespace coop::permissions {
 
+// The refusal when the server folder cannot be claimed as this PC's, so nothing may be written into it.
+inline constexpr std::string_view kSealFailedRefusal =
+    L10N_MARK("The rights could not be marked as made on this PC, so nothing was changed.");
+
+// The same refusal when the folder's `home` file cannot be compared with this PC: its rights are not read until that
+// file goes.
+inline constexpr std::string_view kSealUnjudgedRefusal = L10N_MARK(
+    "The rights are not read: the server folder's `home` file cannot be compared with this PC. Delete that file, then /mv "
+    "reload.");
+
 struct LoadReport {
     int groups = 0;
     int users = 0;
     std::vector<std::string> problems;
+    std::filesystem::path aside;  // where the claim moved another PC's store; empty when none moved
+    bool unjudged = false;        // not read: the folder's `home` file cannot be compared with this PC
+    std::string unmarked;         // read although the folder could not be marked: why, for one warning
 };
 
 // Narrows a file-name part to `*out` by a per-unit cast, never through the ANSI code page (a name
@@ -67,10 +82,11 @@ struct HolderText {
 
 // Reads `dir` (`<server folder>\permissions`) into `*texts`, replacing it: every groups\*.json
 // sorted by lower-cased stem, then every users\*.json sorted the same, so a user's parents come
-// first. A missing `dir` is true with no texts. A group stem (lower-cased) must pass
+// first. A missing `dir` is read with no texts. A group stem (lower-cased) must pass
 // IsValidGroupName and a user stem be 32 hex; a file that fails, or cannot be read, is skipped
 // with a problem appended to `*report`, as is a folder that cannot be listed. False only when
-// `dir` itself could not be read (the problem `permissions: could not read the folder`).
+// `dir` itself could not be read (the problem `permissions: could not read the folder`). The one reader
+// every path goes through.
 bool ReadStoreTexts(const std::filesystem::path& dir, std::vector<HolderText>* texts, LoadReport* report);
 
 // Loads `texts` into `m`: every group text, in order, through LoadHolderText, then every user text,
@@ -82,6 +98,16 @@ LoadReport LoadHolders(const std::vector<HolderText>& texts, Model& m);
 
 // ReadStoreTexts, then LoadHolders; the read problems come first in the returned report.
 LoadReport LoadStore(const std::filesystem::path& dir, Model& m);
+
+// The read a host start makes: `serverDir` claimed for the PC whose binding is `mine`, then LoadStore of
+// `serverDir\permissions`. A folder that cannot be claimed is read not at all: the report holds why.
+LoadReport LoadAtStart(const std::filesystem::path& serverDir, const std::string& mine, Model& m);
+
+// The read an edit or a reload starts with: the server folder above `dir` claimed as above, then
+// ReadStoreTexts. The lines that refuse the change, none when `*texts` was read. A folder that cannot be
+// marked takes no change, readable or not.
+std::vector<std::string> ReadForChange(const std::filesystem::path& dir, const std::string& mine,
+                                       std::vector<HolderText>* texts, LoadReport* report);
 
 // The text of one holder's file, in the keys the loader reads and no other: for a user its
 // `primaryGroup`, then `permissions`, one entry per node in the holder's store order (a `group.<g>`
@@ -109,10 +135,10 @@ bool IsDefaultGroup(const Holder& g);
 atomic_file::Result WriteHolderFile(const std::filesystem::path& dir, bool group, std::string_view stem,
                                     const std::string* text);
 
-// The store loads whole or not at all: true only for a report with no problem. A store with a
-// problem is BROKEN, not empty: a dropped deny, or a refused group whose members inherited its
-// denies, would widen a holder, and an empty model would hand a default-granted node back. A server
-// with no store at all (no folder, or no file) has an empty report and is not broken. PURE.
+// The store loads whole or not at all: true only for a report with no problem.
+// A store with a problem is BROKEN, not empty: a dropped deny, or a refused group whose members
+// inherited its denies, would widen a holder, and an empty model would hand a default-granted node
+// back. A server with no store at all (no folder, or no file) has no problem and is not broken. PURE.
 bool ShouldLoad(const LoadReport& report);
 
 }  // namespace coop::permissions

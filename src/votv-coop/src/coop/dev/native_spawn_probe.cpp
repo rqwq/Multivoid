@@ -5,10 +5,9 @@
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
 #include "coop/creatures/npc_adoption.h"
-#include "coop/creatures/npc_sync.h"
+#include "coop/creatures/creature_class.h"
 #include "coop/net/session.h"
 
-#include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile_names.h"
@@ -30,7 +29,6 @@ namespace {
 namespace R  = ue_wrap::reflection;
 namespace UH = ue_wrap::ufunction_hook;
 namespace P  = ue_wrap::profile;
-namespace GT = ue_wrap::game_thread;
 
 // One source seen: the names are FNames (an index compare per call, no render), rendered when a line prints.
 // A client's key carries whether the ghost sweep had run, so a source seen on both sides of it has a line for each.
@@ -62,6 +60,30 @@ bool     g_fullSaid = false;
 
 uint64_t Now() { return ::GetTickCount64(); }
 
+// Every deferred spawn, whatever its class: the calls a hook on this native pays for. One line per 20 s that saw one.
+constexpr uint64_t kRateWindowMs = 20000;
+uint64_t g_windowAt = 0, g_secondAt = 0;
+uint32_t g_inWindow = 0, g_inSecond = 0, g_peakSecond = 0;
+
+void CountCall() {
+    const uint64_t now = Now();
+    if (now - g_secondAt >= 1000) {
+        g_secondAt = now;
+        g_inSecond = 0;
+    }
+    if (g_windowAt && now - g_windowAt >= kRateWindowMs) {
+        UE_LOGI("[NB-0] rate: %u deferred spawns in %.1f s, at most %u in one second", g_inWindow,
+                static_cast<double>(now - g_windowAt) / 1000.0, g_peakSecond);
+        g_windowAt = 0;
+    }
+    if (!g_windowAt) {
+        g_windowAt = now;
+        g_inWindow = g_peakSecond = 0;
+    }
+    ++g_inWindow;
+    if (++g_inSecond > g_peakSecond) g_peakSecond = g_inSecond;
+}
+
 bool IsHost() { return g_session && g_session->role() == coop::net::Role::Host; }
 
 bool SameName(const R::FName& a, const R::FName& b) {
@@ -81,17 +103,14 @@ void SayKey(const char* verb, const Key& k, bool counted) {
             Render(k.src).c_str(), Render(k.fn).c_str(), k.offset, tail);
 }
 
-// The post hook: game thread, deep inside the engine spawn, so allocation-free until a new key prints.
-// The game-thread guard is the one host_spawn_watcher's OnSpawnPost carries (coop/props/host_spawn_watcher.cpp):
-// spawning is game-thread-only, so it never misses a spawn, and it keeps the plain statics below one
-// thread's.
+// The post hook: deep inside the engine spawn, so allocation-free until a new key prints.
 void OnSpawnPost(void*, void* source, void* result) {
-    if (!GT::IsGameThread()) return;
     if (!g_session || !g_session->running()) return;  // no session: not a measurement
-    if (!result || !source || source == g_gsCdo) return;  // a ProcessEvent-dispatched spawn: the interceptor's or ours
+    CountCall();
+    if (!result || !source || source == g_gsCdo) return;  // a ProcessEvent-dispatched spawn: a library's or ours
     void* const cls = R::ClassOf(result);
     void* const srcCls = R::ClassOf(source);
-    if (!cls || !srcCls || !coop::npc_sync::IsAllowlistedClass(cls)) return;
+    if (!cls || !srcCls || !coop::creature_class::IsCreature(cls)) return;
     const UH::CallerFrame frame = UH::CurrentCallerFrame();
     const R::FName fn = frame.function ? R::NameOf(frame.function) : R::FName{0, 0};
     const bool sweep = !IsHost() && coop::npc_adoption::GhostSweepDone();

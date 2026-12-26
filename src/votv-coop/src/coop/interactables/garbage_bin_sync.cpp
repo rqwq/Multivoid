@@ -9,6 +9,7 @@
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/roster_ledger.h"  // PerSlotState
+#include "coop/props/copy_lock.h"      // Unlock: a bin glues and lets go a copy
 #include "coop/props/prop_key_index.h"
 #include "coop/session/net_pump.h"
 
@@ -58,10 +59,7 @@ constexpr size_t kMaxKeyChars = sizeof(coop::net::WireKey::data);   // a key is 
 std::atomic<coop::net::Session*> g_session{nullptr};
 uint32_t g_world = 0;
 bool g_hubRegistered = false;
-bool g_watchRegistered = false;
-bool g_watchSettled = false;
-int  g_watchTries = 0;
-constexpr int kMaxWatchTries = 600;   // one policy for a watch the gate has not taken yet: asked each tick, a bounded number of times
+bool g_watchTried = false;
 
 // HOST: a joiner whose replay waits for the scan index to be current for this world (the index's own pass-complete event
 // ends the wait), and whether any slot is owed work (the replay or a send the transport refused) this tick.
@@ -174,6 +172,7 @@ bool CallProp(void* prop, const wchar_t* fn, void (*fill)(ue_wrap::ParamFrame&))
 // The container's own glue (glueInside): the prop frozen by its setPropProps, then attached where it stands. The first few
 // are said with what each call answered and the parent the prop reads back, so the rig shows a glue that did not hold.
 void Glue(void* bin, void* item) {
+    coop::copy_lock::Unlock(item, "a bin glues it");
     const bool frozen = ue_wrap::prop::CallSetPropProps(item, false, true, false, false);
     const bool attached = ue_wrap::engine::AttachActorToActorKeepWorld(item, bin, true);
     static int s_said = 0;
@@ -188,6 +187,7 @@ void Glue(void* bin, void* item) {
 // The container's own release (propAwoken): the prop detached and woken by its awakeUnfreeze.
 void Release(void* item) {
     if (!item || !R::IsLive(item)) return;
+    coop::copy_lock::Unlock(item, "a bin lets it go");
     ue_wrap::engine::DetachActorFromParent(item);
     CallProp(item, L"awakeUnfreeze", nullptr);
 }
@@ -523,25 +523,17 @@ void OnCheckPickupPost(const sg::Call& c) {
     if (!key.empty()) MarkDirty(key);
 }
 
-void SettleWatch() {
-    if (g_watchSettled) return;
-    if (!g_watchRegistered) {
-        g_watchRegistered = sg::WatchName(kRowCheckPickup, kTagCheckPickup, nullptr, &OnCheckPickupPost);
-        if (!g_watchRegistered) {
-            if (++g_watchTries < kMaxWatchTries) return;
-            g_watchSettled = true;
-            UE_LOGE("garbage_bin: the script-body gate took no watch on %ls::%ls in %d tries -- the host's containers are not "
-                    "announced for the rest of this process", kRowCheckPickup.Class(), kRowCheckPickup.Name(), kMaxWatchTries);
-            return;
-        }
-    }
-    sg::ResolvePendingNames();
-    if (!sg::NameWatchSettled(kRowCheckPickup, kTagCheckPickup)) return;
-    g_watchSettled = true;
-    if (sg::NameWatchLive(kRowCheckPickup, kTagCheckPickup))
+// One attempt, settled at the call: a refusal is final for the process, and a dead watch is said at once.
+void RegisterWatch() {
+    if (g_watchTried) return;
+    g_watchTried = true;
+    if (!sg::WatchName(kRowCheckPickup, kTagCheckPickup, nullptr, &OnCheckPickupPost))
+        UE_LOGE("garbage_bin: the script-body gate took no watch on %ls::%ls -- the host's containers are not announced for "
+                "the rest of this process", kRowCheckPickup.Class(), kRowCheckPickup.Name());
+    else if (sg::NameWatchLive(kRowCheckPickup, kTagCheckPickup))
         UE_LOGI("garbage_bin: the containers' checkPickup is watched");
     else
-        UE_LOGE("garbage_bin: the watch on %ls settled dead -- the host's containers are not announced for the rest of "
+        UE_LOGE("garbage_bin: the watch on %ls is dead -- the host's containers are not announced for the rest of "
                 "this process", kRowCheckPickup.Name());
 }
 
@@ -690,7 +682,7 @@ void Install(coop::net::Session* session) {
 void Tick() {
     SweepAssemblies();
     if (!EnsureResolved()) return;
-    SettleWatch();
+    RegisterWatch();
     coop::net::Session* s = Live();
     if (!s) return;
     SyncWorld();

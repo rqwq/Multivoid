@@ -25,8 +25,7 @@ namespace coop::dev::entity_probe::detail {
 // within 20 cm of where it was nailed. Red: nail_guard_off (no peer reads a nail as pinning: the claim is granted and the
 // grab is kept; the host's box still stands, held by the client's own copy of the nail, so slot 1's verdict is the one that fails).
 bool PinnedMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "pinned";
-    return v;
+    return ArmIs("pinned");
 }
 
 namespace {
@@ -100,7 +99,7 @@ void PinnedStep(coop::net::Session& session, bool host, uint64_t t) {
             const float moved = read ? Dist(now, s_nailedAt) : -1.f;
             UE_LOGI("[PIN] verdict %s -- the host's box moved %.1f cm from where it was nailed",
                     read && moved < 20.f ? "PASS" : "FAIL", moved);
-            UE_LOGI("[ENTITY] done");
+            ArmDone();
         }
         return;
     }
@@ -189,8 +188,7 @@ void PinnedStep(coop::net::Session& session, bool host, uint64_t t) {
 // HOST, 60 s after the spawn, the verdict (`[NAILH]`): no live nail has the held box as an end. Red: nail_guard_off (the host
 // builds the nail into the held box).
 bool NailHeldMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "nailheld";
-    return v;
+    return ArmIs("nailheld");
 }
 
 void NailHeldStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -229,7 +227,7 @@ void NailHeldStep(coop::net::Session& session, bool host, uint64_t t) {
                 &q);
             UE_LOGI("[NAILH] verdict %s -- nails into box A %d, into box B %d", q.onA == 0 && q.onB == 0 ? "PASS" : "FAIL", q.onA,
                     q.onB);
-            UE_LOGI("[ENTITY] done");
+            ArmDone();
         }
         return;
     }
@@ -328,10 +326,9 @@ void NailHeldStep(coop::net::Session& session, bool host, uint64_t t) {
 // pose (its pre lines), 3 s after that it walks 8 m straight through them (run with VOTVCOOP_DRILL_DELETE=0 on the client),
 // and 40 s after seeing them it logs each pose again (its post lines) with the rest park's counts. HOST: each box's pose at
 // spawn+20 s and at spawn+60 s, then done. The verdict is offline: each client post line is paired with the host's by eid
-// (2 cm, 3 degrees, no client copy simulating). Red: client_park_rest off.
+// (2 cm, 3 degrees, every client copy held, by its lock). Red: client_park_rest off.
 bool ParkRestMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "parkrest";
-    return v;
+    return ArmIs("parkrest");
 }
 
 namespace {
@@ -346,8 +343,9 @@ void LogBoxes(const char* who, const char* when, const ue_wrap::FVector& around,
             continue;
         const uint32_t eid = coop::element::Registry::Get().EidForActor(o);
         void* const mesh = ue_wrap::prop::GetStaticMesh(o);
-        UE_LOGI("[PARK] %s %s eid=%u at %.2f %.2f %.2f rot %.2f %.2f %.2f sim=%d", who, when, eid, at.X, at.Y, at.Z, rot.Pitch,
-                rot.Yaw, rot.Roll, mesh && E::IsComponentSimulatingPhysics(mesh) ? 1 : 0);
+        UE_LOGI("[PARK] %s %s eid=%u at %.2f %.2f %.2f rot %.2f %.2f %.2f sim=%d held=%d locked=%d", who, when, eid, at.X, at.Y, at.Z, rot.Pitch,
+                rot.Yaw, rot.Roll, mesh && E::IsComponentSimulatingPhysics(mesh) ? 1 : 0,
+                coop::prop_rest_park::IsParked(o) ? 1 : 0, coop::prop_rest_park::IsLocked(o) ? 1 : 0);
         ++n;
     }
     UE_LOGI("[PARK] %s %s: %d box(es) within %.0f m", who, when, n, withinCm / 100.f);
@@ -387,7 +385,7 @@ void ParkRestStep(coop::net::Session& session, bool host, uint64_t t) {
         } else if (s_step == 2 && t >= s_at + 60000u) {
             s_step = 3;
             LogBoxes("host", "post", s_c, 1500.f);
-            UE_LOGI("[ENTITY] done");
+            ArmDone();
         }
         return;
     }

@@ -138,6 +138,7 @@ void Restore() {
     if (g.rangeSet) coop::config::ResetValue(::coop::config_registry::rows::voice_distance_cm);
     if (g.throughSet) coop::config::ResetValue(::coop::config_registry::rows::voice_through_game);
     g.rangeSet = g.throughSet = false;
+    RadioRestore();
     if (g.analysing) {
         if (void* const player = coop::players::Registry::Get().Local()) E::StopMasterAnalysis(player);
         g.analysing = false;
@@ -149,30 +150,30 @@ void HostReset() {
     g = State{};
 }
 
-void HostTick(coop::net::Session& /*session*/) {
+void HostTick(coop::net::Session& session) {
+    // The speaker's tone is its own row, not the host's: nothing is judged before the host knows they agree.
+    if (!ToneAgreed()) return;
     const double now = NowMs();
     auto& reg = coop::players::Registry::Get();
     void* const player = reg.Local();
     coop::RemotePlayer* const rp = reg.Puppet(kSpeakerSlot);
     void* const emitter = rp ? rp->GetActor() : nullptr;
     const bool here = player && ue_wrap::reflection::IsLive(player) && emitter && ue_wrap::reflection::IsLive(emitter);
-    VC::UiSnapshot ui;
-    VC::GetUiSnapshot(ui);
 
     if (g.phase == Phase::Wait) {
-        if (!here || !VC::Enabled() || !ui.started) return;
-        if (ArmOf() != Arm::Switch && !ui.throughGame) {
+        if (!here || !VC::Enabled()) return;
+        if (ArmOf() != Arm::Switch && !VC::ThroughGame()) {
             Invalid("voice.through_game is off: this arm measures the engine voice");
             return;
         }
-        // The range is the arm's: set for the run (reset at its end), and waited for until the voice module's own snapshot carries it.
+        // The range is the arm's: set for the run (reset at its end), and waited for until the voice module has applied it.
         if (!g.rangeSet) {
             g.rangeSet = true;
             coop::config::SetValue(::coop::config_registry::rows::voice_distance_cm, "1500");
             Info("voice.distance_cm set to %.0f", kRangeCm);
             return;
         }
-        if (std::fabs(static_cast<double>(ui.distanceCm) - kRangeCm) > 0.5) return;
+        if (std::fabs(static_cast<double>(VC::RangeCm()) - kRangeCm) > 0.5) return;
         g.range = kRangeCm;
         g.analysing = E::StartMasterAnalysis(player);
         if (!g.analysing) {
@@ -442,7 +443,7 @@ void HostTick(coop::net::Session& /*session*/) {
     }
 
     case Phase::SwitchApplied:
-        if (ui.throughGame) return;
+        if (VC::ThroughGame()) return;
         g.engineOpened = st.spurtsOpened;
         g.talkingSeen = false;
         g.talkingReads = 0;
@@ -474,7 +475,7 @@ void HostTick(coop::net::Session& /*session*/) {
 
     case Phase::Camcorder: {
         const bool opened = AdoptNewSpurt(st);
-        CamcorderStep(player, opened);
+        CamcorderStep(player, opened, session.RadioRelayState().Dropped());
         return;
     }
     }

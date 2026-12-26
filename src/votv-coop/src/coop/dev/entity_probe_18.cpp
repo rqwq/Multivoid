@@ -11,6 +11,28 @@
 
 namespace coop::dev::entity_probe::detail {
 
+// VOTVCOOP_CHURCH_STORM=1, HOST from the lightning probe on: the angry outside church's own bolt at the host's player
+// (its `angry` set, then fireLightningAtPlayer), three times 3 s apart.
+void ChurchBolts(uint64_t t) {
+    static const bool s_storm = coop::config::ReadEnv("VOTVCOOP_CHURCH_STORM") == "1";
+    static int s_n = 0;
+    static uint64_t s_next = 0;
+    if (!s_storm || s_n >= 3 || t < s_next) return;
+    s_next = t + 3000u;
+    ++s_n;
+    void* church = nullptr;
+    for (void* o : R::FindObjectsByClass(L"outsideChurch_C"))
+        if (o && R::IsLive(o) && !R::NameStartsWith(R::NameOf(o), L"Default__")) church = o;
+    int32_t off = -1;
+    uint8_t mask = 0;
+    const bool angry = church && R::FindBoolProperty(R::ClassOf(church), L"angry", off, mask) && off >= 0;
+    if (angry) static_cast<uint8_t*>(church)[off] |= mask;
+    ue_wrap::ParamFrame f(church ? R::FindDispatchFunctionCached(R::ClassOf(church), L"fireLightningAtPlayer") : nullptr);
+    const bool ran = f.valid() && ue_wrap::Call(church, f);
+    UE_LOGI("[CHURCH] host: the angry church's bolt %d (church=%d angry=%d ran=%d)", s_n, church ? 1 : 0, angry ? 1 : 0,
+            ran ? 1 : 0);
+}
+
 void ChurchStep(bool host, uint64_t t) {
     void* const me = coop::players::Registry::Get().Local();
     if (!me) return;
@@ -29,15 +51,12 @@ void ChurchStep(bool host, uint64_t t) {
     if (host && s_did == 0 && t >= 60000u) {
         s_did = 1;
         E::TryGetActorLocation(me, s_base);
-        void* const c = church();
-        ue_wrap::FVector at{};
-        const bool ok = c && E::TryGetActorLocation(c, at) && E::SetActorLocation(c, ue_wrap::FVector{at.X + 800.f, at.Y, at.Z});
-        UE_LOGI("[CHURCH] host: the church moved 8 m (ok=%d)", ok ? 1 : 0);
+        // Its own wander (tp): a random place on the ground while it is not seen, which prank_sync watches.
+        UE_LOGI("[CHURCH] host: the church's own wander (tp ran=%d)", BaskCall(church(), L"tp") ? 1 : 0);
     } else if (host && s_did == 1 && t >= 66000u) {
         s_did = 2;
         UE_LOGI("[CHURCH] host: a lightning probe (ok=%d)",
-                SpawnStamped(L"lightningHeightAnalyzer_C", ue_wrap::FVector{s_base.X + 1500.f, s_base.Y, s_base.Z}) ? 1 : 0);
-    } else if (host && s_did == 2 && t >= 72000u) {
+                SpawnStamped(L"lightningHeightAnalyzer_C", ue_wrap::FVector{s_base.X + 1500.f, s_base.Y, s_base.Z}) ? 1 : 0);    } else if (host && s_did == 2 && t >= 72000u) {
         s_did = 3;
         UE_LOGI("[CHURCH] host: a green fire (ok=%d)",
                 SpawnStamped(L"greenfire_C", ue_wrap::FVector{s_base.X + 600.f, s_base.Y, s_base.Z}) ? 1 : 0);
@@ -45,6 +64,7 @@ void ChurchStep(bool host, uint64_t t) {
         s_did = 4;
         UE_LOGI("[CHURCH] host: the green fire ended (ok=%d)", E::DestroyActor(Tools2NearestOf(L"greenfire_C", s_base, 3000.f)) ? 1 : 0);
     }
+    if (host && s_did >= 2) ChurchBolts(t);
     static uint64_t s_report = 0;
     if (t < 62000u || t > 102000u || t < s_report) return;
     s_report = t + 2000u;
@@ -53,7 +73,7 @@ void ChurchStep(bool host, uint64_t t) {
     UE_LOGI("[CHURCH] %s t=%llu: church at (%.0f, %.0f, %.0f) | green fires %d | strikes %d | probes %d", host ? "host" : "client",
             static_cast<unsigned long long>(t / 1000u), at.X, at.Y, at.Z, count(L"greenfire_C"), count(L"lightningStrike_C"),
             count(L"lightningHeightAnalyzer_C"));
-    if (host && t >= 100000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 100000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=apparitions: the world's movers the host's, the falling sky each player's (coop/world/prank_sync).
@@ -61,8 +81,7 @@ void ChurchStep(bool host, uint64_t t) {
 // Every peer, each 2 s from 62 s (`[APPAR]`): the graffiti's place, falling-sky triggers and skies, mannequin movers,
 // spookers.
 bool ApparMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "apparitions";
-    return v;
+    return ArmIs("apparitions");
 }
 
 void ApparStep(bool host, uint64_t t) {
@@ -103,16 +122,16 @@ void ApparStep(bool host, uint64_t t) {
     UE_LOGI("[APPAR] %s t=%llu: graffiti at (%.0f, %.0f, %.0f) | sky triggers %d, skies %d | mannequin movers %d | spookers %d",
             host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), at.X, at.Y, at.Z, count(L"triggerFallingSky_C"),
             count(L"skyFallingEvent_C"), count(L"mannequinTp_C"), count(L"spooker_C"));
-    if (host && t >= 88000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 88000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=hunt: the host's hunters go for the nearest player (coop/creatures/hunt_target). HOST 60 s: slot 1
 // sent 25 m away; 64 s: a wasp swarm 5 m from slot 1 and a Krampus 1 m from it, in its attack radius; 96 s: both ended. Every peer, each 2 s from 62 s
 // (`[HUNT]`): the swarm's and the Krampus's distance to the host's player and to slot 1's, and the player Krampus's attack
-// radius stabs (its `stabplayer`: the host, slot 1 or none yet; Ghezra/Multivoid issue 81).
+// radius stabs (its `stabplayer`: the host, slot 1 or none yet; Ghezra/Multivoid issue 81). VOTVCOOP_HUNT_CHASE=1: the
+// Krampus is born 15 m past slot 1 (40 m from the host) and left to run, so the report shows whom its chase closes on.
 bool HuntMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "hunt";
-    return v;
+    return ArmIs("hunt");
 }
 
 void HuntStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -133,7 +152,10 @@ void HuntStep(coop::net::Session& session, bool host, uint64_t t) {
         coop::RemotePlayer* const rp1 = coop::players::Registry::Get().Puppet(1);
         ue_wrap::FVector p1at = away;
         if (rp1 && rp1->valid()) E::TryGetActorLocation(rp1->GetActor(), p1at);
-        const bool k = SpawnStamped(L"npc_krampus_C", ue_wrap::FVector{p1at.X + 80.f, p1at.Y, p1at.Z + 20.f}) != nullptr;
+        static const bool s_chase = coop::config::ReadEnv("VOTVCOOP_HUNT_CHASE") == "1";
+        const bool k = SpawnStamped(L"npc_krampus_C", ue_wrap::FVector{p1at.X + (s_chase ? 1500.f : 80.f), p1at.Y, p1at.Z + 20.f}) !=
+                       nullptr;
+        if (s_chase) s_did = 4;   // no freeze, no forced overlap: the chase runs on its own
         UE_LOGI("[HUNT] host: a wasp swarm (ok=%d) and a Krampus (ok=%d) by slot 1", w ? 1 : 0, k ? 1 : 0);
     } else if (host && s_did == 2 && t >= 67000u) {
         // Served by now. Krampus is frozen on slot 1's puppet, then its own playeroverlap runs: its stab takes the player its
@@ -180,7 +202,7 @@ void HuntStep(coop::net::Session& session, bool host, uint64_t t) {
     const char* const stabs = !stab || !*stab ? "none" : *stab == me ? "THE HOST" : *stab == p1 ? "slot 1" : "another";
     UE_LOGI("[HUNT] host t=%llu: swarm to host %.1f m, to slot 1 %.1f m | Krampus to host %.1f m, to slot 1 %.1f m, stabs %s",
             static_cast<unsigned long long>(t / 1000u), dist(w, me), dist(w, p1), dist(k, me), dist(k, p1), stabs);
-    if (t >= 98000u) UE_LOGI("[ENTITY] done");
+    if (t >= 98000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=krampushit: whether a client's copy of a Krampus hurts that client (Ghezra/Multivoid bg436: every
@@ -191,8 +213,7 @@ void HuntStep(coop::net::Session& session, bool host, uint64_t t) {
 // punches on its own player (mainPlayer_C::punch): delivered (the host's hit, applied by player_hit) or its own (a copy's),
 // each 3 s (`[KHIT]`). Fixed: a copy punches no one (own 0). Red: krampus_park_off, the copy stabs its player.
 bool KrampusHitMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "krampushit";
-    return v;
+    return ArmIs("krampushit");
 }
 
 namespace {
@@ -225,7 +246,6 @@ void KrampusHitStep(coop::net::Session& session, bool host, uint64_t t) {
         UE_LOGI("[KHIT] %s: the punch watch %s", host ? "host" : "client",
                 sg::WatchName(kRowKhitPunch, kTagKhit, &KhitPre, nullptr) ? "taken" : "REFUSED");
     }
-    sg::ResolvePendingNames();
     static int s_did = 0;
     static uint64_t s_at = 0;
     static ue_wrap::FVector s_away{};
@@ -288,7 +308,7 @@ void KrampusHitStep(coop::net::Session& session, bool host, uint64_t t) {
     UE_LOGI("[KHIT] slot %u t=%llu: punched delivered %u, own %u%s%ls", static_cast<unsigned>(slot),
             static_cast<unsigned long long>(t / 1000u), g_khitDelivered, g_khitOwn, g_khitOwn ? " (last by " : "",
             g_khitOwn ? (g_khitLastBy + L")").c_str() : L"");
-    if (host && s_did == 3 && t >= s_at + 4000u) UE_LOGI("[ENTITY] done");
+    if (host && s_did == 3 && t >= s_at + 4000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=charge: the two battery chargers. HOST 60 s: a battery charger 2 m before it, powered, slot 1 at
@@ -297,8 +317,7 @@ void KrampusHitStep(coop::net::Session& session, bool host, uint64_t t) {
 // the battery, red on red and blue on blue. Every peer, each 5 s from 62 s (`[CHARGE]`): the charger's slots, powered and
 // plugged; the car charger's clips, done and cord; the battery's charge and pins.
 bool ChargeMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "charge";
-    return v;
+    return ArmIs("charge");
 }
 
 bool ProbeSetBool(void* o, const wchar_t* n, bool v) {
@@ -397,7 +416,9 @@ void ChargeStep(coop::net::Session& session, bool host, uint64_t t) {
             if (blue) *blue = bat;
             const bool ok = red && blue && ProbeSetBool(car, L"pluggedRedToRed", true) &&
                             ProbeSetBool(car, L"pluggedBlueToRed", false);
-            UE_LOGI("[CHARGE] slot 1: both clips of the car charger on the battery, red on red (ok=%d)", ok ? 1 : 0);
+            // The release's own end: used runs Setup (setBulb with it), which car_charger_sync watches.
+            UE_LOGI("[CHARGE] slot 1: both clips of the car charger on the battery, red on red (ok=%d, setup=%d)", ok ? 1 : 0,
+                    BaskCall(car, L"Setup") ? 1 : 0);
         }
     }
     static uint64_t s_next = 0;
@@ -415,7 +436,7 @@ void ChargeStep(coop::net::Session& session, bool host, uint64_t t) {
             ProbeGetBool(car, L"pluggedBlueToRed"), ProbeGetBool(car, L"doneCharging"), ProbeGetBool(car, L"plugged"),
             ProbeEid(bat), ProbeGetFloat(bat, L"battery"), ProbeGetBool(bat, L"plugged_red"),
             ProbeGetBool(bat, L"plugged_blue"));
-    if (host && t >= 160000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 160000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=spray: the save's fridge's doors and a pressure washer's spray. Every peer, 35 s: the save's fridge
@@ -424,8 +445,7 @@ void ChargeStep(coop::net::Session& session, bool host, uint64_t t) {
 // washer in its hand, filled; 82-90 s its left button held at the stain. The host: 96 s the same, 98-106 s. Every peer, each
 // 2 s (`[SPRAY]`): each door's `opened`, the fridge's `openedtop`/`openedbottom`, the stain's process and the judge's counts.
 bool SprayMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "spray";
-    return v;
+    return ArmIs("spray");
 }
 
 void* SprayDoor(void* fridge, const wchar_t* comp) {
@@ -542,7 +562,7 @@ void SprayStep(bool host, uint64_t t) {
             process, R::FindObjectsByClass(L"prop_sponge_p_C").size(), static_cast<unsigned long long>(j.asked),
             static_cast<unsigned long long>(j.granted), static_cast<unsigned long long>(j.toolGrants),
             static_cast<unsigned long long>(j.refusedNotool), static_cast<unsigned long long>(j.refusedReach));
-    if (host && t >= 118000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 118000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=rake: a rake's swing over fallen leaves. Every peer, 35 s: two fallen-leaves decals laid on the floor
@@ -551,8 +571,7 @@ void SprayStep(bool host, uint64_t t) {
 // 72 s the same on the leaf nearest that one, 76 s and 82 s its RMB. Every peer, each 2 s (`[RAKE]`): whether each leaf still
 // stands, the leaf clumps within 1 m of it and the grime judge's held destroys.
 bool RakeMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "rake";
-    return v;
+    return ArmIs("rake");
 }
 
 void* RakeLeafNear(const ue_wrap::FVector& at, float within, const ue_wrap::FVector* not_at) {
@@ -665,7 +684,7 @@ void RakeStep(bool host, uint64_t t) {
             host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), stands[0], clumps[0], stands[1], clumps[1],
             static_cast<unsigned long long>(j.held), static_cast<unsigned long long>(j.asked),
             static_cast<unsigned long long>(j.granted), static_cast<unsigned long long>(j.refusedNotool));
-    if (host && t >= 100000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 100000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=feed: a player feeding the hunting Ariral (npc_arirFollower_C). The follower's loop takes the
@@ -674,8 +693,7 @@ void RakeStep(bool host, uint64_t t) {
 // nearest one's distance to this player, its `fed`, `eat`, `eat_s` and `slapped`, the montage its `throwhands` plays,
 // this player's hand and the reputation; the host also each puppet's holding_actor.
 bool FeedMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "feed";
-    return v;
+    return ArmIs("feed");
 }
 
 void* FeedObj(void* o, const wchar_t* n) {

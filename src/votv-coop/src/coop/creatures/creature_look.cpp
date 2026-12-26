@@ -1,0 +1,209 @@
+// coop/creatures/creature_look.cpp -- see creature_look.h.
+
+#include "creature_look.h"
+
+#include "coop/dev/show_red.h"          // [dev] the drill's red arm
+#include "coop/element/mirror_defer.h"  // the host's words about a copy
+#include "coop/player/players_registry.h"
+#include "coop/player/remote_player.h"
+
+#include "ue_wrap/core/component_calls.h"
+#include "ue_wrap/core/field_io.h"
+#include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/reflection_props.h"
+#include "ue_wrap/engine/engine_anim.h"
+#include "ue_wrap/engine/engine_component.h"  // SetSkeletalMesh
+#include "ue_wrap/engine/engine_timeline.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace coop::creature_look {
+namespace {
+
+namespace B = coop::npc_mirror_brain;
+namespace R = ue_wrap::reflection;
+namespace T = coop::creature_show_table;
+namespace TL = ue_wrap::engine_timeline;
+
+// Where a look's property sits, once per class and look.
+struct LookAt {
+    void* cls;
+    const B::Look* look;
+    int32_t offset;
+    uint8_t mask;  // of a bool; 0 for another kind
+};
+std::vector<LookAt> g_lookAt;
+
+// The object that holds the look's property: the creature, its mesh component, or that mesh's animation instance.
+void* HolderOf(void* creature, const B::Look& look) {
+    if (look.where == B::Look::Where::Actor) return creature;
+    void* const mesh = ue_wrap::anim::CharacterMesh(creature);
+    return look.where == B::Look::Where::Mesh ? mesh : ue_wrap::anim::RunningAnimInstance(mesh);
+}
+
+// Whether the look is one of the actor's own flags, which every actor has and the copy's join hide holds too.
+bool ActorFlag(const B::Look& look) {
+    return look.kind == B::Look::Kind::ActorHidden || look.kind == B::Look::Kind::ActorSolid;
+}
+
+// The look's property on `target`'s class; null when the class does not have it.
+const LookAt* PlaceOf(void* target, const B::Look& look) {
+    void* const cls = R::ClassOf(target);
+    if (!cls) return nullptr;
+    for (const LookAt& at : g_lookAt)
+        if (at.cls == cls && at.look == &look) return at.offset < 0 ? nullptr : &at;
+    LookAt at{cls, &look, -1, 0};
+    if (look.kind == B::Look::Kind::Int || look.kind == B::Look::Kind::Float || look.kind == B::Look::Kind::Asset ||
+        look.kind == B::Look::Kind::Timeline || look.kind == B::Look::Kind::Player) {
+        at.offset = R::FindPropertyOffset(cls, look.property);
+    } else {
+        const wchar_t* const name = look.kind == B::Look::Kind::ActorHidden  ? L"bHidden"
+                                    : look.kind == B::Look::Kind::ActorSolid ? L"bActorEnableCollision"
+                                                                             : look.property;
+        if (!R::FindBoolProperty(cls, name, at.offset, at.mask)) at.offset = -1;
+    }
+    g_lookAt.push_back(at);
+    return at.offset < 0 ? nullptr : &g_lookAt.back();
+}
+
+void* ObjectAt(void* target, int32_t offset) {
+    return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(target) + offset);
+}
+
+// The asset `value` put on the copy: nothing when it is there already. A mesh is worn through the engine, and the
+// family's presentation is set up again for it, as a BeginPlay would not be: nothing it starts is started again.
+bool WriteAsset(void* mirror, const B::Family& family, const B::Look& look, void* asset) {
+    void* const target = HolderOf(mirror, look);
+    const LookAt* const at = target && asset ? PlaceOf(target, look) : nullptr;
+    if (!at) return false;
+    if (ObjectAt(target, at->offset) == asset) return true;
+    if (look.where != B::Look::Where::Mesh)
+        return ue_wrap::field_io::WriteObjectProperty(target, look.property, asset);
+    if (!ue_wrap::engine::SetSkeletalMesh(target, asset)) return false;
+    return B::Present(family, mirror, /*adopted=*/true);
+}
+
+// The slot of the player whose body `body` is here, -1 for no body and for one that is no player's.
+int32_t SlotOf(void* body) {
+    auto& players = coop::players::Registry::Get();
+    if (!body) return -1;
+    if (players.IsLocal(body)) return players.LocalPeerId();
+    return players.IsPuppet(body) ? players.PeerIdOfActor(body) : -1;
+}
+
+// The body of the player of `slot` here; null for -1 and for one with no body yet.
+void* BodyOf(int32_t slot) {
+    auto& players = coop::players::Registry::Get();
+    if (slot < 0) return nullptr;
+    if (slot == players.LocalPeerId()) return players.Local();
+    coop::RemotePlayer* const puppet = players.Puppet(static_cast<uint8_t>(slot));
+    return puppet && puppet->valid() ? puppet->actor() : nullptr;
+}
+
+// The timeline a Timeline look names on `creature`; null when the class has no such member.
+void* TimelineOf(void* creature, const B::Look& look) {
+    void* const target = HolderOf(creature, look);
+    const LookAt* const at = target ? PlaceOf(target, look) : nullptr;
+    return at ? ObjectAt(target, at->offset) : nullptr;
+}
+
+// The copy's timeline set to the host's: one already running goes on by itself, so a look told again restarts nothing;
+// a resting one is started and moved to the host's place, its update moving what it moves in this very call. The host's
+// at rest ends one still running here, and one that never ran is not touched.
+bool WriteTimeline(void* mirror, const B::Look& look, int32_t value) {
+    void* const timeline = TimelineOf(mirror, look);
+    TL::State state;
+    if (!TL::Read(timeline, state)) return false;
+    if (value >= 0) {
+        if (state.playing) return true;
+        const int32_t from = coop::dev::show_red::ClimbsFromZero() ? 0 : value;  // [dev] red climbzero
+        return TL::PlayFromStart(timeline) &&
+               TL::SetPlaybackPosition(timeline, static_cast<float>(from) / 1000.f, /*events=*/false, /*update=*/true);
+    }
+    if (!state.playing) return true;
+    float seconds = 0.f;
+    return TL::Length(timeline, seconds) && TL::SetPlaybackPosition(timeline, seconds, false, true) &&
+           TL::Stop(timeline);
+}
+
+}  // namespace
+
+bool Read(void* creature, const B::Look& look, const T::Lists* lists, int32_t& out) {
+    void* const target = ActorFlag(look) ? creature : HolderOf(creature, look);
+    const LookAt* const at = target ? PlaceOf(target, look) : nullptr;
+    if (!at) return false;
+    const uint8_t* const value = static_cast<uint8_t*>(target) + at->offset;
+    if (look.kind == B::Look::Kind::Int) {
+        std::memcpy(&out, value, sizeof(out));
+    } else if (look.kind == B::Look::Kind::Float) {
+        float number = 0.f;
+        std::memcpy(&number, value, sizeof(number));
+        if (!std::isfinite(number)) return false;
+        // Held inside the row's range and not refused: a hit can take an armour below zero, and that says it is gone.
+        out = static_cast<int32_t>(
+            std::clamp(std::ceil(number), static_cast<float>(look.min), static_cast<float>(look.max)));
+    } else if (look.kind == B::Look::Kind::Asset) {
+        const int index = lists ? T::AssetIndex(*lists, ObjectAt(target, at->offset)) : -1;
+        if (index < 0 || lists->assets[index].kind != look.asset) return false;
+        out = index;
+    } else if (look.kind == B::Look::Kind::Player) {
+        out = SlotOf(ObjectAt(target, at->offset));
+    } else if (look.kind == B::Look::Kind::Timeline) {
+        TL::State state;
+        if (!TL::Read(ObjectAt(target, at->offset), state) || !std::isfinite(state.position)) return false;
+        out = state.playing
+                  ? std::clamp(static_cast<int32_t>(std::lround(state.position * 1000.f)), 0, look.max)
+                  : -1;
+    } else {
+        out = (*value & at->mask) != 0 ? 1 : 0;
+    }
+    return true;
+}
+
+bool Write(void* mirror, uint32_t eid, const B::Family& family, const B::Look& look, int32_t value, void* asset) {
+    if (look.kind == B::Look::Kind::ActorHidden) {
+        coop::mirror_defer::SetHostHidden(eid, mirror, value != 0);
+    } else if (look.kind == B::Look::Kind::ActorSolid) {
+        coop::mirror_defer::SetHostSolid(eid, mirror, value != 0);
+    } else if (look.kind == B::Look::Kind::Asset) {
+        if (!WriteAsset(mirror, family, look, asset)) return false;
+    } else if (look.kind == B::Look::Kind::Timeline) {
+        if (!WriteTimeline(mirror, look, value)) return false;
+    } else {
+        void* const target = HolderOf(mirror, look);
+        namespace F = ue_wrap::field_io;
+        const bool written =
+            target && (look.kind == B::Look::Kind::Bool    ? F::WriteBoolProperty(target, look.property, value != 0)
+                       : look.kind == B::Look::Kind::Float ? F::WriteFloatProperty(target, look.property,
+                                                                                   static_cast<float>(value))
+                       : look.kind == B::Look::Kind::Player
+                           ? F::WriteObjectProperty(target, look.property, BodyOf(value))
+                                                           : F::WriteIntProperty(target, look.property, value));
+        if (!written) return false;
+    }
+    return !look.after || ue_wrap::component_calls::CallParamlessNamed(mirror, look.after);
+}
+
+bool Same(B::Look::Kind kind, int32_t a, int32_t b) {
+    return kind == B::Look::Kind::Timeline ? (a < 0) == (b < 0) : a == b;
+}
+
+int32_t AgedPlace(int32_t value, uint64_t waitedMs, int32_t lengthMs) {
+    if (value < 0) return -1;
+    const uint64_t at = static_cast<uint64_t>(value) + waitedMs;
+    if (lengthMs > 0 && at >= static_cast<uint64_t>(lengthMs)) return -1;
+    return static_cast<int32_t>(std::min<uint64_t>(at, B::kTimelineMaxMs));
+}
+
+int32_t LengthMs(void* creature, const B::Look& look) {
+    float seconds = 0.f;
+    if (!TL::Length(TimelineOf(creature, look), seconds) || !std::isfinite(seconds) || !(seconds > 0.f)) return 0;
+    return static_cast<int32_t>(std::min(std::lround(seconds * 1000.f), static_cast<long>(B::kTimelineMaxMs)));
+}
+
+void Forget() { g_lookAt.clear(); }
+
+}  // namespace coop::creature_look

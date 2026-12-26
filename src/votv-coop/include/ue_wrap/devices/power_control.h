@@ -16,9 +16,9 @@
 
 namespace ue_wrap::power_control {
 
-// Resolve powerControl_C's five breakers, disabled, waterlogged and the apply verb, all by name; a miss on a loaded
-// class refuses the wrapper for the process (no write at a stale offset). Idempotent; a class not loaded yet is
-// asked again a second later. Game thread.
+// powerControl_C's five breakers, disabled, waterlogged and the apply verb, all by name, resolved by class_ready when
+// the panel and gamemode classes load (and again when they load again); a miss on a loaded class refuses the wrapper
+// for that listing (no write at a stale offset). Game thread.
 bool EnsureResolved();
 
 // True iff `obj`'s class is powerControl_C or a subclass. False if not yet resolved.
@@ -29,6 +29,10 @@ void* Panel();
 
 // The five breakers as the mask above. False on null or unresolved; `mask` untouched then.
 bool ReadPress(void* p, uint8_t& mask);
+
+// The mask bit of the breaker a widget of the computer's breaker page (ui_breakerComp_C) works, by its `index`; -1 when
+// that does not read. Game thread.
+int PageBreakerBit(void* breakerWidget);
 
 // Write the five breakers from the mask, raw: nothing repaints or powers until ButtonsVisibility. Game thread.
 bool WritePress(void* p, uint8_t mask);

@@ -30,7 +30,9 @@ namespace R  = ue_wrap::reflection;
 
 namespace {
 
-constexpr int kMidAfterSamples = 100;   // a later checkpoint, ten seconds of samples on
+// A later checkpoint every this many samples (about ten seconds) until the job ends: each is a line the client judges, so a print
+// of minutes is a run of drill lines and never a silence the rig's stall watch would take for a hung drill.
+constexpr int kLaterEverySamples = 100;
 
 enum class HS {
     Start, WaitPrinter,
@@ -43,8 +45,8 @@ bool g_firstLifeDone = false;   // the join arm: the first life's job was said a
 bool g_spawned = false;         // this host spawned the printer: its element is awaited
 bool g_nodeTouched = false;     // a client-print arm cleared or withheld the node: it is put back
 uint32_t g_printerEid = 0;
-uint16_t g_job = 0, g_firstSeq = 0, g_joinSeq = 0;
-bool g_midSaid = false;
+uint16_t g_job = 0, g_joinSeq = 0;
+uint16_t g_lastSaidSeq = 0;      // the sample number the host said last: the next later checkpoint counts from it
 char g_noJobWhy[320] = {};      // the INVALID text of a press that started no job: what the printer held after the press
 
 void HGo(HS s) {
@@ -54,23 +56,27 @@ void HGo(HS s) {
 
 std::string PlayerNo() { return "#" + std::to_string(coop::roster_ledger::Get(1).playerNo); }
 
+}  // namespace
+
 bool HostMayStart(coop::net::Session& s) {
     return s.IsSlotWorldReady(1) && coop::prop_snapshot::IsBracketClosed(1) && !coop::join_window_baseline::IsLateWindowOpen(1);
 }
 
-// A printer two metres before the host's player, when its world holds none (a printer is the base's, and a fresh game's may
-// have none placed).
-void SpawnPrinter() {
+// A drill's own printer (a printer is the base's, and a fresh game's may have none placed).
+void* SpawnPrinter(float asideCm) {
     void* const me = coop::players::Registry::Get().Local();
     void* const cls = OI::ClassByName(L"3dPrinterAnim_C");
     ue_wrap::FVector at{};
-    if (!cls || !me || !E::TryGetActorLocation(me, at)) return;
+    if (!cls || !me || !E::TryGetActorLocation(me, at)) return nullptr;
     const ue_wrap::FVector fwd = E::GetActorForwardVector(me);
-    const ue_wrap::FVector to{at.X + fwd.X * 200.f, at.Y + fwd.Y * 200.f, at.Z - 60.f};
+    const ue_wrap::FVector to{at.X + fwd.X * 200.f - fwd.Y * asideCm, at.Y + fwd.Y * 200.f + fwd.X * asideCm, at.Z - 60.f};
     void* const a = E::BeginDeferredSpawn(cls, to, {});
     const bool ran = a && E::FinishDeferredSpawn(a, to, {});
-    Fact("no printer in this world: spawned one two metres ahead (ran %d)", ran ? 1 : 0);
+    Fact("spawned a printer two metres ahead and %.0f cm aside (ran %d)", asideCm, ran ? 1 : 0);
+    return ran ? a : nullptr;
 }
+
+namespace {
 
 // A component's BoxExtent, read off the printer's own component property (the game's `displayBox` writes box_s; box_b is the
 // printer's volume). False when the property or its component is absent.
@@ -199,7 +205,7 @@ void HostWaitFirst() {
         Late("the printer's job never took a sample");
         return;
     }
-    g_firstSeq = v.seq;
+    g_lastSaidSeq = v.seq;
     Sample(v, "sample");
     HGo(HS::WaitEnd);
 }
@@ -217,8 +223,8 @@ void HostWaitEnd() {
         return;
     }
     PS::HostJobView v;
-    if (!g_midSaid && PS::HostJob(v) && v.job == g_job && static_cast<int16_t>(v.seq - g_firstSeq) >= kMidAfterSamples) {
-        g_midSaid = true;
+    if (PS::HostJob(v) && v.job == g_job && static_cast<int16_t>(v.seq - g_lastSaidSeq) >= kLaterEverySamples) {
+        g_lastSaidSeq = v.seq;
         Sample(v, "sample");
     }
     Late("the printer's job never ended", kPrintBoundMs);
@@ -313,8 +319,8 @@ void ResetHost() {
     g_h = HS::Start;
     g_spawned = false;
     g_printerEid = 0;
-    g_job = g_firstSeq = g_joinSeq = 0;
-    g_midSaid = false;
+    g_job = g_joinSeq = 0;
+    g_lastSaidSeq = 0;
     g_noJobWhy[0] = 0;
 }
 

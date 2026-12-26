@@ -4,8 +4,11 @@
 // or runs an autonomous derisk. The session lifecycle lives in harness/session_runtime.cpp.
 
 #include "harness/harness.h"
+#include "harness/hint_feed_wiring.h"
+#include "harness/language_wiring.h"
 #include "harness/browser_click_arm.h"
 
+#include "harness/play_tick.h"
 #include "harness/pump.h"
 #include "harness/session_runtime.h"
 #include "harness/world_boot.h"
@@ -16,20 +19,38 @@
 #include "coop/config/config.h"
 #include "harness/harness_diag.h"
 #include "harness/screenshot.h"
-#include "harness/mod_environment.h"
-#include "coop/dev/freecam.h"
+#include "coop/dev/drill_cursor.h"
+#include "coop/dev/join_code_handoff.h"  // [dev] the env client's join by the host's code
+#include "coop/dev/join_minimized_drill.h"  // [dev] minimizes the window at boot, before its first frame
+#include "coop/dev/chat_drill.h"  // [dev] OnBoot: the readers of presented frames ask for them at boot
+#include "coop/dev/show_census.h"  // [dev] OnBoot: its frame timing
+#include "coop/dev/rows_drill.h"
+#include "coop/dev/show_drill.h"   // [dev] OnBoot: the same
+#include "coop/dev/backup_skin_drill.h"  // [dev] stages its pick before the skin is read
+#include "coop/dev/input_focus_probe.h"
+#include "coop/dev/join_abort_drill.h"
+#include "coop/dev/join_cover_drill.h"
+#include "coop/dev/nameplate_probe.h"
+#include "coop/dev/perf_probe.h"
+#include "coop/dev/ragdoll_body_drill.h"
+#include "coop/dev/object_index_probe.h"
+#include "coop/dev/class_index_parity.h"
+#include "coop/dev/tick_probe.h"
+#include "coop/dev/worldless_frames.h"
+#include "coop/dev/language_probe.h"  // [dev] what language the game runs in
 #include "coop/dev/log_drill.h"  // [dev] the two-process log drill
+#include "coop/mod_environment/mod_environment.h"  // Run: the census of the other mods, at boot
+#include "coop/mod_environment/mods_notice.h"  // Install: the other mods beside ours, told once per set
 #include "coop/input/game_window_proc.h"
 #include "coop/input/input_owner.h"
 #include "coop/props/constraint_ties.h"  // Install, posted at boot
 #include "coop/props/prop_key_index.h"  // Install, posted at boot
-#include "coop/dev/object_overlay.h"
-#include "coop/dev/ragdoll_bone_overlay.h"
 #include "coop/save/join_window_baseline.h"
 #include "coop/save/save_transfer.h"
+#include "coop/custom_picture/custom_picture.h"
+#include "coop/printer_model/printer_model.h"
 #include "coop/object_content/content.h"  // the object-content lane
 #include "coop/save/save_transfer_selftest.h"
-#include "coop/dev/spawn_menu_unlock.h"
 #include "coop/dev/pile_orphan_drill.h"  // the orphan drill's signal clock, started at boot
 #include "coop/dev/building_join_drill.h"  // the building join drill's signal clock, started at boot
 #include "coop/dev/wa_keep_drill.h"  // the keep drill's signal clock, started at boot
@@ -41,34 +62,66 @@
 #include "coop/session/teleport_client.h"
 #include "coop/player/players_registry.h"
 #include "coop/config/config.h"
+#include "coop/build_trust/build_trust.h"   // PublishClaim
 #include "coop/config/config_review.h"      // RunBootSweep, the settings check
 #include "coop/mod_data/legacy_note.h"      // the old-place notices, the empty-folder warning
 #include "coop/net/master_slots.h"         // the master list and the chosen slot
 #include "coop/net/peer_identity.h"        // the durable Ed25519 identity
+#include "coop/player/player_profile_store.h"  // RunSetSelftest: the stored inventories
+#include "coop/net/announce_facts.h"       // the facts the host tells the master, wired at boot
 #include "coop/net/player_limit.h"         // the host's player-limit row, mirrored for the net thread
 #include "coop/player/local_body.h"         // SetInitialSkin
 #include "coop/text/utf8_codec.h"
 #include "coop/session/session_manager.h"
 #include "coop/player/nameplate.h"
 #include "coop/player/nick_color.h"
-#include "coop/comms/peer_action_feed.h"
+#include "coop/permissions/rights_told.h"
+#include "coop/player/plate_right.h"
+#include "coop/cheats/world_cheats.h"  // Install: whether cheats are on, followed from boot
+#include "coop/comms/ping.h"
+#include "coop/content_fetch/content_fetch.h"
 #include "coop/content_policy/policy.h"
+#include "coop/content_store/content_store.h"
 #include "coop/player/roster.h"
 #include "coop/voice/voice_chat.h"
 #include "coop/net/session.h"
+#include "coop/net/sha256.h"      // the hash handed to the store of kept files
 #include "coop/player/puppet_drive.h"
 #include "coop/player/remote_player.h"
+#include "coop/session/host_code.h"  // Install: the host's join code state follows the announcer's list
+#include "coop/dev/host_code_drill.h"  // [dev] the host code drill
+#include "coop/dev/host_tools_drill.h"  // [dev] the Tools window drill
+#include "coop/dev/mods_drill.h"  // [dev] the other-mods drill
+#include "coop/dev/object_labels_drill.h"  // [dev] the object labels drill
+#include "coop/dev/mute_drill.h"  // [dev] the mute drill
+#include "coop/dev/radio_rule_drill.h"  // [dev] the radio rule drill
+#include "coop/language/language_choice.h"  // Start: the language chosen at boot and followed after
+#include "coop/session/host_intent.h"
+#include "coop/session/host_start.h"   // DerivedName, HostFromEnv
 #include "coop/session/server_settings_sync.h"
 #include "coop/session/shutdown.h"
 #include "l10n/l10n.h"
-#include "ui/dev_menu.h"
-#include "ui/imgui_overlay.h"
-#include "ui/console.h"
-#include "ui/server_browser.h"
+#include "l10n/sink_log.h"
+#include "coop/dev/dev_gate.h"
+#include "ui/window_filter.h"
+#include "ui/chat/chat_bar.h"
+#include "coop/session/session_ended.h"
+#include "ui/mod_settings/mod_settings.h"
+#include "ui/identity_notice.h"
 #include "ui/multiplayer_menu.h"
+#include "ui/event_binds.h"
+#include "ui/mod_keys.h"
+#include "ui/screenshot_key.h"
+#include "ui/pause_players/pause_players.h"
+#include "ui/native_surface.h"
+#include "ui/content_offer_dialog.h"
+#include "ui/bug_report_window.h"
+#include "ui/end_reason_dialog.h"
+#include "ui/game_build_dialog.h"
+#include "ui/settings_check_dialog.h"
 #include "ui/net_stats_panel.h"
-#include "ui/fonts.h"
-#include "ui/scale.h"
+#include "ui/host_tools/host_tools_window.h"
+#include "ui/host_tools/spawn_menu_tools.h"
 #include "coop/dev/menu_proceed.h"
 #include "coop/dev/save_probe.h"
 #include "coop/dev/native_ui_probe.h"
@@ -76,6 +129,7 @@
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/engine/save_browser.h"
+#include "ue_wrap/engine/save_level.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/paths.h"  // ModDataDir, named at boot
 #include "ue_wrap/actors/prop.h"
@@ -143,7 +197,7 @@ DWORD WINAPI TimelineThread(LPVOID param) {
     coop::legacy_note::WarnIfNoDataFolder();
     coop::legacy_note::Once(coop::legacy_note::LegacyFile::Ini, L"multivoid.ini");
     coop::legacy_note::Once(coop::legacy_note::LegacyFile::IniExample, L"multivoid.ini.example");
-    // multivoid.ini.example regenerates in the mod's folder, every key with its description, default and
+    // multivoid.ini.example regenerates beside multivoid.ini, every key with its description, default and
     // env twin; deterministic, compare-first, fail-soft, and never read back.
     cfg::GenerateExampleCatalog();
     // Stored values a shipped bug wrote are retired (config.h): exact-match, one-shot, and before
@@ -168,6 +222,9 @@ DWORD WINAPI TimelineThread(LPVOID param) {
     // The binding that decides whether a key file is this machine's, checked on pinned vectors before
     // the key is read (coop/net/peer_identity.h): pure, microseconds, impossible to switch off.
     coop::net::peer_identity::RunBindingSelftest();
+    // The store of downloaded files, on a store of its own in a scratch folder.
+    coop::content_store::RunSelftest(&coop::net::Sha256);
+    coop::player_profile_store::RunSetSelftest();  // a set meeting a save name again, on scratch folders
     // Which data layout these bytes keep and where the mod's data folder is: the line a rig run reads
     // to know the bytes it is measuring (dl2: everything the mod keeps for itself is in the mod folder;
     // beside the exe stay the logs, the reports and what a player authors).
@@ -180,18 +237,27 @@ DWORD WINAPI TimelineThread(LPVOID param) {
     if (!coop::net::peer_identity::Load()) {
         UE_LOGE("harness: no durable identity could be established -- coop sessions "
                 "will refuse to start (see the peer_identity log line above)");
+    } else if (const auto key = coop::net::peer_identity::LocalKeyHealth();
+               key.trouble != coop::net::peer_identity::KeyTrouble::None) {
+        ui::identity_notice::Tell(key.trouble == coop::net::peer_identity::KeyTrouble::Unsaved, key.where);
     }
     // The persisted body skin; local_body owns it and the Join reads it from there.
-    coop::local_body::SetInitialSkin(cfg::ReadPlayerSkin());
+    coop::dev::backup_skin_drill::StageAtBoot();  // [dev] writes the drill's pick before it is read
+    const std::string skin = cfg::ReadPlayerSkin();
+    coop::local_body::SetInitialSkin(skin, cfg::ReadBackupSkin(skin));
     // The boot file-versus-schema sweep, after the mints above so the post-mint file is what is
-    // reviewed; it arms the settings-check panel at the main menu and never rewrites.
+    // reviewed; it never rewrites. The Settings file dialog then says the findings at the main menu.
     coop::config_review::RunBootSweep();
+    ui::settings_check_dialog::Arm();
+    // What this process says about its build, made now that the settings are readable and before anything hosts,
+    // joins or lists.
+    coop::build_trust::PublishClaim();
 
-    // The census of the other mods in this process, logged and never raised to the player:
-    // file-system reads, posted so a slow disk cannot stall the boot thread. Above the scenario
-    // branch, since every scenario reaches this line; inside the autotest branch it never ran for a
-    // real player, and its own verification could not see that.
-    Post([] { harness::mod_environment::Run(); });
+    // The census of the other mods in this process: file-system reads, posted so a slow disk cannot
+    // stall the boot thread. Above the scenario branch, since every scenario reaches this line;
+    // inside the autotest branch it never ran for a real player, and its own verification could not
+    // see that.
+    Post([] { coop::mod_environment::Run(); });
 
     // The lobby heartbeat's sources (the player count, the players' links), here for the same reason:
     // the scenarios that announce a lobby do not agree on where, and an install in any one of them is
@@ -238,10 +304,8 @@ DWORD WINAPI TimelineThread(LPVOID param) {
     if (wantGameplay && !storyBoot) {
         ::Sleep(4000);
         Post([] {
-            UE_LOGI("harness: skip-to-gameplay (open %ls)", P::name::GameplayLevel);
-            std::wstring cmd = L"open ";
-            cmd += P::name::GameplayLevel;
-            ue_wrap::engine::ExecuteConsoleCommand(cmd.c_str());
+            UE_LOGI("harness: skip-to-gameplay (loadLevel %ls)", P::name::GameplayLevel);
+            ue_wrap::save_level::OpenLevelAsTheGameDoes(P::name::GameplayLevel);
         });
         ::Sleep(25000);  // the level load and BeginPlay
         Post([] { Report("post-load"); });
@@ -366,27 +430,29 @@ DWORD WINAPI TimelineThread(LPVOID param) {
                 ::Sleep(100);
             }
             };  // runAutotestTeleport
-            // A client never teleports to a fixed checkpoint: net_pump places it itself at its
-            // first body of the session (TakeJoinPlacement: the profile's pose, the start point,
+            // A client never teleports to a fixed checkpoint: coop/session/join_placement places its
+            // first body of the session (the profile's pose, the start point,
             // or the host's position under join_at_host).
             if (!saveTransferClient) {
                 runAutotestTeleport();
-                session_runtime::StartCoopSession(netCfg);
-                if (netCfg.role == coop::net::Role::Host) {
-                    // The env host is a real master-announced game, hidden from the public list
-                    // (the heartbeat live, joiners direct-connect by address, the test lobby never
-                    // in the browser); best effort.
-                    std::string w = cfg::ResolveString(coop::config_registry::rows::save);
-                    coop::session_manager::AnnounceEnvHostHidden(
-                        coop::session_manager::Nickname() + "'s game", w);
-                }
+                // The env host is a real master-announced game, hidden from the public list (the
+                // heartbeat live, the test lobby never in the browser), started the menu host's way:
+                // announce, then start from the answer. The start is queued, and RunPlayLoop below
+                // drains it on its first pass.
+                const std::string w = cfg::ResolveString(coop::config_registry::rows::save);
+                coop::host_start::HostFromEnv(
+                    coop::host_start::DerivedName(), w, netCfg);
             } else {
                 // The env client goes through the same session_manager door as the browser: the
                 // connect raises the join cover and queues the start, and RunPlayLoop (entered with
                 // not booted into gameplay) drains it through the one menu-mode join branch. It dials
                 // the way its topology says: unconditionally direct, a P2P client silently
-                // connected over IP, and the P2P smoke proved only the host half.
-                if (netCfg.topology == coop::net::Topology::P2P) {
+                // connected over IP, and the P2P smoke proved only the host half. A client given a
+                // hand-off file joins by the host's game code instead, through the same door the
+                // Join by code window uses.
+                if (coop::dev::join_code_handoff::DialFromFile()) {
+                    // The code door answers for itself, with its verdict.
+                } else if (netCfg.topology == coop::net::Topology::P2P) {
                     if (!coop::session_manager::ConnectP2PDirect(netCfg.hostIdentity,
                                                                  netCfg)) {
                         UE_LOGW("harness: env P2P connect to '%s' rejected",
@@ -480,12 +546,10 @@ DWORD WINAPI TimelineThread(LPVOID param) {
         UE_LOGI("harness: ==== AUTONOMOUS NEWGAME TIMELINE DONE ====");
     } else if (scenario == "menu") {
         // The native launch (no test env, so the scenario defaults to menu): VOTV's own main menu,
-        // where the MULTIPLAYER button drives coop, and no auto-load into gameplay (a test-only
+        // where the Join a game button drives coop, and no auto-load into gameplay (a test-only
         // behaviour). RunPlayLoop drains browser-initiated sessions and keeps the shutdown hooks
-        // live at the menu; the coop observers install when a session starts, and the world-scoped
-        // ones the moment this launch reaches a gameplay world, which is the whole point of the
-        // parameter being a boot fact and nothing else.
-        UE_LOGI("harness: ==== MENU mode (native launch) -- MULTIPLAYER button drives coop ====");
+        // live at the menu; the coop observers install when a session starts.
+        UE_LOGI("harness: ==== MENU mode (native launch) -- Join a game button drives coop ====");
         ue_wrap::log::Flush();  // the boot sequence lands on disk
         // [dev] menu_autoload=1, TEST ONLY: the save load a player reaches through the menu's own
         // Load button, issued on a worker so the play loop below is ALREADY ticking when the world
@@ -498,6 +562,7 @@ DWORD WINAPI TimelineThread(LPVOID param) {
             if (HANDLE t = ::CreateThread(nullptr, 0, MenuAutoloadThread, nullptr, 0, nullptr))
                 ::CloseHandle(t);
         }
+        harness::autotest::SpawnMenuDrills();
         session_runtime::RunPlayLoop(/*bootedIntoGameplay=*/false);
     } else {
         UE_LOGI("harness: scenario '%s' -- no automatic actions", scenario.c_str());
@@ -509,28 +574,24 @@ DWORD WINAPI TimelineThread(LPVOID param) {
 
 void Start() {
 
-    // F12 takes a toast-free screenshot into coop-screenshots/; always on, for hands-on testing.
-    screenshot::StartHotkeyWatcher();
-
     // Who owns a typed key. Only the input-mode seam installs here, and it installs HERE rather
-    // than on the module's own first tick because that tick rides the overlay's present, which
-    // begins after the game has already entered a world and spoken the verb this seam listens
-    // for; a host that missed it scanned every UObject once a second for the whole session.
+    // than on the module's own first tick because that tick begins after the game has already
+    // entered a world and spoken the verb this seam listens for; a host that missed it scanned
+    // every UObject once a second for the whole session.
     coop::input::input_owner::Init();
 
-    // The dev free camera: HOME toggles it under [dev] freecam=1, and the F1 menu toggles it under
-    // [dev] devkeys; a no-op at boot otherwise.
-    coop::dev::freecam::Init();
+    // The drills' pointer detours (a no-op unless [dev] drill_cursor=1), at boot: a detour goes in with every thread of the
+    // process stopped, which has taken up to 18 s, and inside a session that drops the connection.
+    GT::Post([] { coop::dev::drill_cursor::EnsureInstalled(); });
 
-    // The sandbox prop-spawn menu (Q) in story mode, under [dev] spawn_menu_unlock=1 or the F1
-    // menu; host and local only.
-    coop::dev::spawn_menu_unlock::Init();
+    // The spawn menu on its own key where the game does not open it (the Tools window's switch).
+    ui::host_tools::spawn_menu_tools::Install();
 
     // The pile orphan drill's peer-signal clock, at boot: the host writes its staging signal when the joiner's
     // world is cut, before the joiner has a pawn, and the helper takes only a signal written after its Begin.
     coop::dev::pile_orphan_drill::Init();
-    // The seams drill's five subscribers, on the first game-thread task and before any world loads, so the profile store's first
-    // call in the host's world is counted (a no-op unless seams_drill is set).
+    // The seams drill's five subscribers, on the first game-thread task, after the startup world's tick and before any
+    // save loads, so the profile store's first call in the host's world is counted (a no-op unless seams_drill is set).
     GT::Post([] { coop::dev::seams_drill::Subscribe(); });
 
     // The building join drill's peer-signal clock, at boot, for the same reason: the host leaves its signal when the
@@ -540,41 +601,39 @@ void Start() {
     coop::dev::host_keep_drill::Init();  // the host-keeps drill's signal clock, at boot: the host's word is read by the rejoined client
     coop::dev::building_state_drill::Init();  // the same, and the wire kind's mark op
 
-    // The other dev features (snow, restore vitals, teleport clients, the position and camera
-    // overlay, spawn NPC) are driven from the F1 menu; their SetSession calls ran above.
+    // The other dev features (restore vitals, teleport clients, the position and camera overlay,
+    // spawn NPC) are driven from the host's own screens; their SetSession calls ran above.
 
-    // The ImGui overlay, the F1 menu's host: dev_menu::Init reads the dev switch off the render
-    // thread, and the overlay installs the DXGI present hook. Visible to all players; the dev
-    // categories gate on [dev] devkeys inside the menu.
-    ui::dev_menu::Init();
-    // The object-overlay labels: menu-toggled normally, force-enabled at boot by [dev]
-    // object_overlay=1 so the smoke exercises the draw path.
-    coop::dev::object_overlay::InitFromIni();
-    coop::dev::ragdoll_bone_overlay::InitFromIni();
+    // The developer switch, read once at boot (coop/dev/dev_gate DevKeysOn): the Tools window shows its developer
+    // controls by it.
+    coop::dev_gate::ReadDevKeys();
     // The save transfer's type on the bulk transfer, its boot selftest, and a sweep of stale crash-leftover zcoop_ slots
     // (age-gated, never a running process's).
     coop::save_transfer::Install(&session_runtime::Session());
     coop::save_transfer::RunSelftest();  // before any join arms the client: it drives the sink and resets it
     coop::object_content::Install(&session_runtime::Session());  // the Picture type's sink; its kinds register from their own Install
+    coop::custom_picture::Install();  // the host's custom pictures: their file kind and their content policy
+    coop::printer_model::Install();  // the printer's models: their file kind, and what dead processes left of them
     coop::join_window_baseline::Install(&session_runtime::Session());
     // The SaveGames directory the engine names is asked once, on the game thread, and every other thread (the bulk worker that
     // stages a received save, the session-start backup) reads the kept answer; the sweep is posted behind that ask.
     ue_wrap::game_thread::Post([] {
-        ue_wrap::save_browser::SaveGamesDir();
+        coop::legacy_note::NoteSavesFolder(ue_wrap::save_browser::SaveGamesDir());
         coop::save_transfer::CleanupStaleSlotsAtBoot();
     });
-    // The player-list scoreboard (a second overlay surface, on tilde); the roster reads this
-    // session.
+    // The roster reads this session.
     coop::roster::SetSession(&session_runtime::Session());
-    // And the per-tick pump, for the same reason and in the same place: it is handed the session
-    // rather than reaching back into the lifecycle driver that drives it.
-    pump::SetSession(&session_runtime::Session());
+    // The host intent asks whether a session runs when its world is ready.
+    coop::host_intent::SetSession(&session_runtime::Session());
+    // And the frame's pump, for the same reason and in the same place: it is handed the session and the
+    // play loop's body rather than reaching back into the lifecycle driver.
+    pump::Start(&session_runtime::Session(), &play_tick::Run);
     // The prop key index's watches and object-index listener, on the first game-thread task, so whether they
-    // were taken is known before any session can start (coop::session_manager::SubstrateRefusal reads it);
+    // were taken is known before any session can start (coop::host_state::SubstrateRefusal reads it);
     // the frame tail drives their names on after.
     GT::Post([] { coop::prop_key_index::Install(); });
-    // The constraint ties' two native patches, on before any world loads (a host loads its save before its session
-    // starts, and the saved nails' ties are built by that load); the frame tail drives them on until both are live.
+    // The constraint ties' two native patches, on in the mod's first frame, after the startup world and before any
+    // save loads (a host loads its save before its session starts, and the saved nails' ties are built by that load); the frame tail drives them on until both are live.
     GT::Post([] { coop::constraint_ties::Install(); });
     // A config change's subscribers run on the game thread.
     cfg::SetNotifier([](std::function<void()> task) { GT::Post(std::move(task)); });
@@ -584,45 +643,99 @@ void Start() {
     coop::nick_color::SetInitialLocalFromIniHex(cfg::ResolveString(coop::config_registry::rows::nick_color));
     // The modules that follow a config row subscribe once, here, before any pane draws; the
     // nameplate and nick-colour seeds above have read their rows, the two flag modules load theirs
-    // on first use, the scale and font modules load theirs in the overlay's bring-up, which retries
-    // on a later frame if it fails (LoadUserPrefOnce, ReadRoleFamiliesOnce), the voice module reads
-    // its rows when a session's Install opens the devices, and every later set reaches all of them
-    // through these subscriptions (the player limit reads its row here, before any lobby announces). The host's server-scope sender follows the replicated rows the
-    // same way, and its session handle and stop listener are bound first, because the first
+    // on first use, the voice module reads its rows when a session's Install opens the devices, and
+    // every later set reaches all of them through these subscriptions (the player limit reads its
+    // row here, before any lobby announces). The host's server-scope sender follows the replicated
+    // rows the same way, and its session handle and stop listener are bound first, because the first
     // session start on the TimelineThread reads them.
     coop::nameplate::SubscribeRow();
     coop::nick_color::SubscribeRow();
-    coop::peer_action_feed::SubscribeRow();
     coop::content_policy::Init();  // the servers this client answered for, and the row that decides what it takes of their content
+    coop::content_fetch::Init();   // the files kept of what servers sent: the scan begins
     ui::net_stats_panel::SubscribeRow();
-    ui::scale::SubscribeRow();
-    ui::fonts::SubscribeRows();
-    coop::voice_chat::SubscribeRows();
+    coop::voice_chat::SubscribeRows(session_runtime::Session());
+    coop::ping::SubscribeRows();  // before the window filter, which asks for the ping's key on every press
+    ui::mod_keys::SubscribeRows();  // and for the chat, menu and screenshot keys
+    ui::mod_settings::InstallCheatKeys();  // what says, in the main menu, whether the cheats' keys hold
+    ui::mod_keys::SetBindProbe(&ui::event_binds::SavedBindOnKey);  // a bind on a key takes its press: no sentence names it
     coop::net::player_limit::Init();
+    coop::net::announce_facts::Install();  // the lobby's facts: the roster's events and the rows the host tells the master
+    coop::dev::join_code_handoff::Install();  // [dev] the host's held code to the rig's file, a code join's end to its verdict
+    coop::host_code::Install();  // the host's join code as one state: the page and the notices follow it
+    coop::dev::host_code_drill::Install();  // [dev] k2_drill: subscribes to host_code's lists when the row names an arm
+    coop::dev::mods_drill::Install();  // [dev] mods_drill: subscribes before the notice, which its row reset must precede
+    coop::mods_notice::Install();  // the other mods beside ours, told in the game's hint feed once per set
+    GT::Post([] { harness::hint_feed_wiring::Install(); });   // the hint feed's chat sink, world context and switches: game-thread state, wired before its first line
     coop::server_settings_sync::BindSession(session_runtime::Session());
     coop::server_settings_sync::SubscribeRows();
-    // The interface language, chosen before the overlay's first frame and fixed for the process: the
-    // selftest first, pure, then the catalogue built once from the ui.language row.
+    // The interface language, chosen before the first native screen is built and again at each later pick: the selftest
+    // first, pure, then the choice (coop/language). What this thread reads before an `auto` choice is made is English.
     l10n::RunSelftest(cfg::ResolveFlag(coop::config_registry::rows::l10n_selftest_red));
-    l10n::Init(cfg::ResolveString(coop::config_registry::rows::ui_language).c_str());
-    if (!ui::imgui_overlay::Init()) {
-        UE_LOGW("harness: imgui_overlay::Init failed -- F1 menu unavailable this run");
+    if (cfg::ResolveFlag(coop::config_registry::rows::l10n_bare_zh_red)) l10n::DevKeepBareZh();
+    harness::language_wiring::Install();   // the standing surfaces, told when the language changes
+    coop::language_choice::Start();
+    coop::dev::language_probe::AtBoot();   // [dev] the game's language on the game thread, beside the choice just made
+    if (cfg::ResolveFlag(coop::config_registry::rows::l10n_sink_log)) {
+        GT::Post([] { l10n::sink_log::Enable(); });   // it names the locale in force, so behind the catalogue
+        ue_wrap::engine::SetTextSinkObserver(&l10n::sink_log::ObserveWide);
     }
-    // The in-game console's logger sink, registered now so it captures the mod log from here on;
-    // it auto-shows during a client join.
-    ui::console::Init();
+    ui::screenshot_key::SetShooter(&screenshot::CaptureInBackground);  // the screenshot key's picture is taken here
+    // Before the first subclass of the window: the native screens' keys and the chat key go through this filter.
+    ui::window_filter::Init();
+    // The chat's typing bar holds a session's text, so it closes when the session ends (coop::session_ended).
+    coop::session_ended::surfaces.Add(&ui::chat_bar::Close);
+    if (coop::config::ResolveFlag(::coop::config_registry::rows::voice_nomic_drill))
+        coop::voice_chat::DrillNoMicrophone(true);   // [dev] before the voice devices first start
+    // [dev] Each reader of presented frames that is on asks for them; the first ask hooks the engine's present, so a
+    // run with no reader on has no present hook.
+    coop::dev::perf_probe::OnBoot();
+    coop::dev::worldless_frames::OnBoot();
+    coop::dev::input_focus_probe::OnBoot();
+    coop::dev::join_cover_drill::OnBoot();
+    coop::dev::join_abort_drill::OnBoot();
+    coop::dev::chat_drill::OnBoot();
+    coop::dev::show_census::OnBoot();
+    coop::dev::rows_drill::OnBoot();
+    coop::dev::show_drill::OnBoot();
+    coop::dev::nameplate_probe::OnBoot();
+    coop::dev::ragdoll_body_drill::OnBoot();
+    coop::dev::object_index_probe::OnBoot();  // [dev] the red of the index's share inside a load
+    coop::dev::class_index_parity::OnBoot();  // [dev] the index's answers to the class finders against the walk
+    coop::dev::tick_probe::OnBoot();  // [dev] the world tick's detour goes in here when the row is on
 
-    // The MULTIPLAYER entry point: the native button injected above NEW GAME in VOTV's main menu,
-    // which opens the server browser. ui_menu_C resolves lazily with a bounded retry. On by
-    // default; [coop] multiplayer_menu_off=1 disables it.
+    // The Join entry point: the native button injected above NEW GAME in VOTV's main menu,
+    // Join opens the server browser; hosting is the bar on the game's Start game screen. ui_menu_C resolves lazily with a
+    // bounded retry. [coop] multiplayer_menu_off=1 hides the Join a game line alone.
     coop::multiplayer_menu::Init();
+    // The native surfaces' own release watches, queued for the game thread (the brush selftest runs when the menu is up).
+    ui::native_surface::Init();
+    ui::end_reason_dialog::Init();
+    ui::bug_report_window::Install();   // follows the report's status from before the first one
+    ui::game_build_dialog::Init();
+    ui::settings_check_dialog::Init();   // after the game build popup, which the kit then shows first
+    ui::content_offer_dialog::Init();
+
+    // The Players page of the pause menu: its two pause-menu watches, its session-end surface and its observers. Once, before
+    // any session can exist.
+    ui::pause_players::Install();
+    ui::host_tools::window::Install();   // the Tools window: its watches, before any session
+    coop::dev::host_tools_drill::Install();   // [dev] host_tools_drill: listens for the role lines
+    coop::dev::object_labels_drill::Install();   // [dev] object_labels_drill: listens for the hosting line
+    coop::dev::mute_drill::Install();   // [dev] mute_drill: its rows, and the second life's choice to hide its plate
+    coop::dev::radio_rule_drill::Install();   // [dev] radio_rule_drill: its row, and the marker door
+    // A client the server denies hiding its plate is told: its rights arrive at the menu, before its world.
+    coop::plate_right::Install(&session_runtime::Session());
+    // A guest is told what the host lets it do; its bits arrive at the menu too.
+    coop::permissions::rights_told::Install(&session_runtime::Session());
+    // Whether cheats are on: before any session, and with none, as a lone player's game asks it too.
+    coop::cheats::world_cheats::Install(&ui::mod_keys::CheatMenuKeyName);
 
     // Test only (VOTVCOOP_MENU_PROCEED=1): auto-advance past the content-warning screen so an
     // autonomous run reaches the main menu. Never on by default.
     coop::dev::menu_proceed::Init();
 
     // The VOTVCOOP_SPAWN_TRIGGER file watcher, the autonomous NPC-spawn path (host install and
-    // broadcast, client mirror); hands-on spawning is the F1 menu. A no-op without the env.
+    // broadcast, client mirror); hands-on spawning is the Tools window's Creatures tab. A no-op without the env.
     coop::dev::spawn_npc::Init();
 
     // Test only (VOTVCOOP_TEST_SAVE_ENUM=1): the native save browser (VOTV's loadSlots) verified at
@@ -639,10 +752,11 @@ void Start() {
     // window itself is found and subclassed by coop/input/game_window_proc from the frame tail.
     coop::shutdown::SetSession(&session_runtime::Session());
     // The game window's one subclass, from boot: the window usually exists by now, and a close or a
-    // native text field must not wait for the first play-loop composite (about 1.5 s into the
+    // native text field must not wait for the play loop's first frame (about 1.5 s into the
     // menu scenario). If it is not there yet, the frame tail's Tick finds it. Called once here,
     // before the timeline thread that drives the pump exists, so Tick's state has one writer at a time.
     coop::input::game_window_proc::Tick();
+    coop::dev::join_minimized_drill::OnBoot();  // [dev] the window it minimizes is known here
 
     auto* scenario = new std::string(cfg::ReadScenario());
     if (HANDLE t = ::CreateThread(nullptr, 0, TimelineThread, scenario, 0, nullptr)) {

@@ -39,6 +39,11 @@ namespace GT = ue_wrap::game_thread;
 namespace H  = ue_wrap::hook;
 namespace PR = ue_wrap::prop;
 
+// hook_C::ReceiveTick, the seam the lane cancels a mirror's Blueprint body at. ONE registration covers every Kind: hook_C is the
+// only one of the four classes that declares ReceiveTick, so they share its UFunction, and it must be resolved on hook_C because
+// FindFunction is exact-owner. A cancel and not a tick disable alone: the tick registers inside FinishSpawningActor and a disable
+// can only land after it, and one frame of that body on a mirror writes the VIEWING peer's own movement velocity toward someone
+// else's hook and flips them into a fall; a quiet hook also costs eight component-location dispatches a frame.
 UE_FACT_FN(kRowReceiveTick, "hook_sync", L"hook_C", L"ReceiveTick", Declared);
 
 namespace detail {
@@ -119,10 +124,10 @@ constexpr float kDistEps    = 1.0f;
 uint16_t g_nextSeq = 0;
 bool     g_parkInstalled = false;
 bool     g_parkRefused   = false;   // the interceptor table refused: NO mirrors, for the session
+void*    g_parkedTickFn  = nullptr; // the UFunction the registration was made on: what the unregister names
 uint64_t g_lastDriverMs  = 0;
 bool     g_saidOwnedFull = false;   // one line, not one per driver tick
 coop::players::SlotMask g_saidSlotFull;   // one line per slot
-std::atomic<uint32_t> g_tickOffThread{0};  // tripwire: see OnHookReceiveTickPre
 
 bool Finite3(float a, float b, float c) {
     return std::isfinite(a) && std::isfinite(b) && std::isfinite(c);
@@ -138,23 +143,7 @@ bool InWorld(float a, float b, float c) {
 // other peers' mirrors in the same class at the same time, so the gate is per-ACTOR, never
 // per-role. What one frame of that body does to a viewer is write their own movement velocity
 // toward someone else's hook and kick them into a fall.
-//
-// THE THREAD ARGUMENT, stated rather than assumed. An interceptor fires on the dispatching thread,
-// which is usually the game thread and sometimes a task-graph worker. ReceiveTick is an ACTOR tick,
-// which the engine drives from the game thread's tick groups, so the scan below is single-threaded
-// against the game-thread-only writers in NoteMirrorActor. That is an argument, not a proof, so an
-// off-thread dispatch is COUNTED and reported rather than assumed away -- and the callback answers
-// "do not cancel" there, because the table it would have to read is not safe to read.
 bool OnHookReceiveTickPre(void* self, void* /*params*/) {
-    if (!GT::IsGameThread()) {
-        const uint32_t n = g_tickOffThread.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n == 1 || (n % 1000) == 0) {
-            UE_LOGW("hook_sync: hook_C::ReceiveTick dispatched OFF the game thread (#%u) -- the "
-                    "mirror table cannot be read safely there, so the body was NOT cancelled. If "
-                    "this line exists at all, the park's thread argument is wrong.", n);
-        }
-        return false;
-    }
     for (void* a : MirrorActors())
         if (a == self) return true;   // cancel
     return false;
@@ -426,6 +415,7 @@ void Install(coop::net::Session* session) {
         return;
     }
     g_parkInstalled = true;
+    g_parkedTickFn = tickFn.Fn();
     UE_LOGI("hook_sync: installed -- hook_C::ReceiveTick PRE-interceptor (per-actor mirror gate)");
 }
 
@@ -440,13 +430,11 @@ void Tick() {
     if (!g_parkInstalled && !g_parkRefused) Install(s);
     // Before this lane's own resolve gate: the watch needs the hook class names and the gate's name
     // resolve, not the member table.
-    coop::hook_constraint::Tick();
-    coop::hook_retrieve::Tick();
     if (!H::EnsureResolved()) return;
 
     TickOwner(now);
     PruneMirrors();
-    coop::hook_anchor::TickHost(now);
+    coop::hook_anchor::SweepAssemblies(now);
     if (s->role() == coop::net::Role::Host) detail::TickPropClaims();
 }
 
@@ -553,15 +541,12 @@ void OnDestroyMsg(const coop::net::HookDestroyPayload& p, int senderPeerSlot) {
     if (p.originSlot != 0 && senderPeerSlot == 0) slot = p.originSlot;
     if (slot >= coop::players::kMaxPeers) return;
 
-    const bool anchored = p.anchored != 0;
-    if (anchored && senderPeerSlot != 0) return;  // an anchored hook is the host's to retire
-
-    DropMirror(MakeKey(slot, p.seq, anchored));
+    DropMirror(MakeKey(slot, p.seq, /*anchored=*/false));  // the owner-phase space: an anchored hook ends by HookRetrieve
 
     // And if the hook it names is OURS, the local actor goes with it. This is what makes the
     // host's refusal of a commit mean something: without it the owner keeps a real hook that every
     // other peer has dropped, which is precisely the ghost the refusal is meant to prevent.
-    if (slot == coop::players::Registry::Get().LocalPeerId() && !anchored) {
+    if (slot == coop::players::Registry::Get().LocalPeerId()) {
         if (DropOwnedBySeq(p.seq)) {
             UE_LOGW("hook_sync: the host retired our own hook seq=%u -- the local actor went with "
                     "it, so nobody is left holding a hook the others cannot see", (unsigned)p.seq);
@@ -630,17 +615,14 @@ void OnDisconnect() {
     // takes that address next -- and worse, the installed flag would still be true, so Install
     // could not re-register for the next world while InstallMirror's refusal guard went on passing.
     // The sibling device lanes return their interceptors for exactly this reason.
-    if (gt && g_parkInstalled) {
-        if (void* tickFn = H::ReceiveTickFunction())
-            GT::UnregisterInterceptor(tickFn, &OnHookReceiveTickPre);
-    }
+    if (gt && g_parkInstalled && g_parkedTickFn) GT::UnregisterInterceptor(g_parkedTickFn, &OnHookReceiveTickPre);
+    g_parkedTickFn = nullptr;
     g_parkInstalled = false;
     g_parkRefused   = false;
 
     coop::hook_anchor::OnDisconnect();
     coop::hook_retrieve::OnDisconnect();
     coop::hook_constraint::OnDisconnect();
-    H::ResetCache();
     detail::SetSession(nullptr);
 }
 

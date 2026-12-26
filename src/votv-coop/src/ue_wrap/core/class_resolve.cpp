@@ -2,6 +2,7 @@
 #include "ue_wrap/core/class_resolve.h"
 
 #include "ue_wrap/core/asset_load.h"
+#include "ue_wrap/core/asset_registry.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/game_thread.h"
@@ -10,7 +11,7 @@
 #include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
-#include "ue_wrap/engine/world_identity.h"
+#include "ue_wrap/core/world_provider.h"
 
 #include <windows.h>
 
@@ -26,8 +27,9 @@ namespace ue_wrap::class_resolve {
 namespace {
 
 namespace R  = ue_wrap::reflection;
+namespace AR = ue_wrap::asset_registry;
 namespace OI = ue_wrap::object_index;
-namespace WI = ue_wrap::world_identity;
+namespace WP = ue_wrap::world_provider;
 namespace P  = ue_wrap::profile;
 
 constexpr const wchar_t* kScanRoot = L"/Game";
@@ -83,6 +85,7 @@ struct State {
     std::unordered_map<std::wstring, Asset> assetOf;  // lower-cased asset name -> its Blueprint under kLoadRoot
 };
 State g_s;
+const wchar_t* g_devHold = nullptr;  // [dev] a drill's hold on one class name; null when none
 
 double NowMs() {
     static const double perMs = [] { LARGE_INTEGER f{}; ::QueryPerformanceFrequency(&f); return f.QuadPart / 1000.0; }();
@@ -103,8 +106,8 @@ bool EndsWithC(const std::wstring& n) { return n.size() > 2 && n.compare(n.size(
 // Classes and refusals belong to a world: a level change can unload a Blueprint class. The registry map does not:
 // the cooked registry is the same for the whole process; a scan that failed is tried again in the next world.
 void SyncWorld() {
-    (void)WI::CurrentWorld();
-    const uint32_t gen = WI::Generation();
+    (void)WP::Current();
+    const uint32_t gen = WP::Generation();
     if (gen == g_s.worldGen) return;
     g_s.worldGen = gen;
     g_s.found.clear();
@@ -128,62 +131,13 @@ bool ParseParent(const std::wstring& text, std::wstring& name, bool& native) {
     return true;
 }
 
-// One scan of every asset under /Game, keeping the Blueprints under the load root by asset name, with each one's
-// ParentClass tag (read through AssetRegistryHelpers::GetTagValue). The registry object comes from the helper
-// library's GetAssetRegistry (a TScriptInterface, whose first word is the object); the query is
-// IAssetRegistry::GetAssetsByPath, a UFunction of the interface class.
+// One visit of every asset under /Game, keeping the Blueprints under the load root by asset name, with each one's
+// ParentClass tag (read through AssetRegistryHelpers::GetTagValue).
 bool BuildMap() {
     const double t0 = NowMs();
     void* helpers = R::FindClassDefaultObject(L"AssetRegistryHelpers");
-    void* getRegistry = helpers ? R::FindFunction(R::ClassOf(helpers), L"GetAssetRegistry") : nullptr;
     void* getTag = helpers ? R::FindFunction(R::ClassOf(helpers), L"GetTagValue") : nullptr;
-    void* iface = R::FindClass(L"AssetRegistry");
-    void* query = iface ? R::FindFunction(iface, L"GetAssetsByPath") : nullptr;
-    void* assetData = R::FindObject(L"AssetData", L"ScriptStruct");
-    if (!getRegistry || !query || !assetData) {
-        UE_LOGW("class_resolve: the asset registry is not reachable (helpers=%p GetAssetRegistry=%p "
-                "GetAssetsByPath=%p AssetData=%p) -- no class is loaded on demand",
-                helpers, getRegistry, query, assetData);
-        return false;
-    }
-    void* registry = nullptr;
-    {
-        ParamFrame f(getRegistry);
-        struct ScriptInterface { void* obj; void* iface; };
-        if (f.valid() && Call(helpers, f)) registry = f.Get<ScriptInterface>(L"ReturnValue").obj;
-    }
-    if (!registry || !R::IsLive(registry)) {
-        UE_LOGW("class_resolve: GetAssetRegistry returned no live object -- no class is loaded on demand");
-        return false;
-    }
-    int32_t offPkg = -1, offAsset = -1, offClass = -1;
-    for (const auto& fld : R::EnumerateStructFields(assetData)) {
-        if (fld.name == L"PackageName") offPkg = fld.offset;
-        else if (fld.name == L"AssetName") offAsset = fld.offset;
-        else if (fld.name == L"AssetClass") offClass = fld.offset;
-    }
-    const int32_t stride = R::StructSize(assetData);
-    if (stride <= 0 || offPkg < 0 || offAsset < 0 || offClass < 0) {
-        UE_LOGW("class_resolve: the AssetData layout is not readable (size=%d package@%d name@%d class@%d)", stride,
-                offPkg, offAsset, offClass);
-        return false;
-    }
-
-    ParamFrame f(query);
-    if (!f.valid()) return false;
-    f.Set<R::FName>(L"PackagePath", fname_utils::StringToFName(kScanRoot));
-    f.Set<uint8_t>(L"bRecursive", 1);
-    f.Set<uint8_t>(L"bIncludeOnlyOnDiskAssets", 1);
-    if (!Call(registry, f)) {
-        UE_LOGW("class_resolve: GetAssetsByPath dispatch failed");
-        return false;
-    }
-    struct RawArray { uint8_t* data; int32_t num; int32_t max; };
-    const RawArray arr = f.Get<RawArray>(L"OutAssetData");
-    if (!arr.data || arr.num <= 0) {
-        UE_LOGW("class_resolve: GetAssetsByPath('%ls') returned no assets", kScanRoot);
-        return false;
-    }
+    const int32_t stride = AR::RowSize();
 
     // GetTagValue(AssetData, TagName, out FString) -> bool: the frame is built once and its three parameters found by
     // their shape (the struct, the 8-byte name, the 16-byte out string), so a renamed parameter does not break it.
@@ -196,8 +150,8 @@ bool BuildMap() {
             else if (p.size == 8 && pTag.empty()) pTag = p.name;
         }
     }
-    ParamFrame tagFrame(getTag ? getTag : query);  // a frame is built either way; canTag says whether it is the tag call
-    const bool canTag = getTag && tagFrame.valid() && !pAsset.empty() && !pTag.empty() && !pOut.empty();
+    ParamFrame tagFrame(getTag);  // invalid without GetTagValue
+    const bool canTag = tagFrame.valid() && !pAsset.empty() && !pTag.empty() && !pOut.empty();
     if (canTag) tagFrame.Set<R::FName>(pTag.c_str(), fname_utils::StringToFName(L"ParentClass"));
     const int32_t outOff = canTag ? tagFrame.ParamOffset(pOut.c_str()) : -1;
 
@@ -206,19 +160,14 @@ bool BuildMap() {
     std::unordered_map<int32_t, bool> isBlueprint;
     const size_t rootLen = std::wcslen(kLoadRoot);
     size_t kept = 0, ambiguous = 0, tagged = 0;
-    for (int32_t i = 0; i < arr.num; ++i) {
-        const uint8_t* row = arr.data + static_cast<size_t>(i) * static_cast<size_t>(stride);
-        R::FName cls{};
-        std::memcpy(&cls, row + offClass, sizeof(cls));
-        auto it = isBlueprint.find(cls.ComparisonIndex);
-        if (it == isBlueprint.end()) it = isBlueprint.emplace(cls.ComparisonIndex, R::NameEquals(cls, L"Blueprint")).first;
-        if (!it->second) continue;
-        R::FName pkg{}, asset{};
-        std::memcpy(&pkg, row + offPkg, sizeof(pkg));
-        std::memcpy(&asset, row + offAsset, sizeof(asset));
-        const std::wstring pkgText = R::ToString(pkg);
-        if (pkgText.compare(0, rootLen, kLoadRoot) != 0) continue;
-        const std::wstring name = R::ToString(asset);
+    const int rows = AR::Visit(kScanRoot, true, [&](const AR::Row& row) {
+        auto it = isBlueprint.find(row.cls.ComparisonIndex);
+        if (it == isBlueprint.end())
+            it = isBlueprint.emplace(row.cls.ComparisonIndex, R::NameEquals(row.cls, L"Blueprint")).first;
+        if (!it->second) return;
+        const std::wstring pkgText = R::ToString(row.package);
+        if (pkgText.compare(0, rootLen, kLoadRoot) != 0) return;
+        const std::wstring name = R::ToString(row.asset);
         const std::wstring path = pkgText + L"." + name;
         auto [pos, added] = g_s.assetOf.emplace(Lower(name), Asset{path, {}, {}, false});
         if (!added) {
@@ -226,13 +175,13 @@ bool BuildMap() {
                 pos->second.other = path;
                 ++ambiguous;
             }
-            continue;
+            return;
         }
         ++kept;
-        if (!canTag) continue;
-        tagFrame.SetRaw(pAsset.c_str(), row, stride);
+        if (!canTag) return;
+        tagFrame.SetRaw(pAsset.c_str(), row.raw, stride);
         std::memset(static_cast<uint8_t*>(tagFrame.data()) + outOff, 0, 16);
-        if (!Call(helpers, tagFrame)) continue;
+        if (!Call(helpers, tagFrame)) return;
         struct RawString { wchar_t* data; int32_t num; int32_t max; };
         RawString out{};
         std::memcpy(&out, static_cast<uint8_t*>(tagFrame.data()) + outOff, sizeof(out));
@@ -246,12 +195,17 @@ bool BuildMap() {
             }
         }
         if (out.data) R::EngineFree(out.data);
+    });
+    if (rows < 0) {
+        UE_LOGW("class_resolve: the asset registry cannot be read -- no class is loaded on demand");
+        return false;
     }
-    // The array's buffer is the engine's and goes back to the engine's allocator. Each row's tag map holds a reference
-    // that is not released: the scan runs once per process, so what is left is bounded and small.
-    R::EngineFree(arr.data);
+    if (rows == 0) {
+        UE_LOGW("class_resolve: GetAssetsByPath('%ls') returned no assets", kScanRoot);
+        return false;
+    }
     UE_LOGI("class_resolve: asset registry scan of %ls: %d assets, %zu Blueprints under %ls (%zu ambiguous names, %zu "
-            "with a readable ParentClass tag%s), %.3f ms in all", kScanRoot, arr.num, kept, kLoadRoot, ambiguous, tagged,
+            "with a readable ParentClass tag%s), %.3f ms in all", kScanRoot, rows, kept, kLoadRoot, ambiguous, tagged,
             canTag ? "" : "; GetTagValue is not usable: the family is judged after the load only", NowMs() - t0);
     return true;
 }
@@ -337,6 +291,7 @@ const Family& AnyFamily() {
 
 static Resolved ResolveCore(const wchar_t* className, const Family& family, Load load) {
     if (!className || !*className) return {};
+    if (g_devHold && std::wcscmp(className, g_devHold) == 0) return {ClassState::Pending, nullptr};
     if (game_thread::IsDefinitelyOffGameThread()) {
         UE_ASSERT_GAME_THREAD("class_resolve::ResolveClass");
         void* c = OI::ClassByName(className);
@@ -434,6 +389,24 @@ Resolved ResolveClass(const wchar_t* className, const Family& family, Load load)
     return r;
 }
 
+bool KnownAsset(const wchar_t* className) {
+    if (!className || !*className) return false;
+    UE_ASSERT_GAME_THREAD("class_resolve::KnownAsset");
+    if (OI::ClassByName(className)) return true;
+    const std::wstring name(className);
+    if (!EndsWithC(name)) return false;
+    if (!EnsureMap()) {
+        // The registry cannot say what exists, so no Blueprint name is called unknown: nothing is refused for it.
+        static bool s_said = false;
+        if (!s_said) UE_LOGW("class_resolve: the asset registry is unavailable -- KnownAsset answers yes to every Blueprint "
+                             "class name, so a name that exists nowhere is waited on and never refused");
+        s_said = true;
+        return true;
+    }
+    const std::wstring key = Lower(name);
+    return g_s.assetOf.count(key.substr(0, key.size() - 2)) != 0;
+}
+
 bool WasDeclined(const wchar_t* className) {
     return className && g_s.declined.Has(Lower(className));
 }
@@ -474,5 +447,7 @@ std::vector<std::wstring> RegistryClassNames(const wchar_t* prefix) {
 }
 
 void SetRegistryStep(bool on) { g_s.registryStep = on; }
+
+void SetDevHold(const wchar_t* className) { g_devHold = className; }
 
 }  // namespace ue_wrap::class_resolve

@@ -4,12 +4,16 @@
 # appends VOTVCOOP_PROPS_SOURCES to VOTVCOOP_SOURCES.
 
 set(VOTVCOOP_PROPS_SOURCES
+    src/coop/creatures/erie_sync.cpp
     src/coop/props/prop_act_decide.cpp
     src/coop/props/prop_act_destroyed.cpp
     src/coop/props/prop_act_host.cpp
     src/coop/props/coast_grab.cpp
+    src/coop/props/snowball_scale.cpp
+    src/coop/props/child_prop_break.cpp
     src/coop/props/velocity_stick.cpp
     src/coop/props/prop_act_commit.cpp
+    src/coop/props/saw_cut_host.cpp
     src/coop/props/prop_act_judge.cpp
     src/coop/props/photo_flash_sync.cpp
     src/coop/props/soap_sync.cpp
@@ -34,6 +38,8 @@ set(VOTVCOOP_PROPS_SOURCES
     src/coop/props/prop_act_nest.cpp
     src/coop/props/prop_act_fire.cpp
     src/coop/props/prop_act_fire_state.cpp
+    src/coop/props/prop_act_health.cpp
+    src/coop/props/prop_act_tape.cpp
     src/coop/props/prop_act_fire_ask.cpp
     src/coop/props/prop_act_fire_ask_host.cpp
     src/coop/props/prop_act_rune.cpp
@@ -42,15 +48,19 @@ set(VOTVCOOP_PROPS_SOURCES
     src/coop/props/prop_act_consume.cpp
     src/coop/props/prop_act_kitchen.cpp
     src/coop/props/prop_act_stock.cpp
+    src/coop/props/prop_act_trash.cpp
     src/coop/props/prop_act_torch.cpp
     src/coop/props/prop_act_goose.cpp
+    src/coop/props/prop_act_snowman.cpp
     src/coop/props/prop_act_usedon.cpp
     src/coop/props/prop_act_hostact.cpp
+    src/coop/props/prop_act_opening.cpp
     src/coop/props/prop_act_gadget.cpp
     src/coop/props/prop_act_touch.cpp
     src/coop/props/prop_act_self.cpp
     src/coop/props/prop_act_curio.cpp
     src/coop/props/prop_act_critter.cpp
+    src/coop/props/prop_act_erie.cpp
     src/coop/props/prop_act_hive.cpp
     src/coop/props/prop_act_switch.cpp
     src/coop/props/prop_act_lines.cpp
@@ -122,12 +132,11 @@ set(VOTVCOOP_PROPS_SOURCES
     src/coop/props/open_container_sync.cpp
     src/coop/building/building_ask.cpp
     src/coop/creatures/kerfur_hold_sync.cpp
-    src/coop/creatures/erie_sync.cpp
-    src/coop/creatures/zombie_sync.cpp
     src/coop/world/halloween_sync.cpp
     src/coop/world/prank_sync.cpp
     src/coop/world/easter_sync.cpp
     src/coop/creatures/hunt_target.cpp
+    src/coop/creatures/erie_hunt_sync.cpp
     src/coop/props/doll_sync.cpp
     src/coop/props/prop_drop_intent.cpp
     src/coop/props/hit_target_prop.cpp
@@ -157,19 +166,22 @@ set(VOTVCOOP_PROPS_SOURCES
     src/coop/props/prop_stick_sync.cpp
     src/coop/props/prop_pry_sync.cpp
     src/coop/props/prop_pry_host.cpp
+    src/coop/props/child_prop_break.cpp
     src/coop/props/prop_synth_key.cpp
+    src/coop/props/named_child.cpp
+    src/coop/props/part_wake.cpp
     src/coop/props/prop_fresh_spawn.cpp
     src/coop/props/prop_wire_parity.cpp
     src/coop/props/remote_prop_spawn.cpp
     src/coop/props/join_membership_sweep.cpp
     src/coop/props/host_spawn_watcher.cpp
+    src/coop/props/hand_give.cpp
     src/coop/props/trash_channel.cpp
     src/coop/props/trash_grab_intent.cpp
     src/coop/props/trash_collect_sync.cpp
     src/coop/props/trash_use_intercept.cpp
     src/coop/props/trash_morph_gate.cpp
     src/coop/props/trash_native_hold.cpp
-    src/coop/props/trash_pile_sync.cpp
     src/coop/props/trash_mirror.cpp
     src/coop/props/trash_clump_pose_stream.cpp
     src/coop/props/trash_roll.cpp
@@ -179,10 +191,12 @@ set(VOTVCOOP_PROPS_SOURCES
     src/coop/props/phys_cost.cpp
     src/coop/props/prop_rest_park.cpp
     src/coop/props/prop_drive_rules_selftest.cpp
+    src/coop/props/active_drive_selftest.cpp
     src/coop/props/prop_drive_stream.cpp
     src/coop/props/prop_syncer_host.cpp
     src/coop/props/prop_syncer_client.cpp
     src/coop/props/prop_child_release.cpp
+    src/coop/props/copy_lock.cpp
     src/coop/props/prop_park.cpp
     src/coop/props/rider_hold.cpp
     src/coop/props/registry_reaper.cpp
@@ -208,10 +222,10 @@ set(VOTVCOOP_PROPS_SOURCES
     src/coop/props/container_slice_wire.cpp
     src/coop/props/container_truth.cpp
     src/coop/props/container_view_close.cpp
+    src/coop/props/pack_handover.cpp
     src/coop/props/container_writer_watch.cpp
     src/coop/props/rdrone_sync.cpp
     src/coop/props/bucket_pour.cpp
     src/coop/props/hand_verb_deny.cpp
     src/coop/props/photo_sync.cpp
-    src/coop/props/tape_sync.cpp
 )

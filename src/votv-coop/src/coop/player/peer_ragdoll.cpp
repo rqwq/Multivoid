@@ -14,6 +14,7 @@
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
 #include "coop/player/peer_ragdoll_asset.h"
+#include "coop/player/puppet_events.h"
 #include "coop/player/puppet_seat.h"
 #include "coop/player/skin_effects.h"
 
@@ -123,7 +124,7 @@ uint64_t PeerRagdoll::NowMs() {
 
 // --- the edge, the pose stream, the owner's drive -----------------------------------------------------------------
 
-bool PeerRagdoll::OnWireBit(bool ragdollBit, void* puppetActor, int32_t puppetIdx) {
+bool PeerRagdoll::OnWireBit(bool ragdollBit, void* puppetActor, int32_t puppetIdx, uint8_t slot) {
     const bool gaveUp = CheckPendingTimeout();
     if (!ragdollBit) seenStanding_ = true;
     if (ragdollBit == wireState_) return gaveUp;
@@ -138,6 +139,7 @@ bool PeerRagdoll::OnWireBit(bool ragdollBit, void* puppetActor, int32_t puppetId
         pendingSinceMs_ = NowMs();
         rise_ = BodyRise{};
         follow_ = Follow{};
+        coop::puppet_events::AnnounceFall(slot);
         return false;
     }
     if (phase_ == Phase::Shown) {
@@ -310,7 +312,7 @@ void PeerRagdoll::RiseBody(const coop::net::RagdollPoseSnapshot& snap, void* pup
     // (1) What the rise changes, saved first, as CachedObjRef objects where it is an object. The pelvis bone's name is
     // interned once here, for every packet's reads and writes after it.
     if (!E::InternBoneName(L"pelvis", rise_.pelvisBone)) {
-        GiveUp("the name table is not ready for the pelvis bone");
+        GiveUp("the pelvis bone name could not be made");
         return;
     }
     void* const mesh = Pup::GetNativeBodyMeshComponent(puppetActor);

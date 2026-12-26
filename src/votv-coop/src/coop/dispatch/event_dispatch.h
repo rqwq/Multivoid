@@ -37,8 +37,9 @@ bool HandleEntityEvent(net::Session& session,
 
 // Keyed device-state family: the mirrored state of doors, lights, lockers, containers, appliances,
 // keypads, power, the ATV, drones, turbines, cleanliness and grime, plus the per-device claim,
-// sleep, email, inventory and voice rows, the PC user's tab, and the host's server-scope settings. `localPlayer`
-// threads into the KerfurConvert client apply (prop teardown and materialize).
+// sleep, email, inventory and voice rows, the base computer's power level, the PC user's tab, a portable PC's lid, and
+// the host's server-scope settings. `localPlayer` threads into the KerfurConvert client apply (prop teardown and
+// materialize).
 bool HandleStateEvent(net::Session& session,
                       const net::Session::ReliableMessage& msg,
                       void* localPlayer);
@@ -53,13 +54,20 @@ bool HandleSignalEvent(net::Session& session, const net::Session::ReliableMessag
 
 // CLIENT->HOST intent and request family: a client asks the host to perform something it alone is
 // authoritative for. Read the case for its gate rather than assuming one. GrabIntent, ThrowIntent,
-// PropDropIntent, ReelEjectIntent, DoorVerbIntent, CameraToggleIntent, LaptopTabReport and KeypadIntent check role()==Host AND a client
+// PropDropIntent and ReelEjectIntent check role()==Host AND a client
 // sender slot; KerfurConvertRequest checks the role only, mapping an out-of-range
 // slot to the 0xFF sentinel and handing it on; RoachConsumed defers both gates to
 // roach_sync::OnConsumedIntent. PropPropsIntent (a press of the toolgun's prop-properties tool) and its answer
 // PropPropsState sit beside the remover's pair and hand their bytes to the lane, which checks the role and the format.
 bool HandleIntentEvent(net::Session& session,
                        const net::Session::ReliableMessage& msg);
+
+// Device-intent family: the presses on the station's fixed devices, a client's ask that the host use one. A door, a security
+// camera, a keypad, the coffee maker, the laptop's tab and the drone console check role()==Host and a client sender slot
+// here; the power button and the reset of the computer's loose parts hand theirs to the module, which checks. The drive
+// eraser, a desk verb and a ping's verdict also carry the host's answer.
+bool HandleDeviceIntentEvent(net::Session& session,
+                             const net::Session::ReliableMessage& msg);
 
 // Container-act family: a client's take of a record out of a world container, or put into one. The request and
 // the commit check role()==Host AND a client sender slot, and hand the chunk to the host's lane; the reply is the
@@ -84,9 +92,10 @@ bool HandleCargoLiftEvent(net::Session& session,
 bool HandleRequesterFeedbackEvent(net::Session& session,
                                   const net::Session::ReliableMessage& msg);
 
-// Cheat family: a player's cheat request and the host's answer. CheatRequest checks role()==Host and a client sender
-// slot here and hands the request to the host's judge (coop/cheats/cheat_request); CheatResult is the HOST->CLIENT
-// answer, dropped on the host and from any sender but slot 0.
+// Cheat family: a player's cheat request, the host's answer and the host's word to the others. CheatRequest checks
+// role()==Host and a client sender slot here and hands the request to the host's judge (coop/cheats/cheat_request);
+// CheatResult (the answer) and CheatNotice (another player's cheats, coop/cheats/cheat_told) are HOST->CLIENT, dropped
+// on the host and from any sender but slot 0.
 bool HandleCheatEvent(net::Session& session,
                       const net::Session::ReliableMessage& msg);
 
@@ -95,6 +104,12 @@ bool HandleCheatEvent(net::Session& session,
 // (coop/interactables/atv_part_intent); AtvSpawnAsk does the same for the spawn (coop/interactables/atv_spawn_ask).
 bool HandleAtvPartEvent(net::Session& session,
                         const net::Session::ReliableMessage& msg);
+
+// Wisp family: what a wisp does to a player. WispGrab and WispTear (the killer wisp, coop/creatures/wisp_tear_mirror)
+// and WispTouch (the coloured ones, coop/creatures/wisp_touch) come from the host alone; WispTouchAnswer checks
+// role()==Host and a client sender slot here.
+bool HandleWispEvent(net::Session& session,
+                     const net::Session::ReliableMessage& msg);
 
 // Kerfur-command family: a client's radial command for a kerfur and the host's answer to it. KerfurCommand checks
 // role()==Host and the sender slot here and hands the request to the host's lane (its short payload is counted in
@@ -131,11 +146,11 @@ bool HandleEconomyEvent(net::Session& session,
 // and answer. PropDriveEnd on the host is a syncing client's End, handed to the claim judge; on a client
 // it is the host's End, applied by the stream's receiver. PropSyncClaim checks role()==Host AND a client
 // sender slot; PropSyncAnswer is the HOST->CLIENT verdict, refused from a client at the host's edge, and
-// PropHoldRefused the host's refusal of a second hold, to every client; SusHoleIntent a client's sus hole for the host
-// to make, dropped on a client; ChipScrapAsk a client's shovel or rake scoop of a trash pile, for the host to judge
-// and run; GroundHoseState a laid garden hose's record or its end, host to all, and GroundHoseIntent a client's hose
-// route or take-up for the host to judge (both chunked blobs, the wrong way dropped here); ItemContentState what the host
-// counts of one item a player owns, host to that player, applied to its held item and its inventory record.
+// PropHoldRefused the host's refusal of a second hold, to every client; SpawnerRollIntent a client's spawner roll for
+// the host to make, dropped on a client; ChipScrapAsk a client's shovel or rake scoop of a trash pile, for the host to
+// judge and run; GroundHoseState a laid garden hose's record or its end, host to all, and GroundHoseIntent a client's
+// hose route or take-up for the host to judge (both chunked blobs, the wrong way dropped here); ItemContentState what
+// the host counts of one item a player owns, host to that player, applied to its held item and its inventory record.
 bool HandlePropDriveEvent(net::Session& session,
                           const net::Session::ReliableMessage& msg);
 
@@ -162,7 +177,8 @@ bool HandleDevEvent(net::Session& session,
 // (GeneratorState, GeneratorIntent) each check the direction against role() and the length here, then hand the
 // payload to the device's own module. A placed radio or TV (MediaDeviceState) is one kind both ways, so the module reads
 // the role and this checks the slot and the fields. A player's metal detector check (DetectorPulse) is also one kind both
-// ways, a client's to the host and the host's to the others: the module reads the role and the slot.
+// ways, a client's to the host and the host's to the others: the module reads the role and the slot. A level building's own
+// prop (ChildPropBreak, ChildPropHitAsk) is checked here in full.
 bool HandlePropDeviceEvent(net::Session& session,
                            const net::Session::ReliableMessage& msg);
 

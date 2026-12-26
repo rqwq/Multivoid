@@ -136,17 +136,22 @@ a change counts as applied only when the queue moved by exactly one.
 ### The coin gun
 
 Shooting a prop with the coin gun sells it: the game destroys the prop and mints coins whose
-material is their denomination. A client's shot is uncancellable, so the lane captures the
-client's own coins at their birth and releases or destroys them at the next barrier, sends a sale
-intent naming the prop by key ahead of the client's ordinary destroy on the same lane, and the
-host resolves the prop in its own world, prices it from its own copy, mints through the gun's own
-sell function and destroys the sold prop itself; the coins are host-owned world actors that the
-event-actor mirror carries, and whoever's body trips one on the host credits the host, a client's
-puppet included (`coop/items/coingun_sync`). The client is told the result.
+material is their denomination. A client's shot sells nothing on its own machine: a watch on
+`lib_C::sellObject`, inside the gun's shot, cancels it with "not sold" and asks the host, naming
+the prop by key and numbering the ask. The host resolves the prop in its own world, prices it from
+its own copy, mints through the sell function of the coin gun in the seller's hand (the host's
+mirror of it) and ends the sold prop on every machine, the seller's too; a sale it refuses leaves
+the prop where it stands. A prop another player holds, hooks or has reserved, a shot with no coin gun
+in the seller's hand on the host's side and a dead player's shot are refused. A second shot at a prop whose
+answer is awaited asks nothing, and an ask with no answer in 10 s ends. A sender has a budget of
+sales. The coins are host-owned world actors that the event-actor mirror carries, and whoever's
+body trips one on the host credits the host, a client's puppet included (`coop/items/coingun_sync`).
+The answer carries the price, or why nothing was minted, and whether every coin was bronze; the
+seller hears the coin slot and earns the bronze-coins achievement as the game gates it. [?]
 
 For host-owned coins, the client's overlap and E-press entries both forward a collect intent and
 cancel local credit and destruction. A refused request or failed send leaves the coin available
-for retry without a phantom balance. A client's unpublished sale coins stay under the sale barrier.
+for retry without a phantom balance.
 `[V]` `.github/ci/coingun_collect_drill.py` executes the production E-press callback against isolated
 boundaries; real-client collection is a separate acceptance check.
 
@@ -160,8 +165,8 @@ rig is the host's: a client refuses its tick and its fire (`fireDamage`, which s
 the host's burning rig is the one that throws them). A client's use runs on its own copy, which spends the item from its
 hand, and is asked of the host (`MinerIntent` op 2); its claim is cancelled and asked (op 3), since a claim run on a copy
 pays only that copy's view of the balance. The host judges each ask as it arrives: the sender's budget (4 uses at once and
-2 a second, 2 claims at once and 1 a second), its hand (the hand lane's last announce, by the hold name the rig reads: a bought GPU is a plain `prop_C` named `miner_gpu`,
-which was refused as no hold and lost until [#75](https://github.com/Ghezra/Multivoid/issues/75); and the one use a hold has), its
+2 a second, 2 claims at once and 1 a second), its hand (the hand lane's last announce, read by the hold name the rig's own use reads: a GPU bought or spawned is a
+plain `prop_C` named `miner_gpu`, spent from the class the hand holds; and the one use a hold has), its
 world, its body and the rig within its reach (6 m); it runs its own rig's `upgrade` or claim, the rig's hints going to the
 asker, and answers with the reason (`MinerState` op 1; an ask past the budget is not answered). A claim of a rig that is
 unpowered or holds no points pays nothing and is answered as the game's refusal. A use it refuses after the item was paid
@@ -260,6 +265,42 @@ of the disc, and bringing it to the slot brings the copy into this machine's cop
 the watching peer would insert it too and claim a second insert of one disc. The entry refuses a
 disc under another peer's hold on every peer; the holder's own insert is the one the slot carries.
 
+### The loose parts
+
+The base computer's case, keyboard, mouse, speaker and ZIP slot are loose props that the game builds as
+child actors of the computer, and they are the same for every player: carrying, letting go, throwing, a
+swing, a push by a player's body and a blast reach the others as they do for any other prop. The computer
+asks for its keyboard and mouse beside it before a player may sit down, so a mouse carried off is missing
+for every player.
+
+A child actor's own key is minted per machine, so each machine computes the same key for each of the five
+from the computer's key and the part's component name, and writes it on its own copy: `nc_` and 16 hex
+digits. The host writes it and enrols the parts when a player joins; a client writes it when the host's
+row for a part arrives and again before its join's sweep, and binds that row to its own copy by the key. A row whose key matches no part is
+refused, never matched by position and never spawned. Only these five parts of this one computer are
+named; every other child actor stays each machine's own. The game refuses the hacksaw and the coin gun on a
+child actor, for the host too `[RD]`. A guest can end a part by neither of them, nor with the remover: the host
+refuses each (`coop/props/named_child`) `[V]` by the drill `pc_parts_drill=run`. The host can, as in single
+player, with the remover or by dropping it into the big garbage bin; the part is then gone for every player, and
+a joiner's own is swept when its world settles `[V]` by the drill `pc_parts_drill=gone`. A part that comes back
+out of the bin is a loose prop, no child of the computer: the host gives it a new key and it is a prop like any
+other `[V]` (the same drill). The next load of the save builds the computer with all five again, as in single
+player.
+
+A part at rest is held on a guest's screen at the pose the host's stands at (`coop/props/copy_lock`). A part that
+wakes on the host with no hand on it, by a thing thrown at it or a support that leaves, is followed by the host until it
+rests, and the guest's copy moves with it (`coop/props/part_wake`) `[V]` by the drill `pc_parts_drill=woken`.
+
+The five are tied to each other by their cables, and the host's bodies do not always fall asleep: five that stood home
+and still after a reset stayed awake for the 100 seconds they were watched, which body kept them awake is not known. The
+host's rows stay open as long. The copies stand right and can be taken; a still row says its pose once a second, and the
+host sent 59 to 62 packets a second then, as with no row open.
+
+The settings screen can reset the computer, which puts the five back at their places. The host performs it:
+a client's own reset is refused on its machine and asked of the host, which runs the game's function for it, and
+after that run, or the host's own, each part it moved streams until it rests. A part in a player's hand stays
+with its holder (`coop/interactables/laptop_parts_reset`) `[V]` by the drills `pc_parts_drill=run` and `=resets`.
+
 ## Who owns what
 
 | State | Owner | Shape |
@@ -269,16 +310,16 @@ disc under another peer's hold on every peer; the holder's own insert is the one
 | the upgrade levels | the host | the struct whole, on change; a purchase is an intent |
 | the five wired equipment parts | the host | one snapshot on change with the poses and holders; client grabs, drops and throws are intents |
 | an order | the client names the row; the host performs and prices | an intent |
-| a coin gun sale | the client names the prop; the host prices, mints and destroys | an intent ahead of the destroy |
+| a coin gun sale | the client names the prop; the host prices, mints and destroys | an ask; the client sells nothing itself |
 | a device's floppy slot | the host | a 1 Hz digest-gated poll; a peer claims the outcome of its own insert or eject, and the host's canonical is the answer |
+| the reset of the computer's loose parts | the host | a client asks, the host performs; the parts it moved stream until they rest |
 
 ## Wire messages
 
 | Kind | Direction | Carries |
 |---|---|---|
 | `LaptopTabReport`, `LaptopTabState` | the claim holder to the host; the host to the other clients | the switcher's index |
-| `LaptopEquipmentState` | the host to world-ready clients | the pose and holder of all five parts |
-| `LaptopEquipmentIntent`, `LaptopEquipmentAnswer` | a client to the host; the host to the requester | a grab, release or throw by component index; the request's hold status |
+| `PcPartsResetIntent` | a client to the host | a reset of the loose parts asked for in the settings; one zero byte |
 | `BalanceSync` | the host to all | the absolute balance |
 | `MinerState`, `MinerIntent` | the host to all, an answer to its asker alone; a client to the host | a rig's GPUs, slots, coolers, powered flag, points and heat, or the host's answer to an ask; a client's use of an item or its claim |
 | `UpgradeLevels` | the host to all | the eighteen levels, whole |
@@ -287,7 +328,7 @@ disc under another peer's hold on every peer; the holder's own insert is the one
 | `AtmAsk`, `AtmAnswer` | a client to the host; the host to one client | an ATM's place and a deposit's number or a withdrawal's counts; a deposit's grant or refusal |
 | `AwardClaim` | a client to the host | an achievement or advancement the client completed, by kind and name |
 | `OrderQueue` | the host to all | a change to the delivery queue: a reset, an order queued (its items by row or by class), the first one taken off |
-| `CoinGunSell`, `CoinGunResult`, `CoinCollect` | a client to the host; the host to one client; a client to the host | the sold prop's key; the outcome; a coin the client tripped |
+| `CoinGunSell`, `CoinGunResult`, `CoinCollect` | a client to the host; the host to one client; a client to the host | the prop's key and the ask's number; the outcome; a coin the client tripped |
 | `FloppySlotState` | a peer to the host with a claim; the host to all with the canonical | one device's slot, or a set of them -- the server boxes' and the laptop's: the type, the writes, the rows and the save JSON, and the laptop's generation |
 
 ## Late join
@@ -322,7 +363,13 @@ an error line.
 
 | Limit | Evidence |
 |---|---|
-| A refused coin-gun sale has already destroyed the prop on the client, and no heal re-asserts it: a client authors that destruction before the arbiter answers, as its generator install does, whose refusal refunds the upgrade. The host rebuilds its key index periodically, so a refusal is rare | `[V]` `coop/items/coingun_sync` |
+| A guest who walks into a part of the computer, or into a thing still moving or creeping on the host's side, does not shift it; the guest can still pick it up, and collect it. The host's body shifts both | `[RD]` `coop/props/copy_lock` |
+| A thing thrown at a resting part of the computer bounces off it on a guest's screen | `[?]` the guest's copy is held where it stands (`coop/props/copy_lock`) |
+| Something somebody rides, something stuck to another thing, or something with a moving skeleton cannot be taken in hand or sawed by a guest while it still moves on the host's side | `[?]` such a copy is not locked, it is parked (`coop/props/prop_park`) |
+| A part of the computer a guest hits, where the host refuses the hit, is held by nothing on that guest's screen and can drift there until the host's copy next moves and rests | `[RD]` `coop/props/copy_lock` |
+| A guest who drops any prop into the big garbage bin ends it for the others too | `[RD]` a destroy of a tracked prop crosses as the game makes it |
+| After a reset from far off the case or the ZIP slot now and then comes to rest off its place, 60 to 126 cm seen, for a guest and the host alike. Both are seen so without a guest too | `[V]` `pc_parts_drill=alone`, with the mod loaded |
+| A thing that keeps creeping takes one of the 32 places the host follows at once, until it comes to rest | `[?]` `coop/props/prop_drive_host`, a row ends on sleep |
 | Map-placed coins are not enrolled as host-owned world actors. Their local collection can temporarily credit only the client until the host's balance changes | `[RD]` `coop/items/coingun_collect` leaves non-mirrored map coins native |
 | A coin mirror whose host coin is already gone is not cleared by a press: the press forwards, the host finds nothing to collect and answers nothing, and the mirror stays until the world actor's destroy removes it | `[RD]` `coop/items/coingun_collect` cancels the press and the host's unresolved branch only logs |
 | A client's earnings from a chest or an achievement reach only its own machine and are erased by the host's next broadcast | `[V]` `coop/world/balance_sync` is one-way |
@@ -335,7 +382,7 @@ an error line.
 | Concept | Files |
 |---|---|
 | the laptop's tab | `coop/interactables/laptop_tab` |
-| the laptop's loose equipment | `coop/interactables/laptop_parts`, `ue_wrap/devices/laptop_equipment` |
+| the loose parts | `coop/props/named_child`, `coop/props/copy_lock`, `coop/props/part_wake`, `coop/interactables/laptop_parts_reset`, `ue_wrap/devices/laptop` |
 | the GPU mining rig | `coop/props/miner_sync`, `ue_wrap/actors/miner`; `coop/dev/miner_drill` |
 | the floppy slot | `coop/interactables/floppy_slot_sync`, `coop/interactables/floppy_slot_eject_back`, `coop/interactables/floppy_slot_wire`, `coop/interactables/laptop_buffer_sync`, `ue_wrap/devices/floppy_slot`, `ue_wrap/devices/serverbox`, `ue_wrap/devices/laptop` |
 | the inbox | `coop/world/email_sync`, `ue_wrap/world/email`, `coop/session/join_seed` |

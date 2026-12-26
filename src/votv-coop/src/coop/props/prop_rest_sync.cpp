@@ -13,6 +13,7 @@
 #include "coop/props/prop_drive_stream.h"
 #include "coop/props/prop_element_tracker.h"
 #include "coop/props/prop_rest_park.h"
+#include "coop/props/prop_syncer.h"
 #include "coop/props/prop_stick_sync.h"
 #include "coop/props/prop_wire_parity.h"
 #include "coop/props/remote_prop.h"
@@ -51,6 +52,9 @@ constexpr auto kRestPassAfter = std::chrono::seconds(30);         // a joiner's 
 constexpr int kMaxCorrections = 3;     // per prop per minute, then left alone
 constexpr auto kCorrectionWindow = std::chrono::seconds(60);
 constexpr size_t kMaxPending = 128;    // a client's props waiting to rest
+// A body coming to rest announces nothing this lane can hear (UPrimitiveComponent::OnComponentSleep is a multicast no
+// seam of ours sees), so the copies that moved (a client's) and the props the coast cap refused (the host's) are read
+// for their rest at these steps; each list holds only those, and an empty one is not walked.
 constexpr auto kAskEvery = std::chrono::milliseconds(200);
 
 N::Session* g_session = nullptr;
@@ -93,7 +97,8 @@ struct Outbox {
 Outbox g_out[N::kMaxPeers];
 Clock::time_point g_lastHostTick{};
 
-// Props the coast cap refused a row: watched until they rest, then sent to every client.
+// Props that moved under no row (the coast cap refused one, a slide by a puppet that no client claimed): watched until
+// they rest, then sent to every client.
 struct Uncoasted {
     ue_wrap::CachedObjRef ref;
     FVector loc{};
@@ -192,8 +197,8 @@ void TickUncoasted(Clock::time_point now) {
             if (o.queued.insert(it->first).second) o.asked.push_back(it->first);
         }
         if (++g_uncoastedSent <= 3 || (g_uncoastedSent & (g_uncoastedSent - 1)) == 0)
-            UE_LOGI("prop_rest_sync: '%ls' eid=%u, refused a row by the coast cap, came to rest -- its pose sent to the "
-                    "clients (#%llu)", R::ClassNameOf(actor).c_str(), it->first, static_cast<unsigned long long>(g_uncoastedSent));
+            UE_LOGI("prop_rest_sync: '%ls' eid=%u, moved under no row, came to rest -- its pose sent to the clients "
+                    "(#%llu)", R::ClassNameOf(actor).c_str(), it->first, static_cast<unsigned long long>(g_uncoastedSent));
         it = g_uncoasted.erase(it);
     }
 }
@@ -267,11 +272,11 @@ std::unordered_map<uint32_t, Corrected> g_corrected;
 uint64_t g_applied = 0, g_agreed = 0, g_skipped = 0;
 float g_maxCm = 0.f;
 
-// The copy is the stream's or the hand's now: whatever it carries is the truth, not a rest row.
+// The copy is the stream's, the hand's or this client's own rows' now: whatever it carries is the truth, not a rest row.
 bool Streamed(void* actor) {
     void* me = coop::players::Registry::Get().Local();
     return (me && E::IsMainPlayerGrabbing(me, actor)) || coop::remote_prop::IsActorUnderAnyDrive(actor) ||
-           coop::prop_drive_stream::IsParked(actor);
+           coop::prop_drive_stream::IsParked(actor) || coop::prop_syncer::AuthorsActorHere(actor);
 }
 
 void SendAsk() {
@@ -287,7 +292,7 @@ void SendAsk() {
 }
 
 void TickClient(Clock::time_point now) {
-    if (now < g_nextAsk) return;
+    if ((g_watch.empty() && g_pending.empty()) || now < g_nextAsk) return;
     g_nextAsk = now + kAskEvery;
     for (size_t i = 0; i < g_watch.size();) {
         Watch& w = g_watch[i];
@@ -296,7 +301,7 @@ void TickClient(Clock::time_point now) {
         FRotator rot{};
         bool drop = !actor || now >= w.until || Streamed(actor) || !E::TryGetActorLocation(actor, loc) ||
                     !E::TryGetActorRotation(actor, rot);
-        if (!drop && (Dist2(loc, w.loc) > kOffCm * kOffCm || coop::prop_drive_rules::TurnDeg(rot, w.rot) > kOffDeg)) {
+        if (!drop && (Dist2(loc, w.loc) > kOffCm * kOffCm || ue_wrap::engine::RotatorAngleDeg(rot, w.rot) > kOffDeg)) {
             ++g_endMoves;
             if (g_endMoves <= 3 || (g_endMoves & (g_endMoves - 1)) == 0)
                 UE_LOGI("prop_rest_sync: '%ls' moved %.1f cm by itself after its End -- the host's rest is asked for (#%llu)",
@@ -320,7 +325,7 @@ void TickClient(Clock::time_point now) {
             it = g_pending.erase(it);
             continue;
         }
-        if (Dist2(loc, pd.loc) > 0.25f || coop::prop_drive_rules::TurnDeg(rot, pd.rot) > 0.5f) {
+        if (Dist2(loc, pd.loc) > 0.25f || ue_wrap::engine::RotatorAngleDeg(rot, pd.rot) > 0.5f) {
             pd.loc = loc;
             pd.rot = rot;
             pd.stillSince = now;
@@ -349,7 +354,7 @@ void Apply(const N::PropRestRow& r) {
     const FVector to{r.loc[0], r.loc[1], r.loc[2]};
     const FRotator toRot{Deg(r.rotCdeg[0]), Deg(r.rotCdeg[1]), Deg(r.rotCdeg[2])};
     const float cm2 = Dist2(cur, to);
-    const float turn = coop::prop_drive_rules::TurnDeg(curRot, toRot);
+    const float turn = ue_wrap::engine::RotatorAngleDeg(curRot, toRot);
     if (cm2 <= kOffCm * kOffCm && turn <= kOffDeg) {
         ++g_agreed;
         coop::prop_rest_park::ParkAtRest(actor);   // client_park_rest: it rests here, with no physics of its own
@@ -370,6 +375,7 @@ void Apply(const N::PropRestRow& r) {
         return;
     }
     ++c.n;
+    coop::prop_rest_park::Forget(actor);   // its lock would hold it to the old place through the move
     coop::prop_wire_parity::NoteCorrection(actor, to, "rest-sync");
     E::SetActorLocation(actor, to);
     E::SetActorRotation(actor, toRot);
@@ -464,7 +470,7 @@ void NoteUncoasted(void* actor) {
 
 void OnDisconnect() {
     if (g_uncoastedNoted)
-        UE_LOGI("prop_rest_sync: session end -- %llu props the coast cap refused were watched, %llu sent at their rest",
+        UE_LOGI("prop_rest_sync: session end -- %llu props that moved under no row were watched, %llu sent at their rest",
                 static_cast<unsigned long long>(g_uncoastedNoted), static_cast<unsigned long long>(g_uncoastedSent));
     g_uncoasted.clear();
     g_uncoastedNoted = g_uncoastedSent = 0;

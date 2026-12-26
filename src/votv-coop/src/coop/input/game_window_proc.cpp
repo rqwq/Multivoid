@@ -2,6 +2,7 @@
 
 #include "coop/input/game_window_proc.h"
 
+#include "coop/comms/ping.h"
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
 #include "coop/session/shutdown.h"
@@ -21,7 +22,7 @@ namespace {
 std::atomic<HWND>    g_hwnd{nullptr};
 std::atomic<WNDPROC> g_origProc{nullptr};
 
-// Stage 1 of the message order (game_window_proc.h): the overlay's filter, set once at boot before any window
+// Stage 1 of the message order (game_window_proc.h): ui/window_filter, set once at boot before any window
 // is subclassed, read by the window procedure on every message.
 std::atomic<MessageFilter> g_filter{nullptr};
 
@@ -58,11 +59,8 @@ HWND FindBestUnrealWindow() {
     return ctx.best;
 }
 
-// The overlay is consulted first and the close handling second: with the close handler installed
-// at boot and the overlay's hook on the first present, the overlay sat on top of the close
-// handler in a running game. The X click reaches the close handler as WM_SYSCOMMAND, which the
-// overlay never takes; Alt+F4 arrives as WM_SYSKEYDOWN, which a capturing surface swallows, so it
-// closes nothing while one is up, as before.
+// The message filter is asked first and the close handling second. The X click reaches the close
+// handler as WM_SYSCOMMAND, which the filter never takes.
 LRESULT CALLBACK GameWindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (const MessageFilter filter = g_filter.load(std::memory_order_acquire)) {
         LRESULT swallowed = 0;
@@ -149,15 +147,15 @@ void SetMessageFilter(MessageFilter filter) {
 }
 
 void Tick() {
-    // The red arm of the typing proof: never subclass, so no key can reach a native text field. Read
-    // once; Tick is not per message.
+    // The red arm of the filter: never subclass, so no message reaches the filter (the hotkeys, and the Escape the
+    // native screens read). The native text boxes are the engine's own and take their keys from the engine's procedure,
+    // which this arm leaves alone. Read once; Tick is not per message.
     static const bool red = coop::config::ResolveFlag(coop::config_registry::rows::window_proc_red);
     if (red) {
         static bool sTold = false;
         if (!sTold) {
             sTold = true;
-            UE_LOGW("game_window_proc: RED -- the window is not subclassed, so no key reaches a native "
-                    "text field");
+            UE_LOGW("game_window_proc: RED -- the window is not subclassed, so no message reaches the filter");
         }
         return;
     }

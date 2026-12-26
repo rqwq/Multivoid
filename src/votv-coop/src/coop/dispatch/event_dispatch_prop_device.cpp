@@ -1,21 +1,27 @@
 // coop/dispatch/event_dispatch_prop_device.cpp -- the devices a player runs, each a host state to all and a client's ask
 // to the host: the fire extinguisher (FireExtState, FireExtIntent), the GPU mining rig (MinerState, MinerIntent), the robot
 // cleaner (RoombaState, RoombaIntent), the portable generator (GeneratorState, GeneratorIntent), the woodchipper
-// (WoodchipperState, WoodchipperIntent), a state family's prop (PropActState: the chest, the bee box, the switches, the butter churn), the host's picture table (PictureId, PictureWant, PictureDeny), a placed radio or TV (MediaDeviceState, one kind both ways) and a player's metal
-// detector check (DetectorPulse, one kind both ways: a client's to the host, the host's to the others). Each case
+// (WoodchipperState, WoodchipperIntent), a state family's prop (PropActState: the chest, the bee box, the switches, the butter churn), the host's
+// picture table (PictureId), a file of custom content asked for and denied (FileWant, FileDeny), the end of the host's list
+// of that content (ContentListEnd), a printer model's file (PrinterModelRow), a placed radio or TV (MediaDeviceState, one
+// kind both ways), a player's metal detector check (DetectorPulse, one kind both ways: a client's to the host, the host's
+// to the others) and a level building's own prop (ChildPropBreak, ChildPropHitAsk). Each case
 // validates at the trust boundary and hands off to its module. The switch below is the family's membership declaration; nothing re-lists it.
 // Family contract per coop/dispatch/event_dispatch.h: returns true iff msg.kind is in this family.
 
 #include "event_dispatch.h"  // co-located private header (src tree, not include/)
 
+#include "coop/content_fetch/content_fetch.h"  // a file asked for by its hash: FileWant, FileDeny
+#include "coop/printer_model/printer_model.h"  // a printer model's file (PrinterModelRow) and the end of the host's list
 #include "coop/element/element.h"  // kInvalidId: an element id the wire never carries
 #include "coop/props/prop_act_state.h"  // a state family's prop (a chest, a hive), the host's
-#include "coop/object_content/kinds/custom_picture.h"        // the host's picture table: PictureId, PictureWant, PictureDeny
+#include "coop/custom_picture/custom_picture.h"        // the host's picture table: PictureId
 #include "coop/props/roomba_sync.h"  // a robot cleaner's switch, the host's
 #include "coop/interactables/generator_sync.h"  // a portable generator's fuel and switch, the host's
 #include "coop/interactables/woodchipper_sync.h"
 #include "coop/props/miner_bounds.h"  // what a mining rig can hold
 #include "coop/props/miner_sync.h"   // a GPU mining rig's counts and points, the host's
+#include "coop/props/child_prop_break.h"  // a bunkhouse door's break, the host's, and a client's swing at one
 #include "coop/props/detector_sync.h"  // a player's metal detector check, shown to the others
 #include "coop/props/fireext_sync.h"  // an extinguisher's thrust and a player's spray
 #include "coop/world/media_device_sync.h"  // a placed radio's or TV's track and play state
@@ -105,6 +111,11 @@ void DropDetector(const net::Session::ReliableMessage& msg) {
                 static_cast<unsigned long long>(n));
 }
 
+// A child prop's name off the wire: both parts present and within their field.
+bool ChildNameWellFormed(const net::WireKey& cls, const net::WireKey& key) {
+    return cls.len > 0 && cls.len <= sizeof(cls.data) && key.len > 0 && key.len <= sizeof(key.data);
+}
+
 }  // namespace
 
 bool HandlePropDeviceEvent(net::Session& session,
@@ -147,14 +158,16 @@ bool HandlePropDeviceEvent(net::Session& session,
         break;
     }
     case net::ReliableKind::PropActState: {
-        // HOST->ALL (coop/props/prop_act_state). The wire carries the 8-byte head and `len` bytes after it, so the length is
-        // the head's plus `len` (the ShotReport precedent) and `len` is within the cap, and a zero pad; a kind no family
-        // owns, or bytes its family refuses, is dropped by the engine.
+        // HOST->ALL (coop/props/prop_act_state), and a client's report of its authored prop's health to the host
+        // (prop_act_state::OnReport, which reads a kind whose family takes reports and no other). The wire carries the 8-byte
+        // head and `len` bytes after it, so the length is the head's plus `len` (the ShotReport precedent) and `len` is
+        // within the cap, and a zero pad; a kind no family owns, or bytes its family refuses, is dropped by the engine.
         constexpr size_t kHead = offsetof(net::PropActStatePayload, bytes);
         net::PropActStatePayload p{};
-        if (session.role() == net::Role::Host || msg.payloadLen < kHead) {
-            UE_LOGW("event_feed: a prop state the wrong way or of %zu bytes from slot %d -- dropping",
-                    static_cast<size_t>(msg.payloadLen), msg.senderPeerSlot);
+        const bool toHost = session.role() == net::Role::Host;
+        if (msg.payloadLen < kHead || (toHost && (msg.senderPeerSlot <= 0 || msg.senderPeerSlot >= net::kMaxPeers))) {
+            UE_LOGW("event_feed: a prop state of %zu bytes from slot %d -- dropping", static_cast<size_t>(msg.payloadLen),
+                    msg.senderPeerSlot);
             break;
         }
         std::memcpy(&p, msg.payload, kHead);
@@ -168,49 +181,68 @@ bool HandlePropDeviceEvent(net::Session& session,
             UE_LOGW("event_feed: a prop state malformed -- dropping");
             break;
         }
-        ::coop::prop_act_state::OnState(p);
+        if (toHost) ::coop::prop_act_state::OnReport(static_cast<uint8_t>(msg.senderPeerSlot), p);
+        else ::coop::prop_act_state::OnState(p);
         break;
     }
     case net::ReliableKind::PictureId: {
-        // HOST->CLIENTS (coop/object_content/kinds/custom_picture). Exact length; the row's own rules (its list, name, size and
+        // HOST->CLIENTS (coop/custom_picture/custom_picture). Exact length; the row's own rules (its list, name, size and
         // id) are the table's, which refuses a row that breaks one. A wrong way or length is dropped and tallied, never logged.
         net::PictureIdPayload p{};
         if (session.role() != net::Role::Client || msg.payloadLen != sizeof(p)) {
-            ::coop::object_content::custom_picture::NoteWireRefusal(msg.senderPeerSlot, "a picture table row the wrong way or of the wrong length");
+            ::coop::custom_picture::NoteWireRefusal(msg.senderPeerSlot, "a picture table row the wrong way or of the wrong length");
             break;
         }
         std::memcpy(&p, msg.payload, sizeof(p));
-        ::coop::object_content::custom_picture::OnPictureId(p);
+        ::coop::custom_picture::OnPictureId(p);
         break;
     }
-    case net::ReliableKind::PictureWant: {
-        // CLIENT->HOST (coop/object_content/kinds/custom_picture_want). Exact length; any 32 bytes are an id, and an id the host
-        // never announced is denied and tallied by the table that answers it. A wrong way or length is dropped and tallied.
-        net::PictureWantPayload p{};
+    case net::ReliableKind::FileWant: {
+        // CLIENT->HOST (coop/content_fetch). Exact length; any kind and any 32 bytes: a kind nobody registered is dropped and an
+        // id the host does not give out is denied, both tallied by the module. A wrong way or length is dropped and tallied.
+        net::FileWantPayload p{};
         if (session.role() != net::Role::Host || msg.payloadLen != sizeof(p)) {
-            ::coop::object_content::custom_picture::NoteWireRefusal(msg.senderPeerSlot, "a picture Want the wrong way or of the wrong length");
+            ::coop::content_fetch::NoteWireRefusal(msg.senderPeerSlot, "a file Want the wrong way or of the wrong length");
             break;
         }
         std::memcpy(&p, msg.payload, sizeof(p));
-        ::coop::object_content::custom_picture::OnPictureWant(msg.senderPeerSlot, p);
+        ::coop::content_fetch::Id id{};
+        std::memcpy(id.data(), p.id, id.size());
+        ::coop::content_fetch::OnWant(msg.senderPeerSlot, p.kind, id);
         break;
     }
-    case net::ReliableKind::PictureDeny: {
-        // HOST->ONE CLIENT (coop/object_content/kinds/custom_picture_want). Exact length; `why` is one of the five reasons. An id the
-        // client has no ask for is dropped and tallied by the table that ends the ask; a wrong way, length or reason likewise.
-        net::PictureDenyPayload p{};
+    case net::ReliableKind::FileDeny: {
+        // HOST->ONE CLIENT (coop/content_fetch). Exact length; `why` is one of the three reasons. A file the client has no ask
+        // for is tallied by the module that ends the ask; a wrong way, length or reason here.
+        net::FileDenyPayload p{};
         if (session.role() != net::Role::Client || msg.payloadLen != sizeof(p)) {
-            ::coop::object_content::custom_picture::NoteWireRefusal(msg.senderPeerSlot, "a picture denial the wrong way or of the wrong length");
+            ::coop::content_fetch::NoteWireRefusal(msg.senderPeerSlot, "a file denial the wrong way or of the wrong length");
             break;
         }
         std::memcpy(&p, msg.payload, sizeof(p));
-        if (p.why > net::kPictureDenyWhyMax) {
-            ::coop::object_content::custom_picture::NoteWireRefusal(msg.senderPeerSlot, "a picture denial of an unknown reason");
+        if (p.why > net::kFileDenyWhyMax) {
+            ::coop::content_fetch::NoteWireRefusal(msg.senderPeerSlot, "a file denial of an unknown reason");
             break;
         }
-        ::coop::object_content::custom_picture::OnPictureDeny(p);
+        ::coop::content_fetch::Id id{};
+        std::memcpy(id.data(), p.id, id.size());
+        ::coop::content_fetch::OnDeny(p.kind, id, static_cast<::coop::content_fetch::DenyWhy>(p.why));
         break;
     }
+    case net::ReliableKind::ContentListEnd: {
+        // HOST->ONE CLIENT (coop/content_policy/host_list): the host has announced every file it offers. From the host, no
+        // payload; anything else is dropped and tallied.
+        if (session.role() != net::Role::Client || msg.senderPeerSlot != 0 || msg.payloadLen != 0) {
+            ::coop::content_fetch::NoteWireRefusal(msg.senderPeerSlot, "an end of the host's list the wrong way or with a payload");
+            break;
+        }
+        ::coop::printer_model::OnListEnd();  // held while a guest's own model folders are checked, then the policy's
+        break;
+    }
+    case net::ReliableKind::PrinterModelRow:
+        // HOST->CLIENTS (coop/printer_model/printer_model): the module judges the way, the sender, the length and the bounds.
+        ::coop::printer_model::OnRow(msg.senderPeerSlot, session.role() == net::Role::Client, msg.payload, msg.payloadLen);
+        break;
     case net::ReliableKind::RoombaState:
     case net::ReliableKind::RoombaIntent: {
         // RoombaState HOST->ALL, RoombaIntent CLIENT->HOST (coop/props/roomba_sync). Exact length.
@@ -307,6 +339,40 @@ bool HandlePropDeviceEvent(net::Session& session,
             break;
         }
         ::coop::detector_sync::OnPulse(msg.senderPeerSlot, p);
+        break;
+    }
+    case net::ReliableKind::ChildPropBreak: {
+        // HOST->ALL a level building's own prop broke (coop/props/child_prop_break).
+        net::ChildPropBreakPayload p{};
+        if (session.role() != net::Role::Client || msg.senderPeerSlot != 0 || msg.payloadLen != sizeof(p)) {
+            UE_LOGW("event_feed: ChildPropBreak dropped (role, slot %d or length %zu)", msg.senderPeerSlot,
+                    static_cast<size_t>(msg.payloadLen));
+            break;
+        }
+        std::memcpy(&p, msg.payload, sizeof(p));
+        if (!ChildNameWellFormed(p.cls, p.key)) {
+            UE_LOGW("event_feed: ChildPropBreak malformed -- dropping");
+            break;
+        }
+        ::coop::child_prop_break::OnBreak(p);
+        break;
+    }
+    case net::ReliableKind::ChildPropHitAsk: {
+        // CLIENT->HOST a swing at one. Never relayed; the judge is coop/player/hit_judge.
+        net::ChildPropHitAskPayload p{};
+        if (session.role() != net::Role::Host || msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers ||
+            msg.payloadLen != sizeof(p)) {
+            UE_LOGW("event_feed: ChildPropHitAsk dropped (role, slot %d or length %zu)", msg.senderPeerSlot,
+                    static_cast<size_t>(msg.payloadLen));
+            break;
+        }
+        std::memcpy(&p, msg.payload, sizeof(p));
+        if (!ChildNameWellFormed(p.cls, p.key) || !std::isfinite(p.damage) || !std::isfinite(p.hitLoc[0]) ||
+            !std::isfinite(p.hitLoc[1]) || !std::isfinite(p.hitLoc[2])) {
+            UE_LOGW("event_feed: ChildPropHitAsk from slot %d malformed -- dropping", msg.senderPeerSlot);
+            break;
+        }
+        ::coop::child_prop_break::OnHitAsk(msg.senderPeerSlot, p);
         break;
     }
     default:

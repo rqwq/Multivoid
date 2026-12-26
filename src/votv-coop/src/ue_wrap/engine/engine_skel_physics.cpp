@@ -26,8 +26,7 @@ void* FnOn(void* component, const wchar_t* name) {
     return R::FindDispatchFunctionCached(R::ClassOf(component), name);
 }
 
-// The bone's FName, interned once per distinct name (Conv_StringToName allocates). False when the name
-// table is not ready, so the caller retries on its next call.
+// The bone's FName, interned once per distinct name. False when the name could not be made.
 bool BoneFName(const wchar_t* boneName, R::FName& out) {
     static std::unordered_map<std::wstring, R::FName> sNames;
     auto it = sNames.find(boneName);
@@ -51,6 +50,7 @@ void* ReadLivePtr(void* obj, int32_t off) {
 
 // The three rules of K2_DetachFromComponent (EDetachmentRule) and K2_AttachToComponent (EAttachmentRule).
 constexpr uint8_t kDetachKeepWorld = 1;
+constexpr uint8_t kAttachKeepWorld = 1;
 constexpr uint8_t kAttachSnapToTarget = 2;
 
 }  // namespace
@@ -87,6 +87,23 @@ bool ReadComponentWorldTransform(void* sceneComponent, FTransform& out) {
     ParamFrame f(fn);
     if (!Call(sceneComponent, f)) return false;
     out = f.Get<FTransform>(L"ReturnValue");
+    return true;
+}
+
+bool AttachedSpawnPlace(void* sceneComponent, uint8_t locationType, FVector& place) {
+    if (!sceneComponent || !R::IsLive(sceneComponent)) return false;
+    if (locationType == 1) return true;  // KeepWorldPosition
+    FTransform t;
+    if (!ReadComponentWorldTransform(sceneComponent, t)) return false;
+    // KeepRelativeOffset (0) offsets from the component; the two snapping types start at it.
+    const FVector v = locationType == 0 ? FVector{place.X * t.SX, place.Y * t.SY, place.Z * t.SZ} : FVector{};
+    // v turned by the unit quaternion q, then moved: v + w * u + q x u + translation, with u = 2 q x v.
+    const float ux = 2.f * (t.RotY * v.Z - t.RotZ * v.Y);
+    const float uy = 2.f * (t.RotZ * v.X - t.RotX * v.Z);
+    const float uz = 2.f * (t.RotX * v.Y - t.RotY * v.X);
+    place = {t.TX + v.X + t.RotW * ux + (t.RotY * uz - t.RotZ * uy),
+             t.TY + v.Y + t.RotW * uy + (t.RotZ * ux - t.RotX * uz),
+             t.TZ + v.Z + t.RotW * uz + (t.RotX * uy - t.RotY * ux)};
     return true;
 }
 
@@ -187,7 +204,7 @@ bool AttachComponentSnapToTarget(void* sceneComponent, void* parent) {
     f.Set<void*>(L"Parent", parent);  // SocketName stays NAME_None (a zeroed frame)
     f.Set<uint8_t>(L"LocationRule", kAttachSnapToTarget);
     f.Set<uint8_t>(L"RotationRule", kAttachSnapToTarget);
-    f.Set<uint8_t>(L"ScaleRule", kAttachSnapToTarget);
+    f.Set<uint8_t>(L"ScaleRule", kAttachKeepWorld);
     f.Set<bool>(L"bWeldSimulatedBodies", false);
     return Call(sceneComponent, f) && f.Get<bool>(L"ReturnValue");
 }

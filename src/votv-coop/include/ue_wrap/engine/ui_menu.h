@@ -1,7 +1,7 @@
 // ue_wrap/engine/ui_menu.h -- the game's ui_menu_C widget: the one class both the main menu and the pause
 // menu are built from (isPause tells them apart). The engine-wrapper layer (principle 7): the class's
 // function row, its tick function, the isPause bit and the gamemode's reference to the live menu, with no
-// gameplay, network or coop state. What the mod does on the menu (the MULTIPLAYER button, the Save button's
+// gameplay, network or coop state. What the mod does on the menu (the Join a game button, the Save button's
 // grey-out, the death-flee bypass) lives in the callers.
 //
 // Everything here is the game thread's, and a miss is never cached: the class may not be loaded yet, and the
@@ -46,5 +46,16 @@ bool IsPauseInstance(void* menu);
 // The in-game pause menu: GamemodeMenu() when that widget reads isPause, so null in the "menu" level, where
 // the field holds the main menu. Same null cases otherwise.
 void* PauseMenu();
+
+// Whether the pause menu is up: the widget's own Visibility field is neither Collapsed (1) nor Hidden (2), which is what
+// the game asks of it. A field read, for a caller on every tick; umg::WidgetVisibility is a call into the engine. False with
+// no pause menu (the main menu, no world).
+bool PauseMenuUp();
+
+// Whether `menu`, the main menu, shows its bare first page: `switcher_widgets` on index 0, the page the game's own
+// Escape and Back return to (every other index is one of its screens, or one of a mod's), with none of its dialogs over
+// it (umg_mess, umg_exitConfirm, umg_resetSave, collapsed until raised). Null when bare, else what stands in the way, in
+// words; a read that failed is said as such, never taken for bare.
+const char* MainPageBlocker(void* menu);
 
 }  // namespace ue_wrap::ui_menu

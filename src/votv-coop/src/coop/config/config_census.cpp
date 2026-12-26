@@ -36,7 +36,7 @@ using config_registry::Row;
 // integer its own digits, a float the catalog's C-locale emission, an enum its canonical token.
 // Every kind goes through the same *FromRaw core the live Resolve functions use, so this is
 // exactly what the RESOLVER returns -- before a consumer's own clamp. Two consumers clamp further
-// and the census does not follow them there: ReadNickname caps length and repertoire, and
+// and the census does not follow them there: ReadNickname caps the length, and
 // ReadPlayerSkin replaces an unknown skin with a random starter.
 std::string ResolvedText(const Row& r, const std::string& raw) {
     char buf[64];
@@ -51,6 +51,11 @@ std::string ResolvedText(const Row& r, const std::string& raw) {
         case Kind::Enum:
             return internal::EnumFromRaw(&r, true, raw);
         case Kind::String:
+            if (const config_registry::RowWords* words = config_registry::WordsOf(&r)) {
+                std::string canonical;
+                return internal::CanonicalWords(*words, raw, canonical) ? canonical : internal::DefaultText(r);
+            }
+            break;
         case Kind::Identity:
             break;
     }

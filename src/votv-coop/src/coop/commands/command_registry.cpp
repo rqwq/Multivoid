@@ -28,10 +28,10 @@ bool ValidName(std::string_view s) {
 }
 
 // Words that name nodes which are not commands (`multivoid.printer.*`, `multivoid.admin.menu`,
-// `multivoid.command.selector`, `multivoid.gameplay.*`, `multivoid.dev.*`): no command may take them.
+// `multivoid.command.selector`, `multivoid.gameplay.*`, `multivoid.dev.*`, `multivoid.plate.*`): no command may take them.
 bool Reserved(std::string_view name) {
     return name == "printer" || name == "content" || name == "admin" || name == "command" || name == "gameplay" ||
-           name == "dev";
+           name == "dev" || name == "plate";
 }
 
 using NodeMap = std::map<std::string, NodeDecl, std::less<>>;
@@ -185,8 +185,19 @@ struct TreeCheck {
                                 "': a notHost argument or an Exempt qualifier needs a pastTense");
             }
             if (!Qualifiers(s, effective)) return false;
+            // A verb that spares the host acts on a person, and the dispatcher asks who helps the host run the game
+            // only under an Exempt qualifier: a verb that forgets it cannot be registered.
+            bool sparesHost = false, exempt = false;
+            for (const ArgSpec* a : effective)
+                sparesHost = sparesHost ||
+                             (a->notHost && (a->kind == ArgKind::Player || a->kind == ArgKind::PlayerOrId));
+            for (const Qualifier& q : s.qualifiers) exempt = exempt || q.kind == QualKind::Exempt;
+            if (sparesHost && !exempt)
+                return Fail("'" + s.name + "': a notHost Player or PlayerOrId argument needs an Exempt qualifier");
         }
 
+        if (!s.alsoNode.empty() && !IsDeclared(s.alsoNode))
+            return Fail("'" + s.name + "': alsoNode names the undeclared node '" + s.alsoNode + "'");
         std::string node;
         if (!s.nodeOf.empty()) {
             if (!IsDeclared(s.nodeOf))
@@ -277,7 +288,8 @@ void Registry::Record(const CommandSpec& c, const std::string& parentPath,
     } else {
         info.node = (parentNode.empty() ? std::string("multivoid") : parentNode) + "." + c.name;
         if (c.handler != nullptr)
-            nodes_.emplace(info.node, NodeDecl{info.node, c.defaultGranted, c.description});
+            nodes_.emplace(info.node, NodeDecl{info.node, c.defaultGranted,
+                                               c.nodeDescription != nullptr ? c.nodeDescription : c.description});
     }
     for (const Qualifier& q : c.qualifiers) {
         if (!q.node.empty()) continue;

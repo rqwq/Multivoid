@@ -7,6 +7,7 @@
 #include "coop/element/object_scan_hub.h"  // the parity pass rides its slices
 #include "coop/player/hand_item.h"         // CollectHandAxisActors: a hand is never a holder
 #include "coop/player/players_registry.h"  // kMaxPeers
+#include "coop/props/named_child.h"        // which child actors are props of the session
 #include "ue_wrap/actors/prop.h"           // KeyFieldOf, ReadKeyField
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
@@ -14,7 +15,6 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/sdk_profile.h"   // the prop base name
-#include "ue_wrap/engine/engine.h"          // IsChildActor
 #include "ue_wrap/engine/world_identity.h"
 #include "ue_wrap/facts/function_row.h"
 
@@ -90,7 +90,6 @@ bool g_deadSaid = false;
 // The install cannot index: a watch or the listener refused, or a watch dead for good. Read off the game thread
 // by the session start's refusal.
 std::atomic<bool> g_unavailable{false};
-bool g_namesSettled = false;  // all four watches live or dead for good
 bool g_staleParkSaid = false;
 bool g_findPendingSaid = false;  // the first Find that met Pending this session is named
 bool g_forgotOne = false;        // [dev] key_index_forget_one: done for this session
@@ -345,8 +344,8 @@ constexpr int kEveryLane = -1;
 
 // A holder counts when its slot still holds it with its serial and no kill flags, it is readable, its class
 // still keeps a key field holding the key it was indexed under, it is of the lane the read is for, it is
-// neither a child actor nor a hand, and it belongs to the world the game is running (the scan hub's rule,
-// object_scan_hub.cpp).
+// neither a hand nor a child actor the prop lanes leave out (coop/props/named_child), and it belongs to the world
+// the game is running (the scan hub's rule, object_scan_hub.cpp).
 Verdict Judge(const Holder& h, void* world, int lane) {
     if (!R::IsLiveByIndex(h.obj, h.idx) || R::SlotSerial(h.idx) != h.serial) return Verdict::Dead;
     if (R::SlotFlags(h.idx) & R::slot_flags::NotYetReadable) return Verdict::Excluded;
@@ -354,7 +353,7 @@ Verdict Judge(const Holder& h, void* world, int lane) {
     if (fl.f == KeyField::None) return Verdict::Dead;
     if (!SameName(ue_wrap::prop::ReadKeyField(h.obj, fl.f), h.key)) return Verdict::Moved;
     if (lane != kEveryLane && static_cast<int>(h.lane) != lane) return Verdict::Excluded;
-    if (ue_wrap::engine::IsChildActor(h.obj) || IsHand(h.obj)) return Verdict::Excluded;
+    if (coop::named_child::Excluded(h.obj) || IsHand(h.obj)) return Verdict::Excluded;
     if (world && WI::WorldOf(h.obj) != world) return Verdict::Excluded;
     return Verdict::Counts;
 }
@@ -508,37 +507,30 @@ void ForgetOneIfAsked() {
 // ---- the session ----
 
 bool WatchLive(const ue_wrap::facts::Function& row) { return SG::NameWatchLive(row, kTag); }
-// Dead for good: settled and not live once no name is still resolving (a placeholder can read settled
-// while its live entry is still resolving).
-bool WatchDead(const ue_wrap::facts::Function& row) {
-    return SG::PendingNameCount() == 0 && SG::NameWatchSettled(row, kTag) && !SG::NameWatchLive(row, kTag);
-}
 
 // [dev] key_index_seed_hold_sec: the session's seed waits that long from Begin, so the index is not Live and a
 // joiner's world-ready gate names its wait on it and then clears, which a healthy run never shows. It delays only
-// this machine's own seed, as a slow name resolve would, and opens nothing: not a switch on a receiving gate.
+// this machine's own seed, as a slow seed would, and opens nothing: not a switch on a receiving gate.
 bool SeedHeldForDrill() {
     static const long sHoldSec = coop::config::ResolveInt(coop::config_registry::rows::key_index_seed_hold_sec);
     return sHoldSec > 0 && Clock::now() < g_beganAt + std::chrono::seconds(sHoldSec);
 }
 
 void TrySeed() {
-    // The install is harness::Start's first game-thread task; asked again here, it drives the watches'
-    // names on, and waits while the script gate itself is not armed.
+    // The install is harness::Start's first game-thread task; asked again here, it is a latched no-op.
     Install();
     if (!g_installed || g_deadSaid) return;
-    if (g_watchRefused || !g_listening || WatchDead(kRowInit) || WatchDead(kRowSetKey) || WatchDead(kRowGetKey) ||
-        WatchDead(kRowLoadData)) {
+    if (g_watchRefused || !WatchLive(kRowInit) || !WatchLive(kRowSetKey) || !WatchLive(kRowGetKey) ||
+        !WatchLive(kRowLoadData)) {
         g_unavailable.store(true, std::memory_order_release);
         if (!g_deadSaid) {
             g_deadSaid = true;
-            UE_LOGE("prop_key_index: a key watch or the object-index listener is not available -- the index "
-                    "stays unseeded and every read answers Pending this session");
+            UE_LOGE("prop_key_index: a key watch is not available -- the index stays unseeded and every read answers "
+                    "Pending this session");
         }
         return;
     }
-    if (!WatchLive(kRowInit) || !WatchLive(kRowSetKey) || !WatchLive(kRowGetKey) || !WatchLive(kRowLoadData))
-        return;  // a name still resolving: the next tick
+    if (!g_listening) return;  // the index refused the listener: Install retries it each tick
     if (SeedHeldForDrill()) return;
     // Caught up first: the seed is the moment the index promises to hold every live keyed prop, and the
     // host's uniqueness check reads it as it stands in the very ticks the census enrols the world. Seeding
@@ -596,6 +588,18 @@ void SummaryIfDue() {
     g_sum.unobserved = unobserved;  // a count of the run: its first one is named once
 }
 
+// The index's listener, taken once. Install asks again each tick, so an add the object index refused (a drain was
+// running) is retried until it takes; the refusal is logged once.
+void EnsureListening() {
+    if (g_listening) return;
+    g_listening = OI::AddListener(OI::Listener{nullptr, &OnCreated, &OnDeleted});
+    static bool sRefusalSaid = false;
+    if (!g_listening && !sRefusalSaid) {
+        sRefusalSaid = true;
+        UE_LOGE("prop_key_index: the object index refused the listener (a drain was running); the next tick retries");
+    }
+}
+
 }  // namespace
 
 void RegisterLane(Lane lane, bool (*isClass)(void* cls), uint64_t (*epoch)()) {
@@ -613,28 +617,20 @@ void RegisterLane(Lane lane, bool (*isClass)(void* cls), uint64_t (*epoch)()) {
 }
 
 void Install() {
-    // The building pieces are the one lane beside the props: the four roots resolve through the piece test, and its
+    // The building pieces are the one lane beside the props: the five roots resolve through the piece test, and its
     // epoch tells the index when a root first published.
     RegisterLane(Lane::Building, &ue_wrap::prop::IsClassBuildPiece, &ue_wrap::prop::PieceRootsEpoch);
     if (g_installed) {
-        // A name watch resolves on the game thread when someone drives it; until all four have settled
-        // (live, or dead for good), this tick does.
-        if (!g_namesSettled) {
-            SG::ResolvePendingNames();
-            g_namesSettled = SG::NameWatchSettled(kRowInit, kTag) && SG::NameWatchSettled(kRowSetKey, kTag) &&
-                             SG::NameWatchSettled(kRowGetKey, kTag) && SG::NameWatchSettled(kRowLoadData, kTag);
-        }
+        EnsureListening();   // a refused add (a drain was running) is retried by this tick
         return;
     }
-    if (!SG::IsInstalled()) return;
     g_installed = true;
     const bool ok = SG::WatchName(kRowInit, kTag, nullptr, &OnPost) &&
                     SG::WatchName(kRowSetKey, kTag, nullptr, &OnPost) &&
                     SG::WatchName(kRowGetKey, kTag, nullptr, &OnPost) &&
                     SG::WatchName(kRowLoadData, kTag, nullptr, &OnPost);
     g_watchRefused = !ok;
-    OI::AddListener(OI::Listener{nullptr, &OnCreated, &OnDeleted});
-    g_listening = true;
+    EnsureListening();
     if (g_watchRefused) g_unavailable.store(true, std::memory_order_release);
     // [dev] key_index_refuse_install: the install reads as unable to index, the one way to see a session refused
     // (MV-J32) on a build that hooks fine. Nothing is refused in the gate or the watches themselves.
@@ -726,8 +722,8 @@ Read AnotherHolder(const std::wstring& key, void* self, void** other) {
 
 bool CanAnswer() {
     if (!g_wanted) return true;  // no session index to wait for
-    // Live comes on the first session tick after the four names resolve, and an any-class name watch never
-    // dies once resolved; an install that cannot index never starts a session, and a join that meets one ends
+    // Live comes on the first session tick after the four watches are taken, and an any-class name watch never
+    // dies once taken; an install that cannot index never starts a session, and a join that meets one ends
     // (Unavailable). Unlike the barrier's other terms this one has no deadline and no degraded announce: an
     // index that does not hold the world would duplicate it. The per-batch drain reaches a zero
     // backlog on its own: a gate asked every tick never drains (DrainAll answers a miss, not a tick). A birth

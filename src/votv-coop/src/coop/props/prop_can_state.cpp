@@ -35,9 +35,7 @@ UE_FACT_FN(kRowInit, "prop_can_state", nullptr, L"init", AnyClass);
 constexpr int kTag = 0x43414E53;  // 'CANS'
 
 std::atomic<coop::net::Session*> g_session{nullptr};
-enum class Reg : uint8_t { Pending, Registered, Refused };
-Reg  g_reg = Reg::Pending;
-bool g_settled = false;
+bool g_tried = false;
 
 struct CanState {
     bool    opened = false;
@@ -123,7 +121,7 @@ bool ReadState(void* object, CanState& out) {
 CanState DefaultsOf(void* object) {
     ClassInfo& info = InfoOf(R::ClassOf(object));
     if (info.haveDefaults) return info.defaults;
-    // A miss walks the object array once per class per world (the table goes with the world), not on every new can.
+    // A miss is asked once per class per world (the table goes with the world), not on every new can.
     if (info.missLogged) return CanState{};
     CanState d{};
     void* const cdo = R::FindClassDefaultObject(R::ClassNameOf(object).c_str());
@@ -222,7 +220,9 @@ void OnInitPost(const sg::Call& c) {
         know();
         return;
     }
-    const bool sent = coop::prop_save_data::Publish(s, c.object, key);
+    // [dev] can_publish_off, the sibling drill's canopener red: a change here is kept here alone.
+    static const bool publishOff = coop::config::ResolveFlag(::coop::config_registry::rows::can_publish_off);
+    const bool sent = !publishOff && coop::prop_save_data::Publish(s, c.object, key);
     if (sent) {
         know();
         ++g_known[key].published;
@@ -237,21 +237,14 @@ void OnInitPost(const sg::Call& c) {
 
 void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
-    if (g_reg != Reg::Pending) return;
-    g_reg = sg::WatchName(kRowInit, kTag, nullptr, &OnInitPost) ? Reg::Registered : Reg::Refused;
-}
-
-void Tick() {
-    if (g_settled || g_reg == Reg::Pending) return;
-    if (g_reg == Reg::Registered) sg::ResolvePendingNames();
-    if (g_reg == Reg::Registered && sg::NameWatchLive(kRowInit, kTag)) {
-        g_settled = true;
-        UE_LOGI("prop_can_state: the watch on every class's init is live");
-    } else if (g_reg == Reg::Refused || sg::NameWatchSettled(kRowInit, kTag)) {
-        g_settled = true;
-        UE_LOGE("prop_can_state: the watch on every class's init is dead -- a can's lid and contents stay on the "
+    if (g_tried) return;
+    g_tried = true;
+    // A refusal is final for this game build: one attempt, the outcome said once.
+    if (sg::WatchName(kRowInit, kTag, nullptr, &OnInitPost))
+        UE_LOGI("prop_can_state: the watch on every class's init is registered");
+    else
+        UE_LOGE("prop_can_state: the watch on every class's init was refused -- a can's lid and contents stay on the "
                 "machine that changed them");
-    }
 }
 
 Counts CountsNow() { return {g_published, g_landed, g_withheld, g_rebirths, g_rebirthsCarried}; }

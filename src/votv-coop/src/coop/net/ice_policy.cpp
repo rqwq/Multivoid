@@ -4,6 +4,7 @@
 
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
+#include "coop/net/online_services.h"
 #include "coop/net/session.h"
 #include "ue_wrap/core/log.h"
 
@@ -27,6 +28,10 @@ std::string UnreadableDetail(const IcePolicy& p) {
     if (p.fileUnreadable) return p.origin + " " + p.fileFault;
     return "net.ice=" + Printable(p.refused) + " from " + p.origin;
 }
+
+// The whole verdict of the online-services latch, pure: only a session that took its config from our
+// master's answer is refused, and only while the switch is off.
+bool OnlineServicesRefused(bool latched, bool on) { return latched && !on; }
 
 }  // namespace
 
@@ -57,6 +62,18 @@ Refusal IcePolicyRefusal(const IcePolicy& policy, const Config& cfg) {
                 "no TURN server in this session: a lobby's comes from its master, a dial with no "
                 "master uses net.turn"};
     return {};
+}
+
+Refusal OpenFallbackRefusal(const IcePolicy& policy, bool servicesOff, const std::string& refusedWord) {
+    if (!policy.readable) return {EndReason::IcePolicyUnreadable, UnreadableDetail(policy)};
+    if (!policy.relayOnly) return {};
+    if (servicesOff) return {EndReason::OnlineServicesOff, {}};
+    return {EndReason::CouldNotStart, refusedWord.empty() ? std::string(kRelayListSilentDetail) : kRelayListRefusedDetail + refusedWord};
+}
+
+Refusal OnlineServicesRefusal(const Config& cfg) {
+    if (!OnlineServicesRefused(cfg.usesOnlineServices, online_services::On())) return {};
+    return {EndReason::OnlineServicesOff, {}};
 }
 
 bool RunIcePolicySelftest() {
@@ -143,6 +160,40 @@ bool RunIcePolicySelftest() {
         if (got.detail == d.want) { ++pass; continue; }
         UE_LOGW("ice-policy selftest: %s printed as '%s', expected '%s'", d.what,
                 got.detail.c_str(), d.want.c_str());
+    }
+    // An Automatic host the master did not take: only `all` may go on to an open port.
+    struct Fallback { const char* what; Pol pol; bool servicesOff; const char* word; EndReason want; const char* detail; };
+    static const Fallback kFallback[] = {
+        {"unreadable fallback",         Unreadable, false, "",        kJ28,                         nullptr},
+        {"relay fallback, no answer",   Relay,      false, "",        EndReason::CouldNotStart,     "relay_list_silent"},
+        {"relay fallback, refused",     Relay,      false, "blocked", EndReason::CouldNotStart,     "relay_list_refused=blocked"},
+        {"relay fallback, services off", Relay,     true,  "",        EndReason::OnlineServicesOff, ""},
+        {"all fallback, no answer",     All,        false, "",        kNone,                        ""},
+        {"all fallback, refused",       All,        false, "blocked", kNone,                        ""},
+        {"all fallback, services off",  All,        true,  "",        kNone,                        ""},
+    };
+    for (const Fallback& f : kFallback) {
+        ++total;
+        IcePolicy p;
+        p.readable = f.pol != Unreadable;
+        p.relayOnly = f.pol == Relay;
+        const Refusal got = OpenFallbackRefusal(p, f.servicesOff, f.word);
+        if (got.code == f.want && (!f.detail || got.detail == f.detail)) { ++pass; continue; }
+        UE_LOGW("ice-policy selftest: '%s' -> %s (%s), expected %s", f.what,
+                got.code == kNone ? "none" : Describe(got.code).id, got.detail.c_str(),
+                f.want == kNone ? "none" : Describe(f.want).id);
+    }
+    // The online-services latch: refused only for a latched session while the switch is off.
+    struct Latch { bool latched, on, want; };
+    static const Latch kLatch[] = {
+        {false, false, false}, {false, true, false}, {true, false, true}, {true, true, false},
+    };
+    for (const Latch& l : kLatch) {
+        ++total;
+        if (OnlineServicesRefused(l.latched, l.on) == l.want) { ++pass; continue; }
+        UE_LOGW("ice-policy selftest: online-services latch %d switch %d -> %s, expected %s",
+                l.latched ? 1 : 0, l.on ? 1 : 0, l.want ? "allowed" : "refused",
+                l.want ? "refused" : "allowed");  // the verdict was the opposite of the row's
     }
     const bool ok = (pass == total);
     if (ok) UE_LOGI("ice-policy selftest: PASS (%d/%d cases)", pass, total);

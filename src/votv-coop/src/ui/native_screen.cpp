@@ -1,5 +1,5 @@
 // ui/native_screen.cpp -- the hand-built native-screen kit: the measured palette, the framed box,
-// the window shell, the chrome button and the one hit test. See ui/native_screen.h and
+// the window shell, the chrome button and the cursor's widget-space conversion. See ui/native_screen.h and
 // docs/votv-ui-style.md for the measurements behind the constants.
 
 #include "ui/native_screen.h"
@@ -12,7 +12,10 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_widget.h"   // SetTextBlockColorDispatch
+#include "ue_wrap/engine/object_spawn.h"
 #include "ue_wrap/engine/umg_build.h"
+#include "ue_wrap/engine/widget_values.h"
 
 #include <windows.h>   // POINT
 
@@ -41,18 +44,21 @@ FLinearColor Srgb(int r, int g, int b, float a) {
     return FLinearColor{f(r), f(g), f(b), a};
 }
 
-FLinearColor Panel()  { return Srgb(0x16, 0x16, 0x18); }
-FLinearColor Border() { return Srgb(0x64, 0x64, 0x64); }
-FLinearColor RowBg()  { return Srgb(0x24, 0x24, 0x26); }
-FLinearColor RowSel() { return Srgb(0x4A, 0x22, 0x05); }
-FLinearColor Text()   { return Srgb(0xFF, 0xFF, 0xFF); }
-FLinearColor Accent() { return Srgb(0xFF, 0x7C, 0x00); }
-FLinearColor Hover()  { return Srgb(0xFF, 0xBC, 0x00); }
-FLinearColor Amber()  { return Srgb(0xFF, 0xAA, 0x00); }
-FLinearColor Dim()    { return Srgb(0xA5, 0xA5, 0xA5); }
-FLinearColor Own()    { return Srgb(0x9E, 0xEA, 0xB3); }
-FLinearColor Bad()    { return Srgb(0xFF, 0x30, 0x30); }
-FLinearColor Black()  { return Srgb(0x0C, 0x0C, 0x0E); }
+FLinearColor Panel()    { return Srgb(0x1A, 0x1A, 0x1A); }
+FLinearColor Border()   { return Srgb(0x64, 0x64, 0x64); }
+FLinearColor RowBg()    { return Srgb(0x31, 0x31, 0x31); }
+FLinearColor RowSel()   { return Srgb(0x4A, 0x22, 0x05); }
+FLinearColor Text()     { return Srgb(0xFF, 0xFF, 0xFF); }
+FLinearColor Accent()   { return Srgb(0xFF, 0x7C, 0x00); }
+FLinearColor BtnLabel() { return Srgb(0xFF, 0x89, 0x00); }
+FLinearColor Hover()    { return Srgb(0xFF, 0xFF, 0x00); }
+FLinearColor Amber()    { return Srgb(0xFF, 0xAA, 0x00); }
+FLinearColor Dim()      { return Srgb(0xFF, 0xFF, 0xFF, 0.5f); }
+FLinearColor Bad()      { return Srgb(0xFF, 0x00, 0x00); }
+FLinearColor Black()    { return Srgb(0x00, 0x00, 0x00); }
+FLinearColor Value()    { return Srgb(0xFF, 0xBC, 0x00); }
+FLinearColor Plain()    { return Srgb(0xFF, 0xFF, 0xFF); }
+FLinearColor CardPicked() { return Srgb(0x4A, 0x22, 0x05); }
 
 void* ReadPtr(void* base, int32_t off) {
     return (base && off >= 0) ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(base) + off)
@@ -61,7 +67,7 @@ void* ReadPtr(void* base, int32_t off) {
 
 // A sub-screen donor is read off the switcher's own child list: FindObjectByClass returns a
 // different non-CDO instance (a WidgetBlueprint's widget-tree template is not named Default__, so
-// the CDO skip in reflection.cpp keeps it), and every donor field read through it is null.
+// the CDO skip in reflection_find.cpp keeps it), and every donor field read through it is null.
 void* SwitcherChild(void* switcher, const wchar_t* className) {
     const int32_t n = U::ChildCount(switcher);
     for (int32_t i = 0; i < n && i < 64; ++i) {
@@ -102,7 +108,47 @@ void* DonorChild(void* userWidget, const wchar_t* name) {
 
 void* Spawn(const wchar_t* cls, void* outer) {
     void* k = R::FindClass(cls);
-    return k ? E::SpawnUObject(k, outer) : nullptr;
+    return k ? ue_wrap::object_spawn::SpawnObject(k, outer) : nullptr;
+}
+
+bool SpawnTreeRoot(void* outer, void*& root, void*& overlay) {
+    root = overlay = nullptr;
+    void* const r    = Spawn(P::name::UserWidgetClass, outer);
+    void* const tree = r ? Spawn(P::name::WidgetTreeClass, r) : nullptr;
+    void* const ovl  = tree ? Spawn(L"Overlay", tree) : nullptr;
+    if (!r || !tree || !ovl) return false;
+    // The two back-pointers UMG writes for a cooked widget; without them the tree renders nothing
+    // and reports no children.
+    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(r) + P::off::UUserWidget_WidgetTree) = tree;
+    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(tree) + P::off::UWidgetTree_RootWidget) = ovl;
+    root = r;
+    overlay = ovl;
+    return true;
+}
+
+bool BuildCornerBox(void* outer, Corner corner, float marginX, float marginY, CornerBox& out) {
+    void* const root   = Spawn(P::name::UserWidgetClass, outer);
+    void* const tree   = root ? Spawn(P::name::WidgetTreeClass, root) : nullptr;
+    void* const canvas = tree ? Spawn(L"CanvasPanel", tree) : nullptr;
+    void* const box    = canvas ? Spawn(P::name::VerticalBoxClass, canvas) : nullptr;
+    void* const slot   = box ? U::AddChild(canvas, box) : nullptr;
+    if (!slot) return false;
+    const float x = corner == Corner::LowerRight ? 1.f : 0.f;   // the screen's side the corner is on
+    const float anchors[4] = {x, 1.f, x, 1.f};                  // min and max: that corner
+    const float pivot[2] = {x, 1.f};                            // the box's own same corner sits on it
+    // Left, top: the position, inward from the corner; no size, it is auto.
+    const float offsets[4] = {corner == Corner::LowerRight ? -marginX : marginX, -marginY, 0.f, 0.f};
+    const bool autoSize = true;
+    if (!U::CallOneValue(slot, L"CanvasPanelSlot", L"SetAnchors", anchors, sizeof(anchors)) ||
+        !U::CallOneValue(slot, L"CanvasPanelSlot", L"SetAlignment", pivot, sizeof(pivot)) ||
+        !U::CallOneValue(slot, L"CanvasPanelSlot", L"SetAutoSize", &autoSize, sizeof(autoSize)) ||
+        !U::CallOneValue(slot, L"CanvasPanelSlot", L"SetOffsets", offsets, sizeof(offsets)))
+        return false;
+    // The two back-pointers UMG writes for a cooked widget; without them the tree renders nothing.
+    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(root) + P::off::UUserWidget_WidgetTree) = tree;
+    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(tree) + P::off::UWidgetTree_RootWidget) = canvas;
+    out = CornerBox{root, box};
+    return true;
 }
 
 // One styled UTextBlock in `panel`, with an optional horizontal-box fill weight (0 = auto-size).
@@ -184,7 +230,7 @@ void SetSlotPadding(void* slot, size_t padOff, float l, float t, float r, float 
 }
 
 bool BuildWindowShell(void* switcher, float widthPx, float heightPx, const wchar_t* title,
-                      WindowShell& out) {
+                      WindowShell& out, float rightReservePx) {
     out = WindowShell{};
     if (!switcher) return false;
     constexpr float kBorderPx = 2.f;
@@ -196,22 +242,16 @@ bool BuildWindowShell(void* switcher, float widthPx, float heightPx, const wchar
     // it tracks DPI the way the game's own borders do.
     constexpr float kPadPx    = kNativeRingPx;
 
-    void* root = Spawn(P::name::UserWidgetClass, switcher);
-    void* tree = root ? Spawn(P::name::WidgetTreeClass, root) : nullptr;
-    void* ovl  = tree ? Spawn(L"Overlay", tree) : nullptr;
-    if (!root || !tree || !ovl) return false;
-    // The two back-pointers UMG writes for a cooked widget; without them the tree renders nothing
-    // and reports no children.
-    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(root) + P::off::UUserWidget_WidgetTree) = tree;
-    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(tree) + P::off::UWidgetTree_RootWidget) = ovl;
+    void* root = nullptr;
+    void* ovl  = nullptr;
+    if (!SpawnTreeRoot(switcher, root, ovl)) return false;
 
-    // The scrim: a full-screen UImage with tint (0, 0, 0, 0.55) and no ResourceObject, which dims
-    // the menu behind every native sub-screen (the game's own is 0.5; a little darker keeps the
-    // darker window readable against a bright menu); being Visible, it absorbs a click that misses
-    // the window.
+    // The scrim: a full-screen UImage with tint (0, 0, 0, 0.5) and no ResourceObject, which dims
+    // the menu behind every native sub-screen as the game's own does (black 0.5 behind the window,
+    // docs/votv-ui-style.md, Metrics); being Visible, it absorbs a click that misses the window.
     void* scrim = Spawn(L"Image", ovl);
     if (!scrim) return false;
-    U::SetImageTintRaw(scrim, FLinearColor{0.f, 0.f, 0.f, 0.55f});
+    U::SetImageTintRaw(scrim, FLinearColor{0.f, 0.f, 0.f, 0.5f});
     E::SetWidgetVisibility(scrim, 0);
     if (void* s = U::AddChild(ovl, scrim))
         U::SetSlotAlign(s, P::off::UOverlaySlot_HAlign, P::off::UOverlaySlot_VAlign, kFill, kFill);
@@ -226,23 +266,26 @@ bool BuildWindowShell(void* switcher, float widthPx, float heightPx, const wchar
     U::SetSizeBoxHeight(winBox, heightPx);
     if (void* s = U::AddChild(winOvl, col)) {
         U::SetSlotAlign(s, P::off::UOverlaySlot_HAlign, P::off::UOverlaySlot_VAlign, kFill, kFill);
-        // Four more than the ring: the content sits clear of the frame's inner band.
-        SetSlotPadding(s, P::off::UOverlaySlot_Padding, kPadPx + 4.f, kPadPx + 4.f, kPadPx + 4.f,
-                       kPadPx + 4.f);
+        // The ring and no more: the game insets its fill 4 px (Settings, docs/votv-ui-style.md).
+        SetSlotPadding(s, P::off::UOverlaySlot_Padding, kPadPx, kPadPx, kPadPx, kPadPx);
     }
     U::SetContent(winBox, winOvl);
-    if (void* s = U::AddChild(ovl, winBox))
+    if (void* s = U::AddChild(ovl, winBox)) {
         U::SetSlotAlign(s, P::off::UOverlaySlot_HAlign, P::off::UOverlaySlot_VAlign,
                         kCenter, kCenter);
+        // The window centres in the width the reserve leaves; the scrim above is a sibling slot, so it still spans the screen.
+        if (rightReservePx > 0.f)
+            SetSlotPadding(s, P::off::UOverlaySlot_Padding, 0.f, 0.f, rightReservePx, 0.f);
+    }
 
-    // The title strip: centred, in the accent, on a black bordered strip of its own. Cyan appears
-    // in no VOTV menu.
+    // The title strip: the game's title is white, 24, on a framed band whose fill is the window's
+    // (Settings: Image_8 frames CanvasPanel_5).
     void* titleRowPtr = nullptr;
     if (title) {
-        if (void* titleBox = AddFramedBox(col, Black(), kBorderPx)) {
+        if (void* titleBox = AddFramedBox(col, Panel(), kBorderPx)) {
             if (void* titleRow = Spawn(L"HorizontalBox", titleBox)) {
                 titleRowPtr = titleRow;
-                AddText(titleRow, title, 22, Accent(), kJustCenter, 1.f);
+                AddText(titleRow, title, 24, Text(), kJustCenter, 1.f);
                 if (void* s = U::AddChild(titleBox, titleRow)) {
                     U::SetSlotAlign(s, P::off::UOverlaySlot_HAlign, P::off::UOverlaySlot_VAlign,
                                     kFill, kCenter);
@@ -256,6 +299,7 @@ bool BuildWindowShell(void* switcher, float widthPx, float heightPx, const wchar
 
     out.box      = winBox;
     out.root     = root;
+    out.screen   = ovl;
     out.scrim    = scrim;
     out.column   = col;
     out.overlay  = winOvl;
@@ -304,6 +348,29 @@ void ApplySelectableSkin(void* face, void* edge, bool hovered, bool selected) {
     static const FLinearColor kFace = RowBg(), kChosen = RowSel(), kEdge = Border(), kLit = Hover();
     if (face) U::SetImageTint(face, selected ? kChosen : kFace);
     if (edge) U::SetImageTint(edge, PointerLit(hovered, selected) ? kLit : kEdge);
+}
+
+namespace {
+void* g_cardDonor = nullptr;
+// The Normal brush of a UButton's style, the first of the style's four.
+constexpr size_t kNormalBrushOff = P::off::UButton_WidgetStyle + P::off::FButtonStyleBrushes[0];
+}  // namespace
+
+void SetCardBodyDonor(void* donorButton) {
+    if (donorButton && !ReadPtr(donorButton, static_cast<int32_t>(kNormalBrushOff + P::off::FSlateBrush_ResourceObject))) {
+        UE_LOGW("native_screen: card body donor %p has no Normal brush art (ResourceObject is null) -- REFUSED; "
+                "cards keep the flat tinted body", donorButton);
+        return;
+    }
+    g_cardDonor = donorButton;
+}
+
+void ForgetCardBodyDonor() { g_cardDonor = nullptr; }
+
+bool WearCardBrush(void* face) {
+    if (!face || !g_cardDonor || !g_borderDonor) return false;
+    static constexpr size_t kOneBrush[1] = {0};
+    return U::CloneStyle(face, P::off::UImage_Brush, g_cardDonor, kNormalBrushOff, P::off::FSlateBrush_Size, kOneBrush, 1);
 }
 
 bool FramedBoxParts(void* overlay, FramedParts& out) {
@@ -393,6 +460,18 @@ void* AddFramedBox(void* parent, const FLinearColor& fill, float borderPx) {
     return box;
 }
 
+void* SpawnScrollBox(void* parent, void* barDonor) {
+    void* box = Spawn(L"ScrollBox", parent);
+    if (!box) return nullptr;
+    U::CloneStyle(box, P::off::UScrollBox_WidgetBarStyle, barDonor, P::off::UScrollBox_WidgetBarStyle,
+                  P::off::FScrollBarStyle_Size, P::off::FScrollBarStyleBrushes, 9);
+    return box;
+}
+
+// A button label's padding, left and right, above and below.
+constexpr float kBtnPadX = 16.f;
+constexpr float kBtnPadY = 6.f;
+
 // A chrome UButton with a text label, styled from a donor UButton. A real UButton, for the sound:
 // the cloned style carries the game's press and hover FSlateSounds, and Slate's press visual
 // comes free. The label is authored, never cloned (a donor UTextBlock reads null at some timings
@@ -402,36 +481,10 @@ void* BuildButton(void* parent, void* donorBtn, const wchar_t* label, int32_t fo
     void* b = Spawn(P::name::ButtonClass, parent);
     if (!b) return nullptr;
     U::CloneButtonStyle(b, donorBtn);
-    // A probe: the face, size and outline the game puts on the donor's own label, logged once per
-    // donor for the first four, so "two faces or one" is a measurement rather than a screenshot
-    // reading.
-    static int sReported = 0;
-    if (donorBtn && sReported < 4) {
-        // A UButton is a UContentWidget: a panel with exactly one child.
-        if (void* dt = U::ChildAt(donorBtn, 0)) {
-            auto* d = reinterpret_cast<uint8_t*>(dt) + P::off::UTextBlock_Font;
-            void* face = *reinterpret_cast<void**>(d);
-            const int32_t sz = *reinterpret_cast<int32_t*>(d + P::off::FSlateFontInfo_Size);
-            const int32_t ol = *reinterpret_cast<int32_t*>(
-                d + P::off::FSlateFontInfo_OutlineSettings + P::off::FFontOutlineSettings_OutlineSize);
-            UE_LOGW("native_screen[fontprobe] donor '%ls' label class=%ls font='%ls' size=%d "
-                    "outline=%d -- ours will be font_ui size=%d outline=0",
-                    R::ToString(R::NameOf(donorBtn)).c_str(), R::ClassNameOf(dt).c_str(),
-                    face ? R::ToString(R::NameOf(face)).c_str() : L"<null>", sz, ol, fontSize);
-            ++sReported;
-        } else {
-            UE_LOGW("native_screen[fontprobe] donor '%ls' has no content widget -- cannot read "
-                    "the face the game gives its own buttons",
-                    R::ToString(R::NameOf(donorBtn)).c_str());
-            ++sReported;
-        }
-    }
     if (void* t = Spawn(P::name::TextBlockClass, b)) {
-        // Orange, not white: every button label in VOTV is the accent orange (Hide all, Language,
-        // Binds, Back, Reset all, Apply, the gamemode tabs), and white is the title and body text.
-        // White on near-black is the maximum contrast the panel holds and reads heavy; our glyphs
-        // carry less ink than the game's, so the weight was never the difference.
-        U::StyleTextBlock(t, fontSize, Accent(), kJustCenter);
+        // A standalone button's label is #FF8900, not the in-row accent and not white
+        // (docs/votv-ui-style.md, Text).
+        U::StyleTextBlock(t, fontSize, BtnLabel(), kJustCenter);
         E::SetWidgetText(t, label);
         U::SetContent(b, t);
         // SetContent created the UButtonSlot: centre the glyph and pad it out.
@@ -440,7 +493,8 @@ void* BuildButton(void* parent, void* donorBtn, const wchar_t* label, int32_t fo
             *(cs + P::off::UButtonSlot_HAlign) = kCenter;
             *(cs + P::off::UButtonSlot_VAlign) = kCenter;
             auto* pad = reinterpret_cast<float*>(cs + P::off::UButtonSlot_Padding);
-            pad[0] = 16.f; pad[1] = 6.f; pad[2] = 16.f; pad[3] = 6.f;
+            pad[0] = pad[2] = kBtnPadX;
+            pad[1] = pad[3] = kBtnPadY;
         }
     }
     if (void* s = U::AddChild(parent, b))
@@ -449,36 +503,32 @@ void* BuildButton(void* parent, void* donorBtn, const wchar_t* label, int32_t fo
     return b;
 }
 
-namespace {
-
-// Two answers, hit or miss. A third, "this child starts under the cursor, so stop walking",
-// rested on child order matching arranged top-to-bottom order, which a rebuilt or scrolled-out
-// list does not honour, and one violation returned no row for the whole list.
-bool Probe(void* panel, int32_t i, long cx, long cy,
-           const ue_wrap::FVector2D& panelTl, const ue_wrap::FVector2D& panelSz, float* topOut = nullptr) {
-    void* child = U::ChildAt(panel, i);
-    ue_wrap::FVector2D tl{}, sz{};
-    if (!child || !U::WidgetScreenRect(child, tl, sz) || sz.X < 1.f || sz.Y < 1.f)
-        return false;
-    if (topOut) *topOut = tl.Y;
-    if (static_cast<long>(std::floor(tl.Y)) > cy) return false;
-    // Clipped to the panel: a child scrolled out of view is not arranged, so its cached geometry is
-    // whatever it was when it last was (rows have reported positions above the list's own top), and
-    // a stale rect must not claim a cursor inside the viewport.
-    const float top = tl.Y > panelTl.Y ? tl.Y : panelTl.Y;
-    const float bot = (tl.Y + sz.Y) < (panelTl.Y + panelSz.Y) ? (tl.Y + sz.Y)
-                                                              : (panelTl.Y + panelSz.Y);
-    if (bot <= top) return false;   // entirely scrolled out
-    // floor, not a truncating cast: static_cast rounds toward zero, so a negative coordinate would
-    // round the other way and eat the left pixel column of every row.
-    const bool in = cy >= static_cast<long>(std::floor(top)) &&
-                    cy <  static_cast<long>(std::floor(bot)) &&
-                    cx >= static_cast<long>(std::floor(tl.X)) &&
-                    cx <  static_cast<long>(std::floor(tl.X + sz.X));
-    return in;
+void TintDanger(void* button) {
+    const ue_wrap::FLinearColor body = Srgb(0xA0, 0x00, 0x00);
+    U::CallOneValue(button, L"Button", L"SetBackgroundColor", &body, sizeof(body));
+    if (void* text = U::ChildAt(button, 0)) ue_wrap::engine::SetTextBlockColorDispatch(text, Bad());
 }
 
-}  // namespace
+void* BuildSizedButton(void* hbox, void* donorBtn, const wchar_t* label, int32_t fontSize, float widthPx, float heightPx,
+                       void** outBox) {
+    void* box = Spawn(L"SizeBox", hbox);
+    void* row = box ? Spawn(L"HorizontalBox", box) : nullptr;
+    if (!box || !row) return nullptr;
+    if (widthPx > 0.f) U::SetSizeBoxWidth(box, widthPx);
+    if (heightPx > 0.f) U::SetSizeBoxHeight(box, heightPx);
+    U::SetContent(box, row);
+    AddHFill(hbox, box, 0.f, kLeft, kCenter);
+    void* btn = BuildButton(row, donorBtn, label, fontSize);
+    if (btn) SetHSlot(SlotOf(btn), 1.f, kFill, kFill);
+    // BuildButton pads the label to make the hit area; along a side the caller fixed, the box is the hit area, and the padding
+    // would only push the label past the edge of a small button.
+    if (void* const text = btn ? U::ChildAt(btn, 0) : nullptr) {
+        const float side = widthPx > 0.f ? 0.f : kBtnPadX, rise = heightPx > 0.f ? 0.f : kBtnPadY;
+        SetSlotPadding(SlotOf(text), P::off::UButtonSlot_Padding, side, rise, side, rise);
+    }
+    if (outBox) *outBox = box;
+    return btn;
+}
 
 namespace {
 std::optional<int32_t> g_activeIndex;   // game thread only; a reading inside a menu tick, none outside one
@@ -509,117 +559,13 @@ bool SetPage(void* switcher, int32_t index) {
     return wrote;
 }
 
-namespace {
-
-// Where a vertical list's rows are painted now, from the scroll box's own state: row i's top is row0Top + i * pitch, both
-// in the absolute space WidgetScreenRect reports in. The kit's lists are uniform (one row height and one gap), so the
-// content is `count` rows of one pitch, the content's height is the scroll travel plus the view's own height, and the
-// view's offset is ViewOffsetFraction of it.
-// A list with no travel (its content fits the view) never scrolls, so no row can be stale and there is nothing to compare
-// with: `noTravel`, and the rects are what they say.
-struct ScrollModel {
-    bool  ok = false;
-    bool  noTravel = false;
-    float row0Top = 0.f;
-    float pitch = 0.f;
-};
-
-ScrollModel ReadScrollModel(void* panel, int32_t count, float panelTop) {
-    ScrollModel m;
-    ue_wrap::FVector2D tl{}, sz{}, local{};
-    float scale = 0.f, end = 0.f, frac = 0.f;
-    if (count <= 0 || !U::WidgetScreenRect(panel, tl, sz, &scale) || scale <= 0.f ||
-        !U::WidgetLocalSize(panel, local) || local.Y <= 0.f || !U::ScrollOffsetOfEnd(panel, end) ||
-        !U::ViewOffsetFraction(panel, frac))
-        return m;
-    if (end < 1.f) { m.noTravel = true; return m; }
-    const float content = end + local.Y;
-    m.pitch = content / static_cast<float>(count) * scale;
-    m.row0Top = panelTop - frac * content * scale;
-    m.ok = m.pitch > 1.f;
-    return m;
-}
-
-}  // namespace
-
-int32_t ChildAtCursor(void* panel, int32_t count, long cx, long cy, int32_t hint) {
-    if (!panel || count <= 0) return -1;
-    ue_wrap::FVector2D tl{}, sz{};
-    if (!U::WidgetScreenRect(panel, tl, sz) || sz.X < 1.f || sz.Y < 1.f) return -1;
-    if (cx < static_cast<long>(std::floor(tl.X)) ||
-        cx >= static_cast<long>(std::floor(tl.X + sz.X)) ||
-        cy < static_cast<long>(std::floor(tl.Y)) ||
-        cy >= static_cast<long>(std::floor(tl.Y + sz.Y)))
-        return -1;
-    // The children whose cached rect holds the cursor, and the scroll model that says which of them were painted where
-    // they claim (read once, on the first need).
-    constexpr int kMaxCandidates = 8;
-    int32_t cand[kMaxCandidates];
-    float   candTop[kMaxCandidates];
-    int     n = 0;
-    ScrollModel model;
-    bool    modelRead = false;
-    const auto consider = [&](int32_t i) {
-        float top = 0.f;
-        if (n < kMaxCandidates && Probe(panel, i, cx, cy, tl, sz, &top)) { cand[n] = i; candTop[n] = top; ++n; }
-    };
-    const auto placed = [&](int k) {
-        if (!modelRead) { model = ReadScrollModel(panel, count, tl.Y); modelRead = true; }
-        return model.ok && std::fabs(candTop[k] - (model.row0Top + static_cast<float>(cand[k]) * model.pitch)) <=
-                               0.5f * model.pitch;
-    };
-    if (hint >= 0 && hint < count) {
-        consider(hint);
-        // A hit on the previous row that was painted where it claims is the answer: rows do not overlap, so no other
-        // child can hold the cursor, and a sweep along one row costs one rect read and the scroll model.
-        if (n == 1 && (placed(0) || model.noTravel)) return hint;
-    }
-    for (int32_t i = 0; i < count; ++i) {
-        if (i == hint) continue;   // already probed
-        // No early break on a child below the cursor: a scrolled-out child's stale rect can read
-        // far below, and the rows are rebuilt on every sync with no promise that child order
-        // survives. One out-of-order child then ended the walk and returned -1, no row hovered and
-        // none selectable, while the cursor sat inside a later child's rect. At most `count` rect
-        // reads on a list bounded by kMaxRows, on a poll that runs only when the pointer or the
-        // scroll moved.
-        consider(i);
-    }
-    if (n == 0) return -1;
-    // A scrolled-out child is not painted, and Slate keeps the rect it last had: after a jump of the scroll (the
-    // scrollbar's thumb, the game's own scroll-to) the rows that were in view hold their old rects in the middle of the
-    // new view, where they overlap the rows now painted there. Taking the first rect that holds the cursor named one of
-    // them, and a click chose a save that was not under the pointer. The engine's own hovered state does not serve (see
-    // above), so the answer is the child painted where the scroll puts it: its top within half a row of where the
-    // list's offset and row pitch say. Never the first in index order.
-    int pick = -1, fresh = 0;
-    for (int k = 0; k < n; ++k)
-        if (placed(k)) { pick = cand[k]; ++fresh; }
-    if (fresh == 1) return pick;
-    // Nothing to compare with (the model could not be read, or the list cannot scroll): one rect that holds the cursor
-    // is what it says, as before; several are not answered.
-    if (n == 1 && (model.noTravel || !model.ok)) return cand[0];
-    static void* sSaid[8] = {};
-    for (void*& said : sSaid) {
-        if (said == panel) return -1;
-        if (!said) {
-            said = panel;
-            UE_LOGW("native_screen: %d child(ren) of list %p hold the cursor in their cached rects and %d of them are "
-                    "painted where the scroll puts them (scroll model %s); no row is answered. A scrolled-out row keeps "
-                    "the rect it last painted; said once per list", n, panel, fresh, model.ok ? "read" : "unread");
-            break;
-        }
-    }
-    return -1;
-}
-
 bool CursorInWidgetSpace(long& outX, long& outY) {
     // In the window's client pixels, from the OS cursor or from a drill's posted pointer (ui/native_pointer).
     long clientX = 0, clientY = 0;
     if (!ui::native_pointer::Client(clientX, clientY)) return false;
     const POINT c{clientX, clientY};
-    // One conversion per menu tick per pointer position: every hand-built hit target on a screen
-    // asks in the same tick (the list's hover, the master tabs, a click), and each conversion is a
-    // reflected dispatch with an allocation. The mapping cannot change within one tick at one
+    // One conversion per menu tick per pointer position: every asker in the same tick (a drill's aim,
+    // a posted click) shares it, and each conversion is a reflected dispatch with an allocation. The mapping cannot change within one tick at one
     // position; outside a menu tick nothing is kept, since a resize or a UI-scale change between
     // ticks moves it.
     static uint64_t sSeq = 0;     // 0 never matches: the first tick is 1
@@ -639,14 +585,14 @@ bool CursorInWidgetSpace(long& outX, long& outY) {
     if (!U::CursorToWidgetAbsolute(
             ue_wrap::FVector2D{static_cast<float>(c.x), static_cast<float>(c.y)}, abs)) {
         // Fail closed, and say so once: a fallback to client pixels (the space measured wrong)
-        // silently aimed every hit test at an offset on a scaled viewport instead of reporting that
+        // silently aimed every pointer read at an offset on a scaled viewport instead of reporting that
         // it could not answer.
         static bool sSaidSo = false;
         if (!sSaidSo) {
             sSaidSo = true;
             UE_LOGE("native_screen[hit]: Slate's cursor transform would not resolve, so NO "
-                    "hit test can be answered this session. Every hand-built row and field "
-                    "will read not-hovered. This is a refusal, not a miss -- the previous "
+                    "cursor position can be placed in widget space this session. A drill's aim "
+                    "refuses. This is a refusal, not a miss -- the previous "
                     "behaviour guessed in client pixels and was wrong at any UI scale.");
         }
         return false;
@@ -657,11 +603,9 @@ bool CursorInWidgetSpace(long& outX, long& outY) {
     return true;
 }
 
-// The one hit-test space: this once compared raw GetCursorPos (desktop pixels) against
-// WidgetScreenRect (Slate absolute) while HoverTracker::Poll converted first, two hit tests in
-// two spaces that agree only with the window unscaled at the origin; at any other scale the
-// hosting window's rows and the text field's click-to-focus missed by the offset. Both go
-// through CursorInWidgetSpace.
+// The one containment space: raw GetCursorPos (desktop pixels) against WidgetScreenRect (Slate absolute) are one
+// space where that was measured (an unscaled UI, the window off the origin); at another scale a posted click's aim
+// missed by the offset. The cursor goes through CursorInWidgetSpace first.
 bool WidgetContains(void* w, long hx, long hy) {
     if (!w) return false;
     ue_wrap::FVector2D tl{}, sz{};
@@ -670,17 +614,6 @@ bool WidgetContains(void* w, long hx, long hy) {
            hx <  static_cast<long>(std::floor(tl.X + sz.X)) &&
            hy >= static_cast<long>(std::floor(tl.Y)) &&
            hy <  static_cast<long>(std::floor(tl.Y + sz.Y));
-}
-
-bool CursorOverWidget(void* w) {
-    if (!w) return false;
-    long hx = 0, hy = 0;
-    if (!CursorInWidgetSpace(hx, hy)) return false;
-    return WidgetContains(w, hx, hy);
-}
-
-bool ButtonHovered(void* w) {
-    return ui::native_pointer::Held() ? CursorOverWidget(w) : ue_wrap::engine::WidgetIsHovered(w);
 }
 
 void FitProbe::Tick(void* frame, void* footer, const char* layout) {
@@ -703,94 +636,6 @@ void FitProbe::Tick(void* frame, void* footer, const char* layout) {
     else
         UE_LOGI("%s: [fit] footer inside the frame, %.0f units of slack (%s; frame %.0f px at "
                 "scale %.2f)", screen_, -over, layout, fsz.Y, scale);
-}
-
-void HoverTracker::Reset() {
-    lastX_ = lastY_ = -1;
-    lastFrac_  = -2.f;
-    lastCount_ = -1;
-    index_     = -1;
-    pending_   = false;
-}
-
-bool HoverTracker::Poll(void* panel, int32_t shownCount) {
-    // The pointer in client pixels: the OS cursor, or a drill's held one (ui/native_pointer).
-    long cx = 0, cy = 0;
-    if (!ui::native_pointer::Client(cx, cy)) return false;
-    const bool moved = (cx != lastX_ || cy != lastY_);
-    lastX_ = cx; lastY_ = cy;
-
-    // The pointer is not the only thing that moves a row under it: a wheel scroll moves the rows
-    // with the cursor still, and a sync changes how many there are. On a failed read the fraction
-    // keeps its old value rather than a sentinel, so an unreadable scroll degrades to cursor-only
-    // rather than a permanent re-evaluation.
-    float frac = lastFrac_;
-    U::ViewOffsetFraction(panel, frac);
-    const bool scrolled = (frac != lastFrac_) || (shownCount != lastCount_);
-    lastFrac_  = frac;
-    lastCount_ = shownCount;
-
-    if (!moved && !scrolled && !pending_) return false;
-    // One settling pass after motion stops: during a sweep the answer trails by a frame, and the
-    // next tick would see no delta and never correct it.
-    pending_ = moved || scrolled;
-
-    // The cursor must be in the rect's space. Desktop pixels and WidgetScreenRect's Slate absolute
-    // agree only with the window at the desktop origin and no UI scale (measured: a pointer on a
-    // row, and the desktop comparison looking 180 px further down the list), so the client pixels
-    // go through Slate's own inverse, which has the viewport's UI scale too and puts both sides of
-    // the comparison in one space wherever the window sits. Through the shared converter, so this
-    // and CursorOverWidget cannot drift into two spaces again; it fails closed.
-    long hx = 0, hy = 0;
-    if (!CursorInWidgetSpace(hx, hy)) { index_ = -1; return true; }
-
-    // Always on for the first three hovers per process, at WARN so it flushes (INFO is buffered and
-    // a killed process never writes it, which once left a field report with nothing to read).
-    // VOTVCOOP_HIT_PROBE=N raises the cap for the lab, whose selftest spends the three before the
-    // row phase begins.
-    static const int sCap = [] {
-        if (const char* v = std::getenv("VOTVCOOP_HIT_PROBE")) {
-            const int n = std::atoi(v);
-            if (n > 0) return n;
-        }
-        return 3;
-    }();
-    static int sTold = 0;
-    if (moved && sTold < sCap) {
-        ++sTold;
-        ue_wrap::FVector2D ptl{}, psz{};
-        const bool haveP = U::WidgetScreenRect(panel, ptl, psz);
-        const int32_t hit = ChildAtCursor(panel, shownCount, hx, hy, -1);
-        // The conversion is the only way this function gets a coordinate; a failure returned above.
-        UE_LOGW("native_screen[hit] client=(%ld,%ld) slateAbs=(%ld,%ld) "
-                "panel %s(%.0f,%.0f) %.0fx%.0f -> row=%d",
-                cx, cy, hx, hy,
-                haveP ? "" : "UNREAD ", ptl.X, ptl.Y, psz.X, psz.Y, hit);
-        // A miss inside the panel is the interesting miss: when the cursor is inside the list and
-        // no child claims it, the whole child table (index, rect, readable or not) goes to the log,
-        // because the answer is a comparison across children that no single-row dump can carry.
-        if (hit < 0 && haveP && sCap > 3 &&
-            hx >= static_cast<long>(ptl.X) && hx < static_cast<long>(ptl.X + psz.X) &&
-            hy >= static_cast<long>(ptl.Y) && hy < static_cast<long>(ptl.Y + psz.Y)) {
-            UE_LOGW("native_screen[hit]   MISS INSIDE THE PANEL -- %d child(ren) follow",
-                    shownCount);
-            for (int32_t i = 0; i < shownCount && i < 64; ++i) {
-                void* ch = U::ChildAt(panel, i);
-                ue_wrap::FVector2D ctl{}, csz{};
-                const bool haveC = ch && U::WidgetScreenRect(ch, ctl, csz);
-                UE_LOGW("native_screen[hit]     child %2d %ls %s(%.0f,%.0f) %.0fx%.0f%s",
-                        i, ch ? R::ClassNameOf(ch).c_str() : L"(null)",
-                        haveC ? "" : "UNREAD ", ctl.X, ctl.Y, csz.X, csz.Y,
-                        (haveC && hx >= static_cast<long>(ctl.X) &&
-                         hx < static_cast<long>(ctl.X + csz.X) &&
-                         hy >= static_cast<long>(ctl.Y) &&
-                         hy < static_cast<long>(ctl.Y + csz.Y)) ? "  <== CONTAINS CURSOR" : "");
-            }
-        }
-    }
-
-    index_ = ChildAtCursor(panel, shownCount, hx, hy, index_);
-    return true;
 }
 
 }  // namespace ui::native_screen

@@ -16,11 +16,13 @@
 
 #pragma once
 
+#include "coop/moderation/record_maker.h"
 #include "coop/text/utf8_codec.h"  // kNickBufBytes
 
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // Divergences from MTA's CBanManager.cpp (reference/mtasa-blue/Server/mods/deathmatch/logic/):
@@ -35,15 +37,22 @@
 //    answers the first.
 namespace coop::ban_list {
 
-// Plain-data record for UI consumption (the F1 Administration panel's Banned section renders
-// copies on the render thread). `id` is the proved player id (32 lower-case hex); `nick` the last
-// name seen, for the admin only; `address` the enforced address, empty when none was enforceable.
+// A reason is at most this many BYTES of UTF-8, so a text in a wider script holds fewer characters.
+inline constexpr size_t kReasonMaxBytes = 95;
+// `reason` cut to kReasonMaxBytes on a code point: what a field that takes a reason holds its text to.
+inline std::string CutReason(std::string reason) { return coop::text::CapUtf8Bytes(std::move(reason), kReasonMaxBytes); }
+
+// Plain-data record for UI consumption (the Players page's Banned tab reads
+// copies). `id` is the proved player id (32 lower-case hex); `nick` the last
+// name seen, for the admin only; `address` the enforced address, empty when none was enforceable; `by` the
+// maker's proved id, empty for the host.
 struct Entry {
     char      id[33]     = {};
     char      nick[coop::text::kNickBufBytes] = {};
     char      address[64] = {};
-    char      reason[96] = {};
+    char      reason[kReasonMaxBytes + 1] = {};
     long long bannedUnix = 0;
+    char      by[33]     = {};
 };
 
 // An address that can name one player's machine: never an unspecified one, never loopback (every
@@ -64,6 +73,12 @@ bool ParseBans(std::string_view json, std::vector<Entry>* out, std::vector<std::
                int* skipped);
 std::string SerializeBans(const std::vector<Entry>& in);
 
+// The two writes of the set, pure (no file, no lock): the store's own Add and Remove are these under its locks.
+// PutBan adds `e`, or replaces the record of its id when `e.by` may change it; LiftBan removes the record of `id`
+// when `by` may.
+coop::moderation::RecordWrite PutBan(std::vector<Entry>& set, const Entry& e);
+coop::moderation::RecordWrite LiftBan(std::vector<Entry>& set, std::string_view id, std::string_view by);
+
 // Host: load `<serverDir>\bans.json` into memory, replacing the set. Runs once at host session
 // start, before the net thread spawns. An empty `serverDir` (the folder could not be made) leaves
 // the store memory-only. A file that is unreadable or has records this build cannot read makes
@@ -71,7 +86,11 @@ std::string SerializeBans(const std::vector<Entry>& in);
 // rewritten.
 void Load(const std::wstring& serverDir);
 
-// Any thread: the file is not being written this session (see Load). The admin panel's reader.
+// Any thread. `fn` runs on the game thread after the set changed (Load, Add, Remove), with no lock of this store held.
+// One observer; null clears it.
+void SetObserver(void (*fn)());
+
+// Any thread: the file is not being written this session (see Load). The Banned tab's reader.
 bool IsReadOnly();
 
 // Net thread, at the identity proof: is this player id, or this address, banned? `address` is the
@@ -81,15 +100,18 @@ bool IsReadOnly();
 bool IsBanned(std::string_view playerId, std::string_view address, char* reasonOut, int reasonLen);
 
 // Game thread: ban a player id (adds to the in-memory set AND rewrites the file). `address` is
-// stored only when IsBannableAddress, else as "". `nick` and `reason` are the admin's reference.
-// Adding an id already banned refreshes its record. False, changing nothing, for an id that is
-// not 32 lower-case hex; true otherwise (a read-only store or a failed write still bans in
-// memory).
-bool Add(const char* playerId, const char* nick, const char* address, const char* reason);
+// stored only when IsBannableAddress, else as "". `nick` and `reason` are the admin's reference;
+// `by` is the maker's proved id, "" for the host. Adding an id already banned refreshes its record,
+// unless the record is the host's and the maker a guest (HostsRecord, nothing changed). Nothing,
+// changing nothing, for an id that is not 32 lower-case hex; Done otherwise (a read-only store or a
+// failed write still bans in memory).
+coop::moderation::RecordWrite Add(const char* playerId, const char* nick, const char* address,
+                                  const char* reason, const char* by);
 
-// Unban a player id (removes from the set AND rewrites the file). True when it removed one; false
-// for an id that was not banned, changing nothing. Any thread (internal mutexes).
-bool Remove(const char* playerId);
+// Unban a player id (removes from the set AND rewrites the file). Done when it removed one; Nothing
+// for an id that was not banned; HostsRecord, changing nothing, for a guest's `by` against the host's
+// record. Any thread (internal mutexes).
+coop::moderation::RecordWrite Remove(const char* playerId, const char* by);
 
 // The ids that start with `hexPrefix` (compared lower-case), in no particular order; an empty
 // prefix matches every id. Any thread (the set mutex).

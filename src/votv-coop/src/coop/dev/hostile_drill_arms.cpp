@@ -6,6 +6,7 @@
 #include "coop/dev/hostile_drill_act.h"  // the take-or-use request arms
 #include "coop/dev/hostile_drill_atv.h"  // the ATV lanes' refusal arms
 #include "coop/dev/hostile_drill_bucket.h"  // the bucket verbs' ask arm
+#include "coop/dev/hostile_drill_buildsig.h"  // the forged build-signature arm
 #include "coop/dev/hostile_drill_bury.h"  // the bury dig judge's refusal arm
 #include "coop/dev/hostile_drill_chat.h"  // the chat arms
 #include "coop/dev/hostile_drill_coffee.h"  // the coffee lane's refusal arms
@@ -18,6 +19,7 @@
 #include "coop/dev/hostile_drill_hand.h"  // the hand-item class arm
 #include "coop/dev/hostile_drill_ignite.h"  // the salt rocket ignite lane's refusal arms
 #include "coop/dev/hostile_drill_latest.h"  // the keep-the-latest arm
+#include "coop/dev/hostile_drill_prefs.h"   // the malformed player-choice packets' arm
 #include "coop/dev/hostile_drill_world.h"   // the world levels' keep-the-latest arm
 #include "coop/dev/hostile_drill_kerfur.h"  // the kerfur verbs' flood arm
 #include "coop/dev/hostile_drill_remover.h"  // the remover request's far, hidden and flood arms
@@ -74,6 +76,8 @@ Arm ArmOf() {
              : v == "kdress_ask"             ? Arm::Kdress
              : v == "bucket_ask"             ? Arm::Bucket
              : v == "bury_dig" || v == "bury_use" ? Arm::Bury
+             : v == "prefs_malformed"        ? Arm::PrefsMalformed
+             : v == "build_signature"        ? Arm::BuildSignature
                                           : Arm::Off;
     }();
     return a;
@@ -204,6 +208,8 @@ const char* ArmName() {
     case Arm::Kdress:            return kdress::ArmName(KdressArmOf());
     case Arm::Bucket:            return bucket::ArmName(BucketArmOf());
     case Arm::Bury:              return bury::ArmName(BuryArmOf());
+    case Arm::PrefsMalformed:    return prefs::ArmName(prefs::Arm::PrefsMalformed);
+    case Arm::BuildSignature:    return "build_signature";
     default:                     return "off";
     }
 }
@@ -281,6 +287,7 @@ bool TickFamilyHost(coop::net::Session* s) {
     const chat::Arm chatArm = ArmOf() == Arm::ChatIllFormed ? chat::Arm::ChatIllFormed
                             : ArmOf() == Arm::ChatFlood     ? chat::Arm::ChatFlood
                                                             : chat::Arm::None;
+    const prefs::Arm prefsArm = ArmOf() == Arm::PrefsMalformed ? prefs::Arm::PrefsMalformed : prefs::Arm::None;
     if (explosionArm != explosion::Arm::None) explosion::TickHostJudge(s, explosionArm);
     else if (igniteArm != ignite::Arm::None) ignite::TickHostJudge(s, igniteArm);
     else if (atvArm != atv::Arm::None)       atv::TickHostJudge(s, atvArm);
@@ -300,6 +307,8 @@ bool TickFamilyHost(coop::net::Session* s) {
     else if (destroyArm != destroy::Arm::None) destroy::TickHostJudge(s, destroyArm);
     else if (actArm != act::Arm::None)       act::TickHostJudge(s, actArm);
     else if (chatArm != chat::Arm::None)     chat::TickHostJudge(s, chatArm);
+    else if (prefsArm != prefs::Arm::None)   prefs::TickHostJudge(s, prefsArm);
+    else if (ArmOf() == Arm::BuildSignature) buildsig::TickHostJudge(s);
     else return false;
     return true;
 }
@@ -332,6 +341,7 @@ bool TickFamilyClient(coop::net::Session* s) {
     const chat::Arm chatArm = ArmOf() == Arm::ChatIllFormed ? chat::Arm::ChatIllFormed
                             : ArmOf() == Arm::ChatFlood     ? chat::Arm::ChatFlood
                                                             : chat::Arm::None;
+    const prefs::Arm prefsArm = ArmOf() == Arm::PrefsMalformed ? prefs::Arm::PrefsMalformed : prefs::Arm::None;
     if (explosionArm != explosion::Arm::None) explosion::TickClient(s, explosionArm);
     else if (igniteArm != ignite::Arm::None) ignite::TickClient(s, igniteArm);
     else if (atvArm != atv::Arm::None)       atv::TickClient(s, atvArm);
@@ -351,6 +361,8 @@ bool TickFamilyClient(coop::net::Session* s) {
     else if (destroyArm != destroy::Arm::None) destroy::TickClient(s, destroyArm);
     else if (actArm != act::Arm::None)       act::TickClient(s, actArm);
     else if (chatArm != chat::Arm::None)     chat::TickClient(s, chatArm);
+    else if (prefsArm != prefs::Arm::None)   prefs::TickClient(s, prefsArm);
+    else if (ArmOf() == Arm::BuildSignature) {}  // the client's half is its send at the Join, not a tick
     else return false;
     return true;
 }
@@ -375,6 +387,8 @@ void OnDisconnectFamilies() {
     bucket::OnDisconnect();
     bury::OnDisconnect();
     chat::OnDisconnect();
+    prefs::OnDisconnect();
+    buildsig::OnDisconnect();
 }
 
 }  // namespace coop::dev::hostile_drill

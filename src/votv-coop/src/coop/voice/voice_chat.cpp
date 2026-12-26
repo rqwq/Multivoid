@@ -2,35 +2,37 @@
 
 #include "coop/voice/voice_chat.h"
 
-#include "coop/input/input_owner.h"  // IsForeground, OverlayOwnsText -- the cross-process key gate
+#include "coop/input/key_token.h"
 #include "coop/net/session.h"
+#include "coop/notice/hint_feed.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
+#include "coop/session/join_progress.h"  // Active: the join's cover is up
+#include "coop/voice/jam.h"
 #include "coop/voice/voice_capture.h"
-#include "coop/voice/repeater_voice.h"
 #include "coop/voice/voice_engine_play.h"
+#include "coop/voice/jam_notice.h"
+#include "coop/voice/repeater_voice.h"
+#include "coop/voice/voice_keys.h"
 #include "coop/voice/voice_playback.h"
 
 #include "coop/config/config.h"
 
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/core/log.h"
-#include "ue_wrap/world/active_events.h"
 
-#include <Windows.h>
+#include "l10n/l10n.h"
 
 #include <atomic>
-#include <cctype>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <string>
 
 namespace coop::voice_chat {
 namespace {
 
 namespace CFG = coop::config;
+using coop::input::key_token::KeyOfToken;
 using Clock = std::chrono::steady_clock;
 
 std::atomic<coop::net::Session*> g_session{nullptr};
@@ -38,14 +40,12 @@ std::atomic<coop::net::Session*> g_session{nullptr};
 coop::voice::Capture g_capture;
 coop::voice::Playback g_playback;
 
-// Atomic: Enabled() is read from the RENDER thread (hud::IsActive on each Present) while the
-// game thread writes at Install and OnDisconnect. All other access is game-thread, and the
-// implicit seq_cst ops are fine on these paths.
-std::atomic<bool> g_enabled{false};
-std::atomic<bool> g_started{false};  // devices opened this session
+// Game thread only, as every reader and writer of the two.
+bool g_enabled = false;
+bool g_started = false;  // devices opened this session
 // Install's OWN idempotency latch, separate from g_started on purpose. g_started means
-// "the capture/playback devices are open" and four other readers depend on that meaning
-// (the HUD icon, Enabled(), the state snapshot, OnDisconnect's device stop), so it cannot
+// "the capture/playback devices are open" and the module's answers depend on that meaning
+// (Enabled(), LocalHudIcon() and the rest below), so it cannot
 // double as "Install has already decided". It never could: with voice.enabled=0 Install
 // returned BEFORE setting g_started, so every tick of subsystems::Install re-entered the
 // whole body -- re-resolving the config, clearing every peer's WireState, resetting
@@ -53,16 +53,7 @@ std::atomic<bool> g_started{false};  // devices opened this session
 // frequent line in a client log.
 bool g_installed = false;
 bool g_loopback = false;
-int  g_muteVk = 0;
-bool g_muteKeyWasDown = false;
 uint32_t g_sendSeq = 0;
-
-// The radios: jammed while the host's game runs an event. HOST: its own activeEvents count decides; CLIENT: as the
-// host last said (RadioJam). Sent on change and to a joiner.
-bool g_jammed = false;
-bool g_jamSaid = false;      // HOST: the state above has been sent this session
-bool g_jamStaticOn = false;  // this player's jam static, for its edge's line
-bool g_onRadio[coop::net::kMaxPeers] = {};   // each slot's radio as last logged
 
 // Display-only per-slot wire state (VoiceState).
 struct WireState {
@@ -76,26 +67,51 @@ WireState g_peerState[coop::net::kMaxPeers];
 bool g_sentMuted = false;
 bool g_sentDisabled = false;
 bool g_sentOnce = false;
+// The own row's mic word follows these three, told whether or not a link is up: a host with nobody joined toggles its mute key
+// with the page open and sees the word change. The wire send keeps its own edge above.
+bool g_toldMuted = false;
+bool g_toldDisabled = false;
+bool g_toldOpen = false;
 
-// Session-start grace for the HUD "disconnected" icon (SVC's 5 s startup grace).
-Clock::time_point g_installAt{};
+// The open Players page's observer of a slot's mic state, and the talking and whispering flags it was
+// last told, so Tick can tell the edge. Game thread only.
+void (*g_micObserver)(int slot) = nullptr;
+bool g_lastTalking[coop::net::kMaxPeers] = {};
+bool g_lastWhispering[coop::net::kMaxPeers] = {};
 
-// Render-thread surface.
-std::mutex g_uiMutex;
-UiSnapshot g_uiSnap;
+void NotifyMic(int slot) {
+    if (g_micObserver && slot >= 0 && slot < coop::net::kMaxPeers) g_micObserver(slot);
+}
+
+// The local player's own row: its mic word reads Muted(), Enabled() and MicrophoneOpen(), which no wire message carries.
+void NotifyLocalMic() {
+    const uint8_t local = coop::players::Registry::Get().LocalPeerId();
+    if (local != coop::players::kPeerIdUnknown) NotifyMic(local);
+}
+
+// The talking edge: a peer stops being heard 250 ms after its last frame, which nothing announces, so
+// this is the one poll of the observer (16 slots, only while an observer is set).
+void PollTalkingEdges() {
+    for (int slot = 0; slot < coop::net::kMaxPeers; ++slot) {
+        bool whisper = false;
+        const bool talking = g_playback.IsTalking(slot, &whisper);
+        if (talking == g_lastTalking[slot] && whisper == g_lastWhispering[slot]) continue;
+        g_lastTalking[slot] = talking;
+        g_lastWhispering[slot] = whisper;
+        NotifyMic(slot);
+    }
+}
+
 bool g_captureOk = false;
 bool g_playbackOk = false;
+bool g_drillNoMic = false;      // [dev] DrillNoMicrophone
+bool g_noMicSaid = false;       // once per run of the game: a player with no microphone knows it after the first line
+bool g_noOutputSaid = false;    // once per run of the game, the same for a sound output that did not open
 std::atomic<bool> g_restartRequested{false};
 // voice.through_game changed (its subscriber raises it); the next Tick in a session switches the output on the game thread.
 std::atomic<bool> g_throughGameChanged{false};
 // Device reopens Tick has performed since boot; any thread reads it (the settings drill's readiness).
 std::atomic<uint32_t> g_reopens{0};
-
-int ParseKey(const std::string& s, int def) {
-    if (s.empty()) return def;
-    if (s.size() == 1) return std::toupper(static_cast<unsigned char>(s[0]));
-    return static_cast<int>(std::strtol(s.c_str(), nullptr, 0));
-}
 
 // The typed registry reads own the env twin and the garbage-to-default rule. A hand-rolled
 // pair took any non-"0" env as true and atof'd garbage to 0.0, so voice.volume=abc meant
@@ -111,6 +127,13 @@ void SendLocalState(coop::net::Session* s) {
     g_sentOnce = true;
 }
 
+// A taken press of the mute key (coop/voice/voice_keys): it acts in a running session with voice on.
+void ToggleMuteByKey() {
+    auto* s = g_session.load(std::memory_order_acquire);
+    if (!s || !s->running() || !g_started || !g_enabled) return;
+    g_capture.SetMuted(!g_capture.Muted());
+}
+
 // Open (or reopen) both devices from the current voice.* config. Game thread
 // only -- Install + the device-row restart path.
 void StartDevices() {
@@ -119,10 +142,9 @@ void StartDevices() {
     // _THRESHOLD_DB / _TEST_TONE / _LOOPBACK -- the autonomous tone smoke's
     // overrides) ride the registry rows inside Resolve*.
     cc.activationMode = CFG::ResolveEnum(coop::config_registry::rows::voice_mode) == "activation";
-    cc.pttVk = PttKey();
-    cc.whisperVk = WhisperKey();
-    cc.radioVk = ParseKey(CFG::ResolveString(coop::config_registry::rows::voice_radio_ptt_key), 0);
     cc.radioHold = CFG::ResolveFlag(coop::config_registry::rows::voice_radio_hold);
+    cc.radioFlagOff = CFG::ResolveFlag(coop::config_registry::rows::voice_radio_flag_off);
+    cc.radioRuleIgnored = CFG::ResolveEnum(coop::config_registry::rows::radio_rule_red) == "mark";
     cc.thresholdDb = CFG::ResolveFloat(coop::config_registry::rows::voice_threshold_db);
     cc.gainDb = CFG::ResolveFloat(coop::config_registry::rows::voice_mic_gain_db);
     cc.device = CFG::ResolveString(coop::config_registry::rows::voice_mic_device);
@@ -130,7 +152,7 @@ void StartDevices() {
     cc.toneHz = static_cast<int>(CFG::ResolveInt(coop::config_registry::rows::voice_engine_tone_hz));
     cc.toneOnMs = static_cast<int>(CFG::ResolveInt(coop::config_registry::rows::voice_engine_tone_on_ms));
     cc.toneOffMs = static_cast<int>(CFG::ResolveInt(coop::config_registry::rows::voice_engine_tone_off_ms));
-    g_muteVk = MuteKey();
+    coop::voice_keys::SetKeys(PttKey(), WhisperKey(), RadioKey(), MuteKey());
     g_loopback = CFG::ResolveFlag(coop::config_registry::rows::voice_loopback);
 
     coop::voice::PlaybackConfig pc;
@@ -144,59 +166,61 @@ void StartDevices() {
     pc.prebufferFrames = static_cast<int>(CFG::ResolveInt(coop::config_registry::rows::voice_prebuffer_frames));
 
     g_playbackOk = g_playback.Start(pc);
-    g_captureOk = g_capture.Start(cc);
+    g_captureOk = !g_drillNoMic && g_capture.Start(cc);
     UE_LOGI("voice_chat: devices (capture=%s playback=%s loopback=%d tone=%d)",
             g_captureOk ? "ok" : "OFF", g_playbackOk ? "ok" : "OFF",
             g_loopback ? 1 : 0, cc.testTone ? 1 : 0);
 }
 
-// HOST: the radios jam while its game runs an event (lib_C::getEvent's count, ue_wrap/world/active_events); the
-// session drops a client's radio frame while they do, and every client is told on each change. Runs whether or not
-// this host's own voice is on: its session relays the others'.
-void HostJamTick(coop::net::Session* s) {
-    int32_t events = 0;
-    const bool counted = ue_wrap::active_events::EnsureResolved() && ue_wrap::active_events::ReadCount(events);
-    const bool jam = CFG::ResolveFlag(coop::config_registry::rows::voice_radio_jam) || (counted && events > 0);
-    s->SetVoiceRadioJammed(jam);
-    if (jam == g_jammed && g_jamSaid) return;
-    coop::net::RadioJamPayload p{};
-    p.jammed = jam ? 1 : 0;
-    if (!s->SendReliable(coop::net::ReliableKind::RadioJam, &p, sizeof(p)) && s->connected()) return;
-    if (jam != g_jammed || !g_jamSaid)
-        UE_LOGI("voice_chat: HOST the radios are %s (events running: %d) -- told every player", jam ? "JAMMED" : "clear",
-                static_cast<int>(events));
-    g_jammed = jam;
-    g_jamSaid = true;
+// [fork] The radio key held while this player's radio is jammed (coop/voice/jam_notice): the jam's static, on its own
+// voice channel (idle for it), paced by the clock; nothing it sends is heard (the host drops it).
+bool g_jamStaticOn = false;
+Clock::time_point g_staticAt{};
+
+void TickJamStatic(uint8_t localSlot) {
+    const bool on = localSlot < coop::net::kMaxPeers && coop::voice::jam_notice::LocalWhy() != 0 && g_capture.IsOnRadio();
+    const auto now = Clock::now();
+    if (on != g_jamStaticOn) {
+        g_jamStaticOn = on;
+        UE_LOGI("voice_chat: the radio key %s", on ? "is held in a jam -- static here, nobody hears it" : "let go of the jam");
+        if (on) {
+            coop::hint_feed::Style style;
+            style.level = 1;
+            style.keep = coop::hint_feed::Keep::Transient;
+            coop::hint_feed::Say(l10n::T("Radio interference: nobody hears your radio."), coop::hint_feed::Kind::Notice, style);
+        }
+        if (!on) g_playback.EndLocal(localSlot);
+        g_staticAt = now - std::chrono::milliseconds(100);   // a first 100 ms to start the stream
+    }
+    if (!on) return;
+    int16_t pcm[4800];
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - g_staticAt).count();
+    int n = static_cast<int>(us * 48 / 1000);
+    if (n <= 0) return;
+    if (n > 4800) n = 4800;
+    g_staticAt += std::chrono::microseconds(static_cast<int64_t>(n) * 1000 / 48);
+    if (now - g_staticAt > std::chrono::milliseconds(200)) g_staticAt = now;   // a long hitch drops the backlog
+    coop::voice::jam_notice::MakeStatic(pcm, n);
+    g_playback.PlayLocal(localSlot, pcm, n);
 }
 
-void PublishUiSnapshot(coop::net::Session* s) {
-    UiSnapshot snap;
-    auto& reg = coop::players::Registry::Get();
-    snap.localSlot = reg.LocalPeerId();
-    for (int i = 0; i < coop::players::kMaxPeers; ++i) {
-        snap.icons[i] = static_cast<uint8_t>(
-            i == snap.localSlot ? LocalHudIcon() : IconForSlot(i));
-        snap.onRadio[i] = i != snap.localSlot && g_playback.IsOnRadio(i) ? 1 : 0;
+// A player without a working microphone or sound output is told once per run of the game.
+void SayMissingDevicesOnce() {
+    const bool noMic = !g_captureOk && !g_noMicSaid;
+    const bool noOutput = !g_playbackOk && !g_noOutputSaid;
+    if ((!noMic && !noOutput) || coop::join_progress::Active() || !coop::players::Registry::Get().Local()) return;
+    coop::hint_feed::Style style;
+    style.level = 1;
+    style.keep = coop::hint_feed::Keep::Transient;
+    if (noMic) {
+        g_noMicSaid = true;
+        coop::hint_feed::Say(l10n::T("No microphone found: other players can't hear you."), coop::hint_feed::Kind::Notice, style);
     }
-    snap.localIcon = static_cast<uint8_t>(LocalHudIcon());
-    snap.radioJammed = g_jamStaticOn ? 1 : 0;
-    snap.enabled = g_enabled ? 1 : 0;
-    snap.started = g_started ? 1 : 0;
-    snap.muted = g_capture.Muted() ? 1 : 0;
-    snap.activationMode = g_capture.ActivationMode() ? 1 : 0;
-    snap.captureOk = g_captureOk ? 1 : 0;
-    snap.playbackOk = g_playbackOk ? 1 : 0;
-    snap.throughGame = g_playback.ThroughGame() ? 1 : 0;
-    snap.transmitting = g_capture.IsTransmitting() ? 1 : 0;
-    snap.micLevelDb = g_capture.MicLevelDb();
-    snap.masterVolume = g_playback.MasterVolume();
-    snap.thresholdDb = g_capture.ThresholdDb();
-    snap.gainDb = g_capture.GainDb();
-    // The APPLIED value (an atomic): a Resolve here would run every game tick.
-    snap.distanceCm = g_playback.DistanceCm();
-    (void)s;
-    std::lock_guard<std::mutex> lk(g_uiMutex);
-    g_uiSnap = snap;
+    if (noOutput) {
+        g_noOutputSaid = true;
+        coop::hint_feed::Say(l10n::T("No sound output found: you can't hear other players' voices."),
+                             coop::hint_feed::Kind::Notice, style);
+    }
 }
 
 // Atomic, any thread; the next Tick in a session reopens both devices.
@@ -211,14 +235,19 @@ void OnVoiceDeviceRowChanged() {
     RequestDevicesRestart();
 }
 
+// The four keys changed (the Binds screen's rows, the ini): voice_keys reads them live, so a key needs no device reopen.
+void OnVoiceKeyRowChanged() {
+    if (!g_started) return;   // the next session's StartDevices reads them
+    coop::voice_keys::SetKeys(PttKey(), WhisperKey(), RadioKey(), MuteKey());
+}
+
 // The setting's own change event: engine calls are game-thread, so it raises a flag the next Tick answers.
 void OnVoiceThroughGameRowChanged() {
     UE_LOGI("voice_chat: voice.through_game changed; the output switches at the next voice tick in a session");
     g_throughGameChanged.store(true, std::memory_order_release);
 }
 
-// The three slider rows are applied here. The panel's drag shows the same value live through the
-// public setters (a preview) and commits its row on release, which reaches these.
+// The three slider rows are applied here, to the capture's and the playback's atomics.
 void OnVoiceThresholdRowChanged() {
     g_capture.SetThresholdDb(CFG::ResolveFloat(coop::config_registry::rows::voice_threshold_db));
 }
@@ -244,36 +273,59 @@ void OnVoiceRangeRowChanged() {
                 coop::voice::DefaultRangeCm() * 0.5f);
 }
 
+// The server rule voice.radio_reach_all, applied at both ends this process has: its capture stops marking, and a host's relay
+// (coop/net/radio_relay) clears the mark a frame still carries. The row's subscriber is the one writer: a host's session
+// layer tells every server row as it begins (config_session.cpp, SessionLayerBegin), which may run before the transport
+// does, so the relay takes the value whatever the session's state. A client's relay is never asked.
+void OnVoiceRadioReachRowChanged() {
+    const bool all = CFG::ResolveFlag(coop::config_registry::rows::voice_radio_reach_all);
+    g_capture.SetRadioReaches(all);
+    const std::string red = CFG::ResolveEnum(coop::config_registry::rows::radio_rule_red);
+    auto& relay = g_session.load(std::memory_order_acquire)->RadioRelayState();
+    relay.SetKeepsFlag(red == "keep");
+    if (red != "relay") relay.SetReachAll(all);  // [dev] the red: the relay is never told
+    UE_LOGI("voice_chat: the radio key reaches %s", all ? "everyone" : "as far as the voice range");
+}
+
 }  // namespace
 
-// The voice keys as the config rows say now. Default push-to-talk is G; X clashes with the game's own binds. An explicit
-// voice.ptt_key in the ini still wins.
-int PttKey() { return ParseKey(CFG::ResolveString(coop::config_registry::rows::voice_ptt_key), 'G'); }
-int WhisperKey() { return ParseKey(CFG::ResolveString(coop::config_registry::rows::voice_whisper_key), 0); }
-int MuteKey() { return ParseKey(CFG::ResolveString(coop::config_registry::rows::voice_mute_key), 0); }
+// The voice keys as the config rows say now. Push to talk cannot be without a key: a value that names none, empty or not,
+// is the default, G (X clashes with the game's own binds).
+int PttKey() {
+    const int key = KeyOfToken(CFG::ResolveString(coop::config_registry::rows::voice_ptt_key));
+    return key != 0 ? key : 'G';
+}
+int RadioKey() { return KeyOfToken(CFG::ResolveString(coop::config_registry::rows::voice_radio_ptt_key)); }
+int WhisperKey() { return KeyOfToken(CFG::ResolveString(coop::config_registry::rows::voice_whisper_key)); }
+int MuteKey() { return KeyOfToken(CFG::ResolveString(coop::config_registry::rows::voice_mute_key)); }
 
-void SubscribeRows() {
+void SubscribeRows(coop::net::Session& session) {
+    g_session.store(&session, std::memory_order_release);
     CFG::Subscribe(::coop::config_registry::rows::voice_mode, &OnVoiceDeviceRowChanged);
     CFG::Subscribe(::coop::config_registry::rows::voice_mic_device, &OnVoiceDeviceRowChanged);
     CFG::Subscribe(::coop::config_registry::rows::voice_output_device, &OnVoiceDeviceRowChanged);
-    CFG::Subscribe(::coop::config_registry::rows::voice_radio_ptt_key, &OnVoiceDeviceRowChanged);   // the capture reads it as it opens
+    CFG::Subscribe(::coop::config_registry::rows::voice_ptt_key, &OnVoiceKeyRowChanged);
+    CFG::Subscribe(::coop::config_registry::rows::voice_radio_ptt_key, &OnVoiceKeyRowChanged);
+    CFG::Subscribe(::coop::config_registry::rows::voice_whisper_key, &OnVoiceKeyRowChanged);
+    CFG::Subscribe(::coop::config_registry::rows::voice_mute_key, &OnVoiceKeyRowChanged);
     CFG::Subscribe(::coop::config_registry::rows::voice_through_game, &OnVoiceThroughGameRowChanged);
     CFG::Subscribe(::coop::config_registry::rows::voice_threshold_db, &OnVoiceThresholdRowChanged);
     CFG::Subscribe(::coop::config_registry::rows::voice_mic_gain_db, &OnVoiceGainRowChanged);
     CFG::Subscribe(::coop::config_registry::rows::voice_volume, &OnVoiceVolumeRowChanged);
     CFG::Subscribe(::coop::config_registry::rows::voice_distance_cm, &OnVoiceRangeRowChanged);
+    CFG::Subscribe(::coop::config_registry::rows::voice_radio_reach_all, &OnVoiceRadioReachRowChanged);
 }
 
 void Install(coop::net::Session* session) {
-    g_session.store(session, std::memory_order_release);
-    // The session pointer is re-published every call (it can move); everything below is
-    // session-START work and runs exactly once, whichever way the enabled decision goes.
+    // The radios' jam is the host's session's, whether or not this host's own voice is on: it drops the others' radio frames.
+    coop::voice::jam::Install(session);
+    coop::voice::jam_notice::Install(session);   // [fork] each player's jam (another level too) and the word of it
+    // Everything below is session-START work and runs exactly once, whichever way the enabled decision goes.
     if (g_installed) return;
     g_installed = true;
     coop::voice::repeater_voice::Install(session);   // a mic repeater's use: its clip and stream are every player's
 
     g_enabled = CFG::ResolveFlag(coop::config_registry::rows::voice_enabled);
-    g_installAt = Clock::now();
     for (auto& st : g_peerState) st = WireState{};
     g_sendSeq = 0;
     g_sentOnce = false;
@@ -282,26 +334,21 @@ void Install(coop::net::Session* session) {
         UE_LOGI("voice_chat: disabled (voice.enabled=0)");
         return;
     }
-    // A device row set before the session (the panel opens only while voice runs) would queue a
-    // reopen that the first Tick runs right after this open of the same devices.
+    // A device row set before the session would queue a reopen that the first Tick runs right
+    // after this open of the same devices.
     g_restartRequested.store(false, std::memory_order_release);
     g_throughGameChanged.store(false, std::memory_order_release);
+    coop::voice_keys::SetMuteToggle(&ToggleMuteByKey);
     StartDevices();
     g_started = true;
 }
 
 void Tick() {
+    // Before the early return: a peer's talking flag falls on a clock whatever this process's own voice does.
+    if (g_micObserver) PollTalkingEdges();
     auto* s = g_session.load(std::memory_order_acquire);
-    if (s && s->running() && s->role() == coop::net::Role::Host) HostJamTick(s);
+    coop::voice::jam_notice::Tick();   // the host's own visit jams its radio, voice on or off
     if (!s || !s->running() || !g_started || !g_enabled) return;
-    // The radio: a jam holds this player's radio back and gives it the jam's static while its key is held.
-    g_capture.SetRadioJammed(g_jammed);
-    const bool jamStatic = g_jammed && g_capture.IsRadioHeld();
-    g_playback.SetJamStatic(jamStatic);
-    if (jamStatic != g_jamStaticOn) {
-        g_jamStaticOn = jamStatic;
-        UE_LOGI("voice_chat: the radio key %s", jamStatic ? "is held in a jam -- static here, nothing sent" : "let go of the jam");
-    }
 
     // Device-row reopen (a row subscriber raised the flag).
     if (g_restartRequested.exchange(false, std::memory_order_acq_rel)) {
@@ -313,17 +360,6 @@ void Tick() {
     // The output switch: every open voice ends and the next spurt opens on the new path. A device reopen above already read the row.
     if (g_throughGameChanged.exchange(false, std::memory_order_acq_rel))
         g_playbackOk = g_playback.SetThroughGame(CFG::ResolveFlag(coop::config_registry::rows::voice_through_game));
-
-    // Mute-key toggle edge (GT poll, GetAsyncKeyState -- foreground-gated: the key is
-    // global across processes, same hazard as the capture-thread PTT gate). Also
-    // text-capture-gated: no mute toggle while typing the key into chat.
-    if (g_muteVk != 0) {
-        const bool down = coop::input::input_owner::IsForeground() &&
-                          !coop::input::input_owner::OverlayOwnsText() &&
-                          (GetAsyncKeyState(g_muteVk) & 0x8000) != 0;
-        if (down && !g_muteKeyWasDown) g_capture.SetMuted(!g_capture.Muted());
-        g_muteKeyWasDown = down;
-    }
 
     // Tone mode synthesizes on the game thread.
     g_capture.TickTone();
@@ -361,6 +397,8 @@ void Tick() {
     }
     g_playback.TickDecode();
     coop::voice::engine_play::Tick(g_playback);
+    coop::voice::repeater_voice::Tick(g_playback);   // a mic repeater's clip or stream, on its own channels
+    TickJamStatic(localSlot);
 
     // Listener and speaker positions for the spatial mixer, throttled to about 20 Hz: the block
     // costs two reflected dispatches plus a head read per other peer, and position freshness
@@ -386,41 +424,39 @@ void Tick() {
             coop::RemotePlayer* rp = reg.Puppet(static_cast<uint8_t>(slot));
             if (rp && rp->GetActor()) {
                 ue_wrap::FVector hp{};   // unread: the speaker keeps its last position
-                if (rp->TryGetHeadPosition(hp)) g_playback.SetSpeaker(slot, hp.X, hp.Y, hp.Z, true);
+                if (rp->TryGetPlateAnchor(hp)) g_playback.SetSpeaker(slot, hp.X, hp.Y, hp.Z, true);
             } else {
                 g_playback.SetSpeaker(slot, 0, 0, 0, false);
             }
         }
     }
 
-    coop::voice::repeater_voice::Tick(g_playback);
-
     // VoiceState edges (display-only; first connected tick sends the baseline).
     // voiceDisabled is part of the edge. It is constant inside this gate today, since Tick
     // early-returns when disabled, but the edge must stay correct if a runtime enable toggle
     // ever lands.
-    if (s->connected()) {
-        const bool muted = g_capture.Muted();
-        const bool disabled = !g_enabled;
-        if (!g_sentOnce || muted != g_sentMuted || disabled != g_sentDisabled)
-            SendLocalState(s);
+    const bool muted = g_capture.Muted();
+    const bool disabled = !g_enabled;
+    if (muted != g_toldMuted || disabled != g_toldDisabled || g_captureOk != g_toldOpen) {
+        g_toldMuted = muted;
+        g_toldDisabled = disabled;
+        g_toldOpen = g_captureOk;
+        NotifyLocalMic();
     }
+    if (s->connected() && (!g_sentOnce || muted != g_sentMuted || disabled != g_sentDisabled)) SendLocalState(s);
 
-    // Each player who comes on or off the radio here, as a line: the radio drill's reading.
-    for (int slot = 0; slot < coop::net::kMaxPeers; ++slot) {
-        const bool on = slot == localSlot ? g_capture.IsOnRadio() : g_playback.IsOnRadio(slot);
-        if (on == g_onRadio[slot]) continue;
-        g_onRadio[slot] = on;
-        UE_LOGI("voice_chat: slot %d %s the radio (radio frames heard here %u)", slot, on ? "is on" : "is off",
-                g_playback.RadioFramesHeard());
-    }
-    PublishUiSnapshot(s);
+    SayMissingDevicesOnce();
 }
 
-void OnRadioJam(const coop::net::RadioJamPayload& p) {
-    const bool jam = p.jammed != 0;
-    if (jam != g_jammed) UE_LOGI("voice_chat: the host says the radios are %s", jam ? "JAMMED" : "clear");
-    g_jammed = jam;
+void SetMicObserver(void (*fn)(int slot)) {
+    g_micObserver = fn;
+    if (!fn) return;
+    // The baseline of the talking edge is what is true now, so the first Tick tells nothing stale.
+    for (int slot = 0; slot < coop::net::kMaxPeers; ++slot) {
+        bool whisper = false;
+        g_lastTalking[slot] = g_playback.IsTalking(slot, &whisper);
+        g_lastWhispering[slot] = whisper;
+    }
 }
 
 void OnVoiceState(const coop::net::VoiceStatePayload& p, uint8_t senderSlot) {
@@ -428,6 +464,7 @@ void OnVoiceState(const coop::net::VoiceStatePayload& p, uint8_t senderSlot) {
     g_peerState[senderSlot].micMuted = p.micMuted != 0;
     g_peerState[senderSlot].voiceDisabled = p.voiceDisabled != 0;
     g_peerState[senderSlot].known = true;
+    NotifyMic(senderSlot);
 }
 
 void ReplayPeerStatesToSlot(int peerSlot) {
@@ -441,10 +478,7 @@ void ReplayPeerStatesToSlot(int peerSlot) {
         s->SendReliableToSlot(peerSlot, coop::net::ReliableKind::VoiceState, &p, sizeof(p),
                               static_cast<uint8_t>(slot));
     }
-    // The radios' state.
-    coop::net::RadioJamPayload jam{};
-    jam.jammed = g_jammed ? 1 : 0;
-    s->SendReliableToSlot(peerSlot, coop::net::ReliableKind::RadioJam, &jam, sizeof(jam));
+    coop::voice::jam_notice::ReplayToSlot(peerSlot);   // [fork] its radio's jam
     // Our own current state too (the host is slot 0).
     if (g_started && g_enabled) {
         coop::net::VoiceStatePayload p{};
@@ -461,9 +495,15 @@ void OnDisconnectSlot(int slot) {
     // which also runs at a device reopen (Tick) for people who stay.
     g_playback.SetSlotVolume(slot, 1.0f);
     g_peerState[slot] = WireState{};
+    coop::voice::jam_notice::OnPeerLeft(slot);
+    NotifyMic(slot);
 }
 
 void OnDisconnect() {
+    coop::voice::jam::OnDisconnect();
+    coop::voice::jam_notice::OnDisconnect();
+    g_jamStaticOn = false;
+    coop::voice_keys::SetKeys(0, 0, 0, 0);   // no key is judged with no session
     g_capture.Stop();
     g_playback.Stop();
     // A session's volumes end with it (Stop returns early when playback never ran, so it cannot be the place).
@@ -472,13 +512,11 @@ void OnDisconnect() {
     g_installed = false;   // the next session's Install must decide again
     g_sentOnce = false;
     g_sendSeq = 0;
-    for (auto& st : g_peerState) st = WireState{};
-    g_jammed = false;
-    g_jamSaid = false;
-    g_jamStaticOn = false;
-    for (bool& b : g_onRadio) b = false;
-    g_playback.SetJamStatic(false);
-    g_capture.SetRadioJammed(false);
+    for (int slot = 0; slot < coop::net::kMaxPeers; ++slot) {
+        const bool had = g_peerState[slot].known;
+        g_peerState[slot] = WireState{};
+        if (had) NotifyMic(slot);
+    }
 }
 
 // ---- UI surface ----
@@ -508,32 +546,40 @@ VoiceIcon IconForSlot(int slot) {
 VoiceIcon LocalHudIcon() {
     if (!g_enabled) return VoiceIcon::Disabled;
     if (!g_started) return VoiceIcon::None;
-    auto* s = g_session.load(std::memory_order_acquire);
-    const bool sessionUp = s && s->running();
-    if (sessionUp && !s->connected() &&
-        Clock::now() - g_installAt > std::chrono::seconds(5))
-        return VoiceIcon::Disconnected;  // transport down past the startup grace
-    if (g_capture.Muted()) return VoiceIcon::MicMuted;  // (PTT distinction lives in the renderer)
+    if (g_capture.Muted()) return VoiceIcon::MicMuted;
     if (g_capture.IsWhispering()) return VoiceIcon::Whispering;
+    if (g_capture.IsOnRadio()) return VoiceIcon::Radio;
     if (g_capture.IsTransmitting()) return VoiceIcon::Talking;
     return VoiceIcon::None;
 }
 
 bool Enabled() { return g_enabled && g_started; }
+bool HeardOnRadio(int slot) {
+    return g_started && slot != coop::players::Registry::Get().LocalPeerId() && g_playback.IsOnRadio(slot);
+}
+bool TalkKeyHeldWithoutMicrophone() {
+    // With no device the capture has no thread to read the talk keys, so they are read here.
+    return g_started && !g_captureOk && !g_capture.ActivationMode() && g_capture.TalkKeyHeld();
+}
+float RangeCm() { return g_playback.DistanceCm(); }
+bool ThroughGame() { return g_playback.ThroughGame(); }
 bool Muted() { return g_capture.Muted(); }
 void SetMuted(bool m) { g_capture.SetMuted(m); }
+bool MicrophoneOpen() { return g_started && g_captureOk; }
+void DrillNoMicrophone(bool on) {
+    g_drillNoMic = on;
+    RequestDevicesRestart();
+}
 float MicLevelDb() { return g_capture.MicLevelDb(); }
 float MasterVolume() { return g_playback.MasterVolume(); }
 uint32_t Reopens() { return g_reopens.load(); }
-void SetMasterVolume(float v) { g_playback.SetMasterVolume(v); }
 
-void GetUiSnapshot(UiSnapshot& out) {
-    std::lock_guard<std::mutex> lk(g_uiMutex);
-    out = g_uiSnap;
-}
 void SetSlotVolume(int slot, float v) { g_playback.SetSlotVolume(slot, v); }
 float SlotVolume(int slot) { return g_playback.SlotVolume(slot); }
-void SetThresholdDb(float db) { g_capture.SetThresholdDb(db); }
-void SetGainDb(float db) { g_capture.SetGainDb(db); }
+coop::voice::SlotCounts DrillCountsOf(int slot) { return g_playback.CountsOf(slot); }
+void DrillBurst(int frames, coop::voice::Burst kind) { g_capture.BurstFrames(frames, kind); }
+bool DrillBurstIdle() { return g_capture.BurstIdle(); }
+void DrillCaptureReach(bool all) { g_capture.SetRadioReaches(all); }
+bool DrillCaptureReaches() { return g_capture.RadioReaches(); }
 
 }  // namespace coop::voice_chat

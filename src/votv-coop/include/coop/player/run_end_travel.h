@@ -1,5 +1,5 @@
 // coop/player/run_end_travel.h -- the seam that decides which trip to the main menu is the game
-// ending the run, and refuses the ones nobody asked for.
+// ending the run, refuses the ones nobody asked for, and judges a trip to another map.
 
 // VOTV ends a run by travelling to the "menu" level, and dying is only one of the ways it gets
 // there: a whole-cook census puts ONE caller under `UGameplayStatics::OpenLevel`
@@ -29,17 +29,22 @@ namespace coop::player::run_end_travel {
 //
 // A menu travel the watch lets through with a live session (the pause menu's own quit, or a
 // run-ending it cannot answer with a revive) ends the session at the decision: the leave is
-// posted as the watch's own task (net_pump::FleeAfterNativeMenuTravel), so the session stops
+// posted as the watch's own task (net_pump::FleeAfterGameTravel), so the session stops
 // before the menu world's start-up runs. registry_reaper's scan is the fallback for a menu
-// arrival that did not pass here.
+// arrival that did not pass here. A trip to another map follows the same order for a host
+// alone (coop/net/host_alone), and is refused with anyone else in the session.
 void Install(coop::net::Session* session);
 
-// Publish the seam's readiness to the revive's arm while a session runs; the name resolve is
+// Publish the seam's readiness to the revive's arm while a session runs; the gate's name mint is
 // Install's. Game thread.
 void Tick();
 
 // Reset the per-session latches and counters.
 void OnSessionStart();
+
+// The one line a host alone is owed after his trip, said once the next world's player stands; a flag read when
+// nothing is owed. From the frame's tail, which runs with no session. Game thread.
+void SayOwedLine();
 
 // The cancelled travel is handed to `death_revive` by a push, not a poll: this lane knows the
 // author and the instant, the revive owns the pending state it already had, and one direction of
@@ -67,7 +72,19 @@ Judgement JudgeMenuTravel(void* author);
 // place.
 bool WatchInstalled();
 unsigned long long TravelsSeen();
+// The game closing itself to end a run (lib_C::End, QuitGame), judged as a menu travel is: true when refused, the
+// revive owed or, for a peer's puppet, nothing. `via` names the call for the log. Game thread (coop/player/run_end_quit).
+bool RefuseQuit(void* author, const wchar_t* via);
+// The watch on lib_C::End, from Install. Counters for the drill.
+void InstallQuitWatch();
+unsigned long long QuitsSeen();
+unsigned long long QuitsRefused();
 unsigned long long MenuTravelsSeen();
 unsigned long long TravelsCancelled();
+
+// How many times this process said the closed-server line, and the line as said, in the player's language. Game
+// thread.
+unsigned ClosedServerLinesSaid();
+const char* ClosedServerLine();
 
 }  // namespace coop::player::run_end_travel

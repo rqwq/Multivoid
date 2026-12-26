@@ -5,7 +5,6 @@
 
 #include "coop/props/remote_prop_spawn.h"
 
-#include "coop/props/trash_pile_sync.h"  // the sweep's death-watch unwatch
 #include "coop/props/bracket_position_wait.h"  // a position match inside the snapshot bracket waits
 
 #include "coop/element/element.h"
@@ -18,9 +17,10 @@
 #include "coop/element/mirror_defer.h"  // hide a fresh host mirror until the reveal
 #include "coop/element/quiescence_drain.h"  // ArmHostVacateTwin: a row whose twin at the key has the other form
 #include "coop/net/protocol.h"
-#include "coop/creatures/npc_sync.h"  // IsAllowlistedClass, the NPC half of the quiescence probe
 #include "coop/player/hand_item.h"    // CollectHandAxisActors: the hand axis is not adoptable
 #include "coop/player/players_registry.h"  // kMaxPeers (the hand-axis buffer)
+#include "coop/props/copy_lock.h"  // HoldAtRest: a joiner's part of the base computer
+#include "coop/props/named_child.h"  // a row for a part of the base computer names this machine's five first
 #include "coop/props/pile_look.h"
 #include "coop/props/pile_spawn_bind.h"  // the pile's spawn-time twin destroy and adopt
 #include "coop/props/join_membership_sweep.h"  // the claim set and the divergence sweep
@@ -380,6 +380,10 @@ void OnSpawn(const coop::net::PropSpawnPayload& payload, int senderSlot,
     // and re-expressed under the host identity; the sender adopts the host eid. A client-band
     // mirror prior falls through to the idempotent adopt; a kerfur is enrolled only (KerfurConvert
     // owns it).
+    // A key of a base computer's part is one each machine writes on its own part: a client writes
+    // its five before it asks for this one (coop/props/named_child).
+    const bool namedChild = coop::named_child::IsNamedKey(keyW);
+    if (namedChild && !host) coop::join_membership_sweep::TakeComputerParts();
     void* existing = nullptr;
     if (fromConvert) {
         // A convert re-skins an eid in place, and the old rendering is still at Registry::Get(E);
@@ -512,11 +516,19 @@ void OnSpawn(const coop::net::PropSpawnPayload& payload, int senderSlot,
         // the mesh with no collision; the converge reuses the actor without a fresh Init, so the
         // default collision is restored, or a later host release drops the body through the floor.
         RestoreCollisionIfNeeded(L"exact-key", classW, existing);
+        // Aligned or converged, the copy stands at the host's pose: a joiner's part of the computer is held there.
+        if (!host) coop::copy_lock::HoldAtRest(existing);
         // No sleep write after a converge: a simulating body teleported into a divergent layout
         // penetrates and PhysX ejects it, and PutRigidBodyToSleep mid-depenetration dereferences
         // null inside PhysX. The mirror binding lets a later PropDestroy and every eid lookup
         // resolve here.
         coop::remote_prop::RegisterPropMirror(payload.elementId, existing, keyW, classW, senderSlot);
+        return;
+    }
+    // A named part is this machine's own child actor or nothing: never matched by position, never spawned.
+    if (namedChild) {
+        UE_LOGW("remote_prop::OnSpawn: no part of the base computer here holds key '%ls' (cls='%ls' eid=%u slot=%d) "
+                "-- refused", keyW.c_str(), classW.c_str(), payload.elementId, senderSlot);
         return;
     }
     // No exact key: the fuzzy dedupe for divergent-key, same-position spawns. The per-peer natural

@@ -479,6 +479,7 @@ void Install(coop::net::Session* session) {
     hook::SetSession(session);
     RegisterWithScanHub();
     ue_wrap::world_identity::AddWorldChangeListener(&OnWorldChange);
+    hook::EnsureDirtifyWatch();
 }
 
 void OnClientWorldReady() {
@@ -665,9 +666,9 @@ bool Settled() {
 void Tick() {
     auto* s = hook::GetSession();
     const bool connected = s && s->connected();
-    // The resolve walks three classes and two functions, and a miss is not memoised, so a world
-    // without the bay window would pay those walks every frame. Sixty frames between tries, the
-    // shape the neighbouring installs use; the first success latches inside EnsureResolved.
+    // A resolve that fails is not memoised, so a world without the bay window would ask again
+    // every frame. Sixty frames between tries, the shape the neighbouring installs use; the first
+    // success latches inside EnsureResolved.
     if (g_resolveRetry > 0) { --g_resolveRetry; return; }
     if (!WC::EnsureResolved()) {
         g_resolveRetry = 60;
@@ -685,7 +686,6 @@ void Tick() {
         }
         return;
     }
-    hook::EnsureDirtifyWatch();
     // The hook sits on a native the game draws through with no session at all, so it is armed only while there is one: disarmed,
     // the forwarder pays one load and a branch and never reads the call.
     hook::ArmHook(connected);

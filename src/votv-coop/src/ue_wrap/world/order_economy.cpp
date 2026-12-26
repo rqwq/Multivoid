@@ -261,9 +261,8 @@ bool BuildOrder(const OrderData& order, float etaSeconds, std::vector<uint8_t>& 
         // produce an item that is NOT what the host's own purchase produces, and would strand the
         // identity the forward is keyed on.
         //
-        // The FName comes from the catalog's own RowMap key, not from `StringToFName`: that helper
-        // is a ProcessEvent dispatch PER ITEM and returns NAME_None SILENTLY when Kismet is
-        // unresolved, i.e. it could re-create the exact defect above without a word in the log.
+        // The FName comes from the catalog's own RowMap key, not from `StringToFName`: the walk already
+        // holds it.
         *reinterpret_cast<R::FName*>(base + nameOff) = row->key;
     }
 
@@ -319,8 +318,8 @@ bool BuildQueuedOrder(const QueuedOrder& order, std::vector<uint8_t>& itemsBuf, 
             void* cls = (objectOff >= 0 && !it.cls.empty()) ? object_index::ClassByName(it.cls.c_str()) : nullptr;
             if (!cls || (!it.asProp.empty() && asPropOff < 0)) { ++left; continue; }
             if (!it.asProp.empty()) {
-                // The name through Kismet, which answers None while it is not up: then the whole order
-                // waits rather than build the generic prop_C this item's asProp names.
+                // A name that cannot be made stops the whole order rather than build the generic prop_C this
+                // item's asProp names.
                 const R::FName ap = fname_utils::StringToFName(it.asProp);
                 if (ap.ComparisonIndex == 0 && ap.Number == 0) return false;
                 *reinterpret_cast<R::FName*>(base + asPropOff) = ap;
@@ -409,6 +408,35 @@ Applied AppendOrder(const QueuedOrder& order, int* leftOut) {
                 "lacks, or a class not loaded) and were left out of the mirrored order", left, order.items.size());
     if (leftOut) *leftOut = left;
     return Applied::Done;
+}
+
+bool WriteOrderInto(void* orderStruct, const QueuedOrder& order) {
+    uint8_t* const field = static_cast<uint8_t*>(orderStruct);
+    if (!field || order.items.empty() || *reinterpret_cast<void* const*>(field + kOrderItemsOff)) return false;
+    for (const QueuedItem& item : order.items)
+        if (!item.row.empty()) {
+            UE_LOGW("order_economy: WriteOrderInto -- the store row '%ls' is not taken here", item.row.c_str());
+            return false;
+        }
+    std::vector<uint8_t> itemsBuf;
+    uint8_t built[kOrderStride];
+    int left = 0;
+    ue_wrap::store_catalog::Layout lay;
+    if (!BuildQueuedOrder(order, itemsBuf, built, left) || left > 0 || !ue_wrap::store_catalog::ReadLayout(lay))
+        return false;
+    // The builder's pinned empty text carries one reference for all its copies, which a verb's deep copy counts
+    // again; an object written here releases one per item, so each item takes a text minted for it.
+    for (size_t at = 0; at < itemsBuf.size(); at += static_cast<size_t>(kItemStride))
+        if (!ue_wrap::ftext_utils::MintFText(L"", itemsBuf.data() + at + lay.subcategory)) return false;
+    void* const heap = R::EngineAlloc(itemsBuf.size());
+    if (!heap) return false;
+    std::memcpy(heap, itemsBuf.data(), itemsBuf.size());
+    const auto n = static_cast<int32_t>(itemsBuf.size() / static_cast<size_t>(kItemStride));
+    *reinterpret_cast<void**>(field + kOrderItemsOff + 0)     = heap;
+    *reinterpret_cast<int32_t*>(field + kOrderItemsOff + 8)   = n;
+    *reinterpret_cast<int32_t*>(field + kOrderItemsOff + 12)  = n;
+    *reinterpret_cast<float*>(field + kOrderTimeOff)          = order.eta;
+    return true;
 }
 
 bool MakeDailyOrder() {

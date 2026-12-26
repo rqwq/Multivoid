@@ -21,9 +21,13 @@
 #include "coop/element/mirror_manager.h"
 #include "coop/element/registry.h"             // Registry::EidForActor (the key fallback refuses another incarnation)
 #include "coop/element/mirror_managers.h"     // PropMirrors() (UnregisterPropMirror)
+#include "coop/net/refusal_tally.h"           // a guest's refused destroy of a base computer part
+#include "coop/props/named_child.h"           // IsNamedKey: a part of the base computer
 #include "coop/element/quiescence_drain.h"    // ArmPendingDestroy (destroy-before-load capture)
 #include "coop/props/join_membership_sweep.h" // HasLoadTailQuiesced (steady-state vs load-tail gate for the defer)
-#include "coop/creatures/kerfur_entity.h"     // ForgetKerfurPropMirror (mirror-teardown choke-point)
+#include "coop/creatures/kerfur_entity.h"     // ForgetKerfurPropMirror (mirror teardown), ReleaseKerfurForEid (EndJudged)
+#include "coop/net/session.h"                  // SendReliable (EndJudged)
+#include "coop/net/wire_key_util.h"
 #include "coop/player/players_registry.h"     // players::Registry::Get().Local() (TryApplyDestroy)
 #include "coop/props/prop_echo_suppress.h"    // MarkIncomingDestroy
 #include "coop/props/prop_element_tracker.h"
@@ -96,6 +100,19 @@ bool WireKeyIs(const std::wstring& key, const coop::net::WireKey& wire) {
     for (uint8_t i = 0; i < wire.len && i < 31; ++i)
         if (key[i] != static_cast<wchar_t>(static_cast<unsigned char>(wire.data[i]))) return false;
     return true;
+}
+
+// A guest's destroy of a base computer part (coop/props/named_child) is refused: the part and its element's row stay.
+coop::net::RefusalTally g_partRefusals{"prop_destroy"};
+
+// `key` in a guest's destroy names a part. [dev] destroy: the drill's red arm leaves the test out.
+bool GuestNamesPart_(int senderSlot, const std::wstring& key) {
+    return senderSlot > 0 && coop::named_child::IsNamedKey(key) && !coop::named_child::Red("destroy");
+}
+
+DestroyApply RefusePartDestroy_(int senderSlot, const char* why) {
+    g_partRefusals.Note(static_cast<uint8_t>(senderSlot), why, coop::net::RefusalTally::Clock::now());
+    return DestroyApply::NotFound;
 }
 
 // The cached destroy UFunction for receiver-side destroys.
@@ -196,6 +213,10 @@ DestroyApply OnDestroyImpl_(const coop::net::PropDestroyPayload& payload, void* 
         return DestroyApply::Applied;
     }
     const std::wstring keyW = KeyToWString(payload.key);
+    // A sender slot above 0 is a guest's word, on the host or relayed to a client. It is judged by the wire's key here
+    // and by the resolved actor's own below, both before anything of the element is dropped.
+    if (GuestNamesPart_(senderSlot, keyW))
+        return RefusePartDestroy_(senderSlot, "the destroy's key names a part of the base computer");
     // Resolve the doomed actor before draining the mirror, and eid first: the eid rides the wire
     // exactly, so identity survives key divergence, and a mirror bound under a synthetic row key
     // (the ghost-adopt path) carries a local random actor key the sender's key can never match;
@@ -209,19 +230,6 @@ DestroyApply OnDestroyImpl_(const coop::net::PropDestroyPayload& payload, void* 
         actor = ResolveLiveActorByEid(payload.elementId);
     }
     if (!actor && !keyW.empty()) {
-        // The arbiter echo short-circuit: if we destroyed this key ourselves as the authority's
-        // half of a transaction a client asked for, the client's own destroy behind it is the echo of
-        // one already done, and resolving its key would find any other prop that shares it (the level's
-        // clone families share one key) and destroy that too. One-shot, so only the echo is
-        // short-circuited and a later destroy of a re-placed prop under the same key resolves
-        // normally.
-        if (coop::prop_echo_suppress::ConsumeArbiterConsumedKey(keyW)) {
-            UnregisterPropMirror(payload.elementId);
-            UE_LOGI("remote_prop::OnDestroy: key '%ls' eid=%u -- ECHO of a destroy this host already "
-                    "performed as the arbiter; the key is not resolved, so no prop sharing it is destroyed",
-                    keyW.c_str(), payload.elementId);
-            return DestroyApply::NotFound;
-        }
         // The re-apply keeps its attempt while the key index cannot answer yet (a prop still loading
         // may hold the key, for at most the index's 5 s bound per birth), within the queue's own bound
         // for that; the wire path takes it as no holder, which Find counts.
@@ -245,6 +253,8 @@ DestroyApply OnDestroyImpl_(const coop::net::PropDestroyPayload& payload, void* 
             }
         }
     }
+    if (actor && senderSlot > 0 && GuestNamesPart_(senderSlot, ue_wrap::prop::GetInteractableKeyString(actor)))
+        return RefusePartDestroy_(senderSlot, "the destroy resolves to a part of the base computer");
     // Now drain the wire-received mirror element. It must vacate the registry whether or not the
     // local actor still exists (an echo bounce where we initiated the destroy and the actor is
     // already gone); after the eid resolution above, so that lookup could still see it. A silent
@@ -316,6 +326,10 @@ void OnDestroy(const coop::net::PropDestroyPayload& payload, void* localPlayer, 
 
 void ResetWireDestroys() { g_wireWatch = WireWatch{}; }
 
+void FlushDestroyRefusals() {
+    if (g_partRefusals.Open()) g_partRefusals.Flush(coop::net::RefusalTally::Clock::now());
+}
+
 namespace dev {
 void WatchWireDestroys(int slot, coop::element::ElementId a, coop::element::ElementId b) {
     g_wireWatch = WireWatch{slot, a, b, WatchedKeyOf(a), WatchedKeyOf(b), 0, 0};
@@ -369,6 +383,31 @@ DestroyApply DestroyJudged(const coop::net::PropDestroyPayload& payload, int sen
     for (size_t i = 0; i < g_judgedSubs.size(); ++i)
         g_judgedSubs[i](senderSlot, family, payload.elementId, nullptr, key, destroyed, JudgedPhase::After);
     return applied;
+}
+
+JudgedEnding ReadEnding(void* prop) {
+    JudgedEnding e;
+    e.prop.Set(prop);
+    const coop::element::ElementId eid = coop::element::Registry::Get().EidForActor(prop);
+    e.payload.elementId = eid == coop::element::kInvalidId ? 0u : static_cast<uint32_t>(eid);
+    const std::wstring key = ue_wrap::prop::GetInteractableKeyString(prop);
+    if (key != L"None") coop::net::WireKeyFromString(key, e.payload.key);
+    return e;
+}
+
+bool EndJudged(coop::net::Session& session, const JudgedEnding& ending, int senderSlot, coop::net::PropActFamily family,
+               int skipSlot) {
+    if (void* const actor = ending.prop.Get()) {
+        DestroyJudged(ending.payload, senderSlot, family);
+        if (ending.prop.Is(actor)) return false;
+    } else {
+        // Already ended by the act's own call. No judged destroy: with the actor gone, its key would find a sibling that
+        // shares it.
+        UnregisterPropMirror(ending.payload.elementId);
+    }
+    coop::kerfur_entity::ReleaseKerfurForEid(ending.payload.elementId);
+    session.SendReliable(coop::net::ReliableKind::PropDestroy, &ending.payload, sizeof(ending.payload), skipSlot);
+    return true;
 }
 
 void ConsumeLocalActor(void* actor) {

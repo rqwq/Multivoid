@@ -55,8 +55,7 @@ bool HandleEconomyEvent(net::Session& session,
         // with the coin gun. The payload NAMES the prop (save key first, ElementId as the keyless
         // fallback) and nothing else; the host prices the sale from its OWN copy and mints through
         // the game's own `sell`. HOST-TERMINAL -- never relayed, because the host authors every
-        // consequence itself (coins via WorldActorSpawn, the prop's removal via the client's own
-        // unchanged PropDestroy, which arrives right behind this on the same lane).
+        // consequence itself (coins via WorldActorSpawn, the sold prop's removal via PropDestroy).
         // CLIENT->HOST: slot 0 is the host, which never sends itself a sale. Drop at the boundary
         // rather than routing an unassigned slot under a sentinel.
         if (msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers) {
@@ -162,7 +161,7 @@ bool HandleEconomyEvent(net::Session& session,
     case net::ReliableKind::AtmAsk: {
         // CLIENT->HOST: a client's deposit or withdrawal at an ATM; the host runs it on its copy. Never relayed.
         if (session.role() != net::Role::Host || msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers ||
-            msg.payloadLen < sizeof(net::AtmAskPayload)) {
+            msg.payloadLen != sizeof(net::AtmAskPayload)) {
             UE_LOGW("event_feed: AtmAsk dropped (role, sender slot %d or length %zu)", msg.senderPeerSlot,
                     static_cast<size_t>(msg.payloadLen));
             break;
@@ -175,7 +174,7 @@ bool HandleEconomyEvent(net::Session& session,
     case net::ReliableKind::AwardClaim: {
         // CLIENT->HOST: an award this client completed; the host pays it once per save. Never relayed.
         if (session.role() != net::Role::Host || msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers ||
-            msg.payloadLen < sizeof(net::AwardClaimPayload)) {
+            msg.payloadLen != sizeof(net::AwardClaimPayload)) {
             UE_LOGW("event_feed: AwardClaim dropped (role, sender slot %d or length %zu)", msg.senderPeerSlot,
                     static_cast<size_t>(msg.payloadLen));
             break;
@@ -187,7 +186,7 @@ bool HandleEconomyEvent(net::Session& session,
     }
     case net::ReliableKind::AtmAnswer: {
         // HOST->CLIENT: the host's answer to this client's deposit.
-        if (session.role() != net::Role::Client || msg.senderPeerSlot != 0 || msg.payloadLen < sizeof(net::AtmAnswerPayload)) {
+        if (session.role() != net::Role::Client || msg.senderPeerSlot != 0 || msg.payloadLen != sizeof(net::AtmAnswerPayload)) {
             UE_LOGW("event_feed: AtmAnswer dropped (role, sender slot %d or length %zu)", msg.senderPeerSlot,
                     static_cast<size_t>(msg.payloadLen));
             break;

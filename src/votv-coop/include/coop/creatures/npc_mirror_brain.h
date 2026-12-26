@@ -1,18 +1,18 @@
-// coop/creatures/npc_mirror_brain.h -- a creature mirror's Blueprint makes only what its table lets run.
-// A mirror is the creature's whole Blueprint running on a client: every body its BeginPlay armed (timers, delay
-// resumes, overlap and montage delegates, move callbacks) fires on the client's clock and acts there. The host's
-// copy decides; the pose stream moves the mirror. So a mirror of a parked class has its event graph refused
-// entry by entry but the few a table names (or only its decisions, the Octa), and our code redoes a refused BeginPlay.
-//   - FAMILIES: the zombie and every class below it, the fossilhound, and the Geom Octa, whose table lists all but
-//     the twelve entries that decide, relayed from the host by coop/creatures/geom_octa_sync; the table's class
-//     names decide it (IsParkedClass). Every other family keeps its own pair of hits until it is parked.
+// coop/creatures/npc_mirror_brain.h -- a creature mirror's Blueprint makes only what its family's row lets run.
+// A mirror is the creature's whole Blueprint running on a client: every body its BeginPlay armed (timers, delay resumes,
+// overlap and montage delegates, move callbacks) fires on the client's clock and acts there. The host's copy decides;
+// the pose stream moves the mirror. So a mirror of a parked class has its event graph refused entry by entry but the few
+// its family's row lists; the row's presentation (mesh parent, animation instance, setUp) shows what BeginPlay would.
+//   - FAMILIES (by class name, IsParkedClass; rows in npc_mirror_families.cpp): the zombie, the fossilhound, the eight
+//     coloured wisps (only what a viewer sees runs), the Geom Octa (only its twelve decisions refused, relayed by
+//     coop/creatures/geom_octa_sync), the Krampus, the Duende, the goreSlither, the antibreather, the following Ariral,
+//     each with every class below it, and the night eyes' copies (coop/creatures/owner_entity_sync); others keep hits.
 //   - THE MARK: set when a mirror is born, or when a client's own save-loaded twin is bound; a client's own creature
 //     is never marked and runs whole. It is the actor's slot and the slot's serial, true only while the slot holds
 //     that serial, so a recycled address is never a mirror and a mark nothing removed matches nothing.
-//   - THE WATCHES: a script-gate name watch per class that owns an event graph, before the body.
+//   - THE WATCHES: a script-gate name watch per class that owns an event graph, before the body and after it.
 //   - THE END: the death seam's end of an Npc mirror removes its mark after the engine's own end, so the mirror's
-//     ReceiveDestroyed is still refused.
-// Coop layer; game thread.
+//     ReceiveDestroyed is still refused. An eye's copy is no Npc element: its lane removes the mark. Game thread.
 
 #pragma once
 
@@ -44,14 +44,14 @@ bool IsMarkedMirror(void* obj);
 // Remove the mark of the slot `index` that holds `serial`; a slot with another serial is left alone.
 void UnmarkMirror(int32_t index, int32_t serial);
 
-// Is `cls`, or a class above it, one of the parked families? Walks the class chain against the tables' class
+// Is `cls`, or a class above it, one of the parked families? Walks the class chain against the families' class
 // names, by FName index. Game thread.
 bool IsParkedClass(void* cls);
 
 // A mirror of any family has been begun and not finished (or a twin is being bound): mark it when its class is
-// parked, and say, once per class, when a watch its BeginPlay passes through is not live. The tables' class names are
-// resolved first; until they are, no class can be told as parked, so the mirror is left unmarked, its Blueprint runs
-// (fail open), and that is said once per class. Game thread.
+// parked, and say, once per class, when a watch its BeginPlay passes through is not live. The families' class names
+// are resolved first; until they are, no class can be told as parked, so the mirror is left unmarked, its Blueprint
+// runs (fail open), and that is said once per class. Game thread.
 void PrepareBirth(void* actor);
 
 // How a mirror came to be: spawned by the client for the host's creature, whose BeginPlay the graph watches refused;
@@ -59,15 +59,20 @@ void PrepareBirth(void* actor);
 enum class Origin : uint8_t { Spawned, Adopted };
 
 // After the mirror is installed: the presentation its class's BeginPlay set up and the refused graph no longer
-// does. On an adopted twin the zombie's setup is run again (it writes the same animation instance, and the walk
-// blend is picked again); only the hound's per-viewer loop is not kicked a second time, since its own BeginPlay
-// started it. A no-op for an actor that is not a marked mirror, and for a class that has only its decisions refused
-// (the Octa: its BeginPlay ran, so nothing is left to set up). Game thread.
+// does. On an adopted twin it is run again (the mesh and the animation instance are written the same); only the hound's
+// per-viewer loop is not kicked a second time, since its own BeginPlay started it. A no-op for an actor that is not a
+// marked mirror. A family with nothing to set up (the Octa, whose BeginPlay ran, and every coloured wisp but the fire
+// one) is said as `presentation none`. Game thread.
 void SetUpPresentation(void* actor, Origin origin);
 
 // [dev], for the drill alone: how many times SetUpPresentation left the hound's per-viewer kick out for an adopted
 // twin, whose own BeginPlay ran it (counted each time).
 uint32_t AdoptedKickSkips();
+
+// [dev], for a drill: on a client, the graph runs refused on mirrors since the session began, and the mirrors set up,
+// for the family whose row names the class `className` (a child class is its parent's row). Game thread.
+uint32_t RefusedRuns(const wchar_t* className);
+uint32_t SetUps(const wchar_t* className);
 
 // Register the watches and subscribe to the death seam, each once per process. Called every pump tick by the
 // install fanout, which is also the retry until each piece latches. Game thread.
@@ -76,12 +81,46 @@ void Install();
 // Teardown: say what the watches refused, drop every mark.
 void OnDisconnect();
 
+// One listener, told of each entry the graph watches refuse, with the mirror it was refused on: for a lane whose
+// replay ends at a refused entry. It runs before the body it was refused would have, so it only records or posts.
+// Game thread.
+using RefusedListener = void (*)(void* mirror, int32_t entry);
+void SetRefusedListener(RefusedListener listener);
+
+// The host's side of the same table: what a copy is not allowed to run is what the host shows to the others. With the
+// show marks on, every graph run of a host creature of a parked family carries HostRunBit in its scope word, and
+// HostShownBit too when the copy does not play it: an entry neither allowed nor replayed, or an allowed one run inside
+// such a run of the same creature. A show made while script_gate::FindMarkedScope(creature, HostRunBit) finds
+// HostShownBit is one the others do not see. False when the gate has no scope bit left. Nothing is refused on the host.
+// The marks are on while some user has them on: each turns them on once and off once. Game thread.
+bool SetShowMarks(bool on);
+uintptr_t HostRunBit();
+uintptr_t HostShownBit();
+
+// Where an entry of a host creature's graph stands in its family's row.
+enum class Listing : uint8_t { Unlisted, Allowed, Replayed };
+
+// One listener, told of each marked graph run before its body: the creature, its entry, the gate's nesting depth of the
+// run, where the row puts the entry and whether the run carries HostShownBit. It only records. Game thread.
+using HostRunListener = void (*)(void* creature, int32_t entry, int depth, Listing listing, bool shown);
+void SetHostRunListener(HostRunListener listener);
+
+// The show lane's two calls around each marked run: `begin` as HostRunListener's, `end` after its body, with the
+// same depth. A run whose body a fault ends has no `end`. Both record or send, and cancel nothing. Game thread.
+using HostRunEndListener = void (*)(void* creature, int depth);
+void SetShowRunListeners(HostRunListener begin, HostRunEndListener end);
+
+// A creature with no element yet is marked as a host one while its birth waits to be enrolled. Game thread.
+using BirthWaitsFn = bool (*)(void* actor);
+void SetBirthWaits(BirthWaitsFn fn);
+
 // A one-shot pass for a lane's own replay into a marked mirror: for the life of the object, each of `entries` of
-// `actor`'s event graph that the table refuses runs ONCE, the first time it is entered on this thread, and is then
-// consumed. The lane arms it around one synchronous reflected call and it ends with that call, so nothing outlives it;
-// an entry the replay did not reach is simply never run. Thread-local; at most one is open, and a second is inert (said).
-// An entry run by a pass records the frame (the graph call's locals) it ran with, for a post hook that must tell this
-// replay's own reads from a natural call's. Precedent: piramid_sync's thread-local allow slot. Game thread.
+// `actor`'s event graph that its family's row names replayed runs ONCE, the first time it is entered on this thread,
+// and is then consumed; an entry the row does not name is said and stays refused. The lane arms it around one
+// synchronous reflected call and it ends with that call, so nothing outlives it; an entry the replay did not reach is
+// simply never run. Thread-local; at most one is open, and a second is inert (said). An entry run by a pass records the frame (the graph call's locals) it ran with, for a post hook that
+// must tell this replay's own reads from a natural call's. Precedent: piramid_sync's thread-local allow slot. Game
+// thread.
 class ScopedEntryPass {
 public:
     ScopedEntryPass(void* actor, std::initializer_list<int32_t> entries);
@@ -95,30 +134,5 @@ public:
 private:
     bool owns_ = false;
 };
-
-// ---- The tables (npc_mirror_brain_table.cpp) ----
-// The entries of one event graph that run on a marked mirror, as EntryPoint values.
-struct EntryTable {
-    const wchar_t* className;
-    const int32_t* allowed;
-    size_t         count;
-};
-
-// The table of the class that OWNS the executing graph (the outer class of the ubergraph function); null when no table
-// names it. A class with no graph of its own runs its parent's graph, so it is looked up by that one. The classes are
-// told apart by FName index, the names resolved once (ResolveClassNames); until they are, no class has a table, and
-// that is said once.
-const EntryTable* TableFor(void* graphClass);
-
-// Resolve the tables' class names to FNames; true once they all are. Install retries it every pump tick until then,
-// and the lookups below ask for it themselves. Game thread.
-bool ResolveClassNames();
-
-// The table whose class name is the text `className`, for a caller holding a name rather than a class; null when none.
-// Compares text, so a caller keeps the result. Game thread.
-const EntryTable* TableNamed(const wchar_t* className);
-
-// Is `cls`, or a class above it, the class of `table`? The chain stops after 16 hops. Game thread.
-bool ChainHasTable(void* cls, const EntryTable& table);
 
 }  // namespace coop::npc_mirror_brain

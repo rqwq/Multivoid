@@ -27,7 +27,7 @@ namespace E = ue_wrap::engine;
 constexpr int kBoothRounds = 2;
 constexpr uint64_t kReadyBoundMs = 300000, kSkinBoundMs = 60000, kTakeBoundMs = 5000, kMoveAfterRiseMs = 1000;
 constexpr float kLandedCm = 100.f;
-constexpr const char* kSkins[] = {"kerfur_maid", "walter_v1sc"};  // a builtin skin, then a pak scientist (scientists.pak)
+constexpr const char* kSkins[] = {"kerfur_gamer:maid", "walter_v1sc"};  // a dressed builtin skin whose colours move, then a pak scientist (scientists.pak)
 constexpr int kSkinMidRound = 3;  // the skin arm's round in which the sender changes skin after the viewer's rise: to the builtin skin
 
 int g_round = 0;                      // 0: waiting for both peers; 1..Rounds(): the round; past it: done
@@ -35,7 +35,7 @@ uint64_t g_startMs = 0, g_roundMs = 0, g_downMs = 0, g_riseHeardMs = 0;
 bool g_assetOk = false, g_armed = false, g_prepared = false, g_down = false, g_ragSeen = false, g_upIssued = false, g_moved = false;
 bool g_landed = false, g_landTried = false, g_skinAsked = false, g_skinMidAsked = false, g_skinSaved = false;
 ue_wrap::FVector g_landAt{};
-std::string g_origSkin;
+std::string g_origSkin, g_origBackup;
 
 int Rounds() {
     switch (ArmOf()) {
@@ -62,7 +62,10 @@ void StartRound(int round) {
 }
 
 void RestoreSkin() {
-    if (g_skinSaved) coop::local_body::RequestSkin(g_origSkin);
+    if (g_skinSaved) {
+        coop::local_body::RequestSkin(g_origSkin);
+        coop::local_body::RequestBackupSkin(g_origBackup);   // a shipped pick writes over it
+    }
     g_skinSaved = false;
 }
 
@@ -137,6 +140,7 @@ bool Prepare(int r) {
             g_skinAsked = true;
             if (!g_skinSaved) {
                 g_origSkin = coop::local_body::LocalSkinNameCopy();
+                g_origBackup = coop::local_body::LocalBackupSkinCopy();
                 g_skinSaved = true;
             }
             coop::local_body::RequestSkin(SkinFor(r));
@@ -203,10 +207,13 @@ void DriverTick() {
     // The fall ends on the viewer's word: the viewer says INVALID itself when the fall does not settle in time.
     if (rag && !g_upIssued && Heard(Word::Enough, r)) {
         g_upIssued = true;
+        if (!JudgeOutfit(local, coop::local_body::LocalSkinNameCopy(), "own body down")) return;
         const bool ok = E::ForceMainPlayerGetUp(local);
         Fact("round %d: got up (forceGetUp ok=%d) after the viewer's enough", r, ok ? 1 : 0);
     }
-    if (!rag && Heard(Word::Done, r)) Advance();
+    if (!rag && Heard(Word::Done, r)) {
+        if (JudgeOutfit(local, coop::local_body::LocalSkinNameCopy(), "own body up")) Advance();
+    }
 }
 
 }  // namespace

@@ -6,6 +6,7 @@
 #include "coop/dev/perf_probe.h"
 
 #include "coop/config/config.h"
+#include "coop/dev/presented_frame.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/engine/engine.h"
@@ -33,8 +34,8 @@ namespace {
 namespace GT = ue_wrap::game_thread;
 namespace R = ue_wrap::reflection;
 
-// Atomic because the readers are on two threads: Scope/AddTicks run on the game thread and
-// from the overlay's present path on the render thread.
+// Atomic because the readers are on two threads: Scope/AddTicks run on the game thread, and NoteFrame reads the arm
+// on the thread that presents.
 std::atomic<bool> g_armed{false};  // set by Init() from the ini; read by Armed()
 bool  g_selfTime  = false;
 bool  g_initDone  = false;
@@ -50,7 +51,8 @@ std::array<std::atomic<unsigned long long>, static_cast<size_t>(Bucket::Count)> 
 const char* kBucketNames[static_cast<size_t>(Bucket::Count)] = {
     "netPumpTick", "reaper", "localSend", "installObs", "interactable", "weatherConn",
     "itemConn", "trashWatch", "balance", "snapshotDrain", "remoteProp", "puppets",
-    "eventFeed", "inputOwner", "nameplate", "roster", "overlayPresent",
+    "eventFeed", "inputOwner", "nameplate", "ping", "pingDraw", "roster", "objectLabels",
+    "frameStep",
 };
 
 long long QpcFreq() {
@@ -188,22 +190,25 @@ void Init() {
             g_dispatch ? 1 : 0, g_selfTime ? 1 : 0, g_statUnitAfterS);
 }
 
+void OnBoot() {
+    if (!Enabled()) return;
+    coop::dev::presented_frame::Need("perf_probe");
+    ue_wrap::game_thread::Post([] { Init(); });
+}
+
 void NoteFrame() {
-    // Both Init and Sample are driven from the net pump's tick, which does not run outside a
-    // coop session, so the probe would produce no data for a loaded mod that is not hosting,
-    // exactly the baseline that splits the DLL's resident cost from the session's. Init is
-    // posted too, not just Sample: Init is the only thing that arms the probe, so gating this on
-    // the armed flag would keep the probe from arming without a session. Init self-latches and
-    // Sample self-throttles to 1 Hz, so this is at most one posted task per second and a no-op
-    // whenever the pump already sampled.
+    if (!Armed()) return;
+    g_frames.fetch_add(1, std::memory_order_relaxed);
+    // Sample is driven from the net pump's tick too, but that does not run outside a coop session, so the present posts
+    // it as well: a loaded mod that is not hosting is the baseline that splits the DLL's resident cost from the
+    // session's. Sample throttles itself to 1 Hz, so this is at most one posted task per second and a no-op whenever
+    // the pump already sampled.
     static ULONGLONG sNextPost = 0;
     const ULONGLONG now = ::GetTickCount64();
     if (now >= sNextPost) {
         sNextPost = now + 1000;
-        ue_wrap::game_thread::Post([] { Init(); Sample(); });
+        ue_wrap::game_thread::Post([] { Sample(); });
     }
-    if (!Armed()) return;
-    g_frames.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Sample() {
@@ -327,7 +332,7 @@ void Sample() {
     // The discriminator for what is left. Our measured code is a small fraction of the frame and
     // the frame rate does not correlate with it, so the missing time is engine work our presence
     // provokes. The transparent bypass forwards ProcessEvent straight through, no observers,
-    // interceptors or posted-task pump, while our threads and every actor we spawned stay as they
+    // interceptors or frame of ours, while our threads and every actor we spawned stay as they
     // are, so it splits the remaining space in half: the frame rate recovers if the cost is in
     // the dispatch path, and stays unchanged if the cost is what we put in the world. Sample
     // rides a posted task, so it cannot run during the window; the first sample after it covers
@@ -487,11 +492,9 @@ void Sample() {
         const double ms = TicksToMs(d);
         const double msFr = dFr > 0 ? ms / dFr : 0.0;
         const double msSec = ms / elapsed;
-        // Only print buckets that cost something, so the line stays readable; the pump tick and the
-        // overlay present always print, since they are the two per-frame passives the attribution
-        // needs even when near zero.
-        if (msSec < 0.05 && i != static_cast<size_t>(Bucket::NetPumpTick) &&
-            i != static_cast<size_t>(Bucket::OverlayPresent)) continue;
+        // Only print buckets that cost something, so the line stays readable; the pump tick always prints,
+        // since it is the per-frame passive the attribution needs even when near zero.
+        if (msSec < 0.05 && i != static_cast<size_t>(Bucket::NetPumpTick)) continue;
         std::swprintf(cell, sizeof(cell) / sizeof(cell[0]), L" %hs=%.2f/fr(%.1f/s)",
                       kBucketNames[i], msFr, msSec);
         line += cell;

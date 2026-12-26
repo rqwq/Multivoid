@@ -5,6 +5,7 @@
 #include "coop/session/subsystems.h"
 #include "coop/session/world_event_subsystems.h"  // the world-event lanes' teardown
 #include "coop/props/chip_scrap_sync.h"  // a shovel's or rake's scoop of a trash pile is the host's
+#include "coop/creatures/erie_sync.h"  // the living Erie is the host's
 #include "coop/element/registry.h"  // ReportBandPeaksAtSessionEnd
 #include "ue_wrap/core/gc_pin.h"
 #include "coop/element/death_seam.h"  // Drain and DropRecorded around a host's last-peer teardown
@@ -22,7 +23,9 @@
 #include "coop/interactables/device_occupancy.h"
 #include "coop/interactables/notebook_sync.h"
 #include "coop/world/email_sync.h"
-#include "coop/interactables/laptop_sync.h"  // the stationary PC lane
+#include "coop/interactables/laptop_power.h"  // the base computer's power level
+#include "coop/interactables/laptop_power_intent.h"  // a client's press of its power button
+#include "coop/interactables/laptop_parts_reset.h"   // a client's reset of the computer's loose parts
 #include "coop/interactables/laptop_tab.h"  // the tab the PC's user is on
 #include "coop/interactables/laptop_buffer_sync.h"  // the PC buffer quad lane
 #include "coop/interactables/portable_pc_lid.h"  // the portable PC's lid lane
@@ -50,9 +53,12 @@
 #include "coop/player/stat_orders.h"  // an admin's orders to a player's stats: the kept session, the tokens answered Left
 #include "coop/voice/voice_chat.h"
 #include "coop/element/bind_wait.h"  // OnSlotLeft / Clear: the messages held for a deferred bind
-#include "coop/props/host_spawn_watcher.h"  // HOST mirror of those ambient spawner outputs (the pinecone scare)
+#include "coop/props/host_spawn_watcher.h"  // the host's queued births
 #include "coop/props/prop_drop_intent.h"  // client-place -> host-auth keyed-prop DROP INTENT
 #include "coop/cheats/cheat_request.h"  // the host's cheat tools, and a player's request for one
+#include "coop/cheats/cheat_run.h"      // the creatures guests asked for
+#include "coop/cheats/cheat_told.h"     // the open runs of told cheats
+#include "coop/cheats/sandbox_gate.h"   // a client without the right does not use the Sandbox menu
 #include "coop/player/hit_intent.h"  // a client's hit on a host entity as an intent the host judges
 #include "coop/props/prop_damage_gate.h"  // a client never decides the damage of a prop it does not author
 #include "coop/props/container_act_host.h"  // a client's take of a record out of a world container, judged and held on the host
@@ -68,6 +74,8 @@
 #include "coop/props/prop_can_state.h"
 #include "coop/interactables/desk_short_sync.h"
 #include "coop/world/world_sound_sync.h"
+#include "coop/interactables/atv_passenger.h"
+#include "coop/interactables/atv_passenger_judge.h"
 #include "coop/interactables/atv_riders.h"
 #include "coop/interactables/garbage_bin_sync.h"
 #include "coop/props/container_break.h"
@@ -83,7 +91,10 @@
 #include "coop/world/media_device_sync.h"
 #include "coop/dev/dev_lanes.h"  // the developer drills, probes and selftests, wired in one place
 #include "coop/save/save_transfer.h"
+#include "coop/custom_picture/custom_picture.h"
+#include "coop/printer_model/printer_model.h"
 #include "coop/object_content/content.h"  // the object-content lane
+#include "coop/content_policy/host_list.h"  // the end of the list, owed to a joiner
 #include "coop/content_policy/offer.h"   // what a host offers, and the window about it
 #include "coop/content_policy/policy.h"  // what this client takes of a host's custom content
 #include "coop/session/join_beacon.h"
@@ -97,20 +108,28 @@
 #include "coop/creatures/ambient_creature_sync.h"
 #include "coop/world/ambient_births.h"
 #include "coop/world/ambient_fixture_sync.h"
-#include "coop/world/sus_hole_intent.h"
 #include "coop/world/explosion_sync.h"
 #include "coop/world/explosion_parking.h"
 #include "coop/world/event_fire_sync.h"
 #include "coop/world/firefly_sync.h"
 #include "coop/items/inventory_pickup_sync.h"
 #include "coop/comms/chat_sync.h"
+#include "coop/comms/ping.h"
 #include "coop/commands/command_sync.h"
+#include "coop/moderation/bring_limit.h"
 #include "coop/moderation/cremate.h"  // the /cremate trips: listeners, the pump, a leaver, the session end
 #include "coop/interactables/upgrade_sync.h"
 #include "coop/interactables/turbine_sync.h"
 #include "coop/world/flood_sync.h"   // the basement flood, the host's
 #include "coop/world/soltomia_sync.h"   // the garage Soltomia on every machine
 #include "coop/creatures/kerfur_dress_sync.h"   // an Omega's outfit and its pat
+#include "coop/creatures/creature_show_copy.h"  // the states held for unbound mirrors
+#include "coop/creatures/creature_show_host.h"  // the hooks and the marks of the shows
+#include "coop/creatures/follower_host.h"  // the following Ariral's shove mark
+#include "coop/creatures/creature_carry.h"  // what a host's creature carries
+#include "coop/creatures/creature_shove.h"  // the props a creature's shove moved
+#include "coop/creatures/let_go_request.h"  // the guests asked to let go
+#include "coop/creatures/gun_thief_host.h"  // the gun-stealing Ariral's states
 #include "coop/world/sound_relay.h"   // a player's own sounds at a place
 #include "coop/interactables/generator_sync.h"   // a portable generator's fuel and on/off, the host's
 #include "coop/interactables/atv_spawn_ask.h"  // a client's spawn-menu ATV: the asks end with the session
@@ -125,13 +144,15 @@
 #include "coop/session/rig_verdict.h"  // Rearm: after DisconnectAll the connection says its own verdicts
 #include "coop/props/pile_look.h"
 #include "coop/player/puppet_carry_drive.h"
+#include "coop/props/copy_lock.h"  // the held copies, let go at session end
 #include "coop/props/prop_park.h"  // the parks' held Characters, given back at session end
 #include "coop/props/rider_hold.h"  // the holds on welded Characters' movement, released last
 #include "coop/props/trash_native_hold.h"  // the load catch on the join's save spawns
 #include "coop/items/broom_stroke.h"
 #include "coop/interactables/verb_lanes.h"  // the interactable lanes on a device's own verbs, at the script gate
 #include "coop/creatures/kerfus_lanes.h"  // the plain kerfur: its brain on the host, its state and drive, its verbs
-#include "coop/creatures/served_player.h"  // a robot the host runs for a client reads that client as its player
+#include "coop/creatures/served_player.h"  // an actor the host runs for a client reads that client as its player
+#include "coop/world/storm_target.h"       // one lightning roll, one player
 #include "coop/items/broom_push.h"
 #include "coop/save/save_notice.h"
 #include "coop/player/item_activate.h"
@@ -145,7 +166,7 @@
 #include "coop/creatures/npc_ride.h"  // the ATV rides it holds end with the session
 #include "coop/creatures/npc_sync.h"
 #include "coop/world/world_actor_sync.h"  // non-Character event-actor transform mirror (sibling of npc_sync)
-#include "coop/creatures/piramid_sync.h"  // piramid event choreography lane (mirror brain suppression + PyramidGather)
+#include "coop/creatures/piramid_sync.h"  // piramid event choreography lane (mirror brain refused at the gate + PyramidGather)
 #include "coop/creatures/geom_octa_sync.h"  // the Geom Octa's lane: its host decisions and each peer's look, observed
 #include "coop/props/prop_lifecycle.h"
 #include "coop/props/pile_spawn_bind.h"       // OnDisconnect: a client's own parked clumps go back to the game
@@ -155,10 +176,13 @@
 #include "coop/world/alarm_sync.h"  // base radar alarm shared-world toggle
 #include "coop/interactables/serverbox_sync.h"  // host-authoritative signal-server sim state
 #include "coop/interactables/server_upgrade_sync.h"  // the servers' physical upgrades
+#include "coop/interactables/world_repair.h"  // the whole-world repair buttons are the host's
 #include "coop/interactables/door_dent_sync.h"
 #include "coop/creatures/roach_sync.h"  // host-authoritative roach-infestation mirror
 #include "coop/creatures/owner_entity_sync.h"
 #include "coop/creatures/npc_mirror_brain.h"  // a parked family's mirror runs none of its Blueprint graph
+#include "coop/creatures/wisp_field.h"  // the blue wisp's field takes a machine's own player alone
+#include "coop/creatures/wisp_touch.h"  // a coloured wisp's touch of a guest
 #include "coop/creatures/walker_lanes.h"  // the walking mannequin: its brain refused on a client, its claim, state and gaze
 #include "coop/items/hook_sync.h"  // the hook lane: owner-phase stream, mirrors, the tick park
 #include "coop/world/event_active_sync.h"  // the native activeEvents registry probe
@@ -180,16 +204,17 @@
 #include "coop/items/wall_preview_sync.h"       // a wall builder's aiming preview on every peer
 #include "coop/creatures/kerfur_color_sync.h"   // a custom-colour kerfur's colour
 #include "coop/creatures/kerfur_hold_sync.h"
-#include "coop/creatures/erie_sync.h"
-#include "coop/creatures/zombie_sync.h"
+#include "coop/creatures/erie_carry_sync.h"
 #include "coop/world/halloween_sync.h"
 #include "coop/world/prank_sync.h"
 #include "coop/world/easter_sync.h"
 #include "coop/creatures/hunt_target.h"
+#include "coop/creatures/erie_hunt_sync.h"
+#include "coop/creatures/murderfur_sync.h"
+#include "coop/world/world_relay_sync.h"
+#include "coop/world/shared_scare_sync.h"
 #include "coop/creatures/kerfur_camera.h"   // a client's Omega camera on its laptop list
 #include "coop/world/arir_rep_sync.h"   // the Arirals' reputation is the host's
-#include "coop/creatures/arir_feed.h"      // the hunting Ariral's grab at a client's hand is the host's
-#include "coop/creatures/npc_montage_relay.h"  // a creature's montage starts on every copy
 #include "coop/world/arir_ship_sync.h"   // the Ariral ship in the sky
 #include "coop/world/arir_tower_ship_sync.h"   // the tower's Ariral ship is the host's
 #include "coop/world/event_box_authority.h"   // a shared event box fires on the host alone
@@ -198,6 +223,11 @@
 #include "coop/world/flyover_sync.h"    // the sixth week's flyovers on every machine
 #include "coop/world/hole_sync.h"       // the Hole Repair opens on every machine
 #include "coop/creatures/firetank_sync.h"  // the Firetank's flame on every machine
+#include "coop/creatures/wisp_zap_sync.h"  // the Thunder Wisp's zap on every machine
+#include "coop/world/alien_dropper_sync.h"  // the alien dropper's hints, power and heal on every machine
+#include "coop/world/flesh_rain_sync.h"     // the host's flesh rain on every player
+#include "coop/world/madness_sync.h"        // the host's madness combat, every player in it
+#include "coop/world/boar_war_sync.h"      // the boar war's rumble on every machine
 #include "coop/creatures/gray_sync.h"      // the Grays' touch and ATV lockout on every machine
 #include "coop/world/sirenpost_sync.h"     // the siren post in one place for every player
 #include "coop/world/wanderer_sync.h"     // the ghost log, booth, sheet ghost and William in one place
@@ -207,10 +237,14 @@
 #include "coop/world/sleep_events.h"  // the eventer's sleep events
 #include "coop/creatures/furfur_haunt.h"  // the player each Furfur haunts
 #include "coop/creatures/furfur_sight.h"  // the Furfur's sightings
+#include "coop/props/snowball_scale.h"     // a rolling snowball's size
+#include "coop/props/child_prop_break.h"   // the broken child props
 #include "coop/props/velocity_stick.h"     // a thrown blade's stick
 #include "coop/world/skullzone_sync.h"     // the skull ritual
-#include "coop/world/argy_spawner.h"       // the argy ritual's spawner
 #include "coop/world/church_state_sync.h"  // the angry church's state
+#include "coop/world/world_speed_sync.h"  // a time clock's world speed
+#include "coop/world/evil_ending_sync.h"  // the Evil's ending
+#include "coop/player/run_end_deliver.h"  // a delivered run-ending
 #include "coop/creatures/nest_feed.h"       // a feed of Wolfgang's egg pile
 #include "coop/creatures/wolfgang_sync.h" // Wolfgang is the host's
 #include "coop/creatures/birch_sync.h"    // the Killer Birch is the host's
@@ -218,7 +252,6 @@
 #include "coop/props/shrimp_eater_authority.h"   // the Arirals eat a shrimp no player is near or watching
 #include "coop/world/cave_rock_sync.h"   // the Antibreather cave's entrance
 #include "coop/player/chair_seat.h"      // a player sitting on a chair
-#include "coop/interactables/atv_passenger.h"
 #include "coop/interactables/camera_watch_sync.h"
 #include "coop/interactables/camera_aim_sync.h"
 #include "coop/interactables/camera_screen_sync.h"
@@ -242,7 +275,6 @@
 #include "coop/props/wire_sync.h"  // a wire, its circuit and its parts, the host's
 #include "coop/props/joint_sync.h"  // a weld, a strut and a glue point, the host's
 #include "coop/props/photo_sync.h"  // a printed photo's picture is the host's save's on every peer
-#include "coop/props/tape_sync.h"   // a tape's repair is the host's
 
 namespace coop::subsystems {
 
@@ -253,6 +285,7 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     if (edge == DisconnectEdge::LastPeerLeft) coop::element::death_seam::Drain();
     // First: the teardown's reveals (mirror_defer::Reset, below) then find no row to apply.
     coop::npc_ride::OnDisconnect();
+    coop::wisp_touch::OnDisconnect();  // the pending touches and the scene here, before any mirror goes
     // The trash mirrors first, before ForceRelease, which can consume a carried one without
     // releasing its GC pin -- and a rooted pending-kill actor anchors its world's whole Outer
     // chain. Retiring them here un-roots, destroys and evicts each drive, so ForceRelease sees no
@@ -271,7 +304,7 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     coop::join_beacon::OnDisconnect();
     coop::npc_sync::OnDisconnect();
     coop::world_actor_sync::OnDisconnect(edge);  // drain WorldActor mirrors (K2 client ones) + clear host reverse-map; on LastPeerLeft the host keeps both
-    coop::piramid_sync::OnDisconnect();  // drop pending gather + gather-edge map + restored-tick set (hooks stay latched)
+    coop::piramid_sync::OnDisconnect();  // the held gather's eid and the gather counts (the watches stay for the process)
     coop::geom_octa_sync::OnDisconnect();  // the host's verdict counts and the counters (the watches stay latched)
     coop::npc_adoption::OnSessionEnd();  // drop pending deferred adoptions + reset latches
     coop::building_adopt::Reset();  // the pieces still being looked up
@@ -282,7 +315,7 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     coop::rig_verdict::Rearm();  // a drill that restarts after this says its own verdict, after the probes said theirs
     coop::prop_drop_intent::Reset();  // clear the client park set + pending places
     coop::prop_spawn_authoring::Reset();  // drop the menu bracket + the resolved spawn verbs
-    coop::host_spawn_watcher::OnDisconnect();  // drop the ambient-prop death-watch list
+    coop::host_spawn_watcher::OnDisconnect();  // drop the queued births and the session pointer
     coop::kerfur_convert::OnDisconnect();  // clear the open conversion verbs
     coop::kerfur_form_assembler::OnDisconnect();  // dump the containment SUMMARY (always)
     // The session's hold on the script gate ends with the session's state here -- the one release path,
@@ -291,6 +324,8 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     // a fire it runs) go on seeing, and the key index it feeds stays seeded; a release there left a gap of
     // a tick in which an event the host made went unseen.
     if (edge == DisconnectEdge::SessionEnd) ReleaseSessionGateHold();
+    if (edge == DisconnectEdge::SessionEnd) coop::cheats::cheat_told::DropOpenRuns();  // else the leaver's run is told
+    if (edge == DisconnectEdge::SessionEnd) coop::cheats::ForgetGuestShared();  // they stay; only the count starts over
     coop::kerfur_entity::OnDisconnect();  // clear the KerfurId table + free its reserved host ids
     coop::kerfur_command::OnDisconnect();  // drop pending menu commands
     coop::kerfur_command_seat::OnDisconnect();  // drop the cached session (the watch stays registered)
@@ -298,6 +333,7 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     coop::requester_feedback::OnDisconnect();  // say the routed counts, close the scope
     coop::subsystems::props::OnDisconnect();  // the props lanes' state, tallies and latches (from the remover queues to the driven props)
     coop::cheats::OnDisconnect();  // forget the last cheat's status
+    coop::cheats::sandbox_gate::OnDisconnect();  // a client's menu watches are retired
     coop::hit_intent::OnDisconnect();  // forget the once-per-session log latches
     coop::cremator_hit::OnDisconnect();  // say the cremator hits sent and applied, forget the once-per-session latches
     coop::vent_crawler_sync::OnDisconnect();
@@ -324,33 +360,47 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     coop::sky_sync::OnDisconnect();
     coop::subsystems::power::OnDisconnect();
     coop::atv_part_intent::OnDisconnect();  // the session's part counters, the senders' budgets
-    coop::atv_sync::OnDisconnect();
-    coop::atv_riders::OnDisconnect();  // after the lane's end, so the seat table's exits reached the riders' subscribers
+    coop::atv_sync::OnDisconnect(edge);  // on LastPeerLeft the host keeps its index and seat rows
+    coop::atv_riders::OnDisconnect(edge);  // after the lane's end, so the seat table's exits reached the riders' subscribers
+    coop::atv_passenger_judge::OnDisconnect();  // the riders seen dead or fallen
+    coop::atv_passenger::OnDisconnect(edge);  // a session end stands a seated rider up; on LastPeerLeft the host keeps its seat
     coop::drone_sync::OnDisconnect();
     coop::order_sync::OnDisconnect();
-    coop::coingun_sync::OnDisconnect();  // dump the lane summary + drop the sold-set, the barrier queue and the cached gun
+    coop::coingun_sync::OnDisconnect();  // dump the lane summary + drop the sold-set, the awaited asks and the cached gun
     coop::firefly_sync::OnDisconnect();
     coop::subsystems::world_events::OnDisconnect(edge);  // the event cues, the ambient creatures and fixtures, the scheduled and active events, the creature relay
+    coop::owner_entity_sync::OnDisconnect(edge);  // destroy ALL owner-entity mirrors (our spawned actors must not linger into SP), ahead of the marks they end under
     coop::npc_mirror_brain::OnDisconnect();  // what the graph watches refused, and every mark
+    coop::creature_show_copy::OnDisconnect();  // the states held for unbound mirrors, the host's words about them
+    coop::creature_show_host::OnDisconnect();  // the last guest left or the session ended: hooks and marks off
+    coop::wisp_field::OnDisconnect();  // the gravity a blue wisp's copy still holds goes back
+    coop::follower_host::OnDisconnect();  // the shove run's mark
+    coop::let_go_request::OnDisconnect();  // the open requests end, the holds let pass are forgotten
+    coop::gun_thief_host::OnDisconnect(edge);  // after the line above, so an ended request finds its thief's state
+    coop::creature_shove::OnDisconnect();  // the noted props
+    coop::creature_carry::OnDisconnect(edge);  // the carried records go with the session alone
     coop::walker_lanes::OnDisconnect();  // the walker lanes' records, queue and hooks
     coop::alarm_sync::OnDisconnect();  // drop the cached trigger + poll baseline
     coop::serverbox_sync::OnDisconnect();  // the poll baseline and the session
     coop::server_upgrade_sync::OnDisconnect();  // verb snapshots + parked canonical + deny records
+    coop::world_repair::OnDisconnect();  // the refusals counted and the session
     coop::floppy_slot_sync::OnDisconnect();  // drop the slot shadows, the retry set and the per-sender rate windows
     coop::floppy_slot_entry::OnDisconnect();  // counters, then the transit marks and the interceptors: the line above drops the UFunctions they name
     coop::mirror_slot_entry::OnDisconnect();
-    coop::orb_authority::OnDisconnect();  // the encounters the host was judging
+    coop::orb_authority::OnDisconnect(edge);  // the encounters the host was judging; on LastPeerLeft it keeps them
     coop::ufo_sync::OnDisconnect();  // the paths sent and pending
-    coop::puppet_identity::OnDisconnect();  // the resolved classes and stubs, the grunt and wisp_p windows
+    coop::puppet_identity::OnDisconnect();  // the resolved classes and stubs, the grunt window
     coop::chip_scrap_sync::OnDisconnect();
+    coop::erie_sync::OnDisconnect();
     coop::roach_sync::OnDisconnect();  // drop snapshot assembly + tracked set + baselines
-    coop::owner_entity_sync::OnDisconnect();  // destroy ALL owner-entity mirrors (our spawned actors must not linger into SP)
     coop::hook_sync::OnDisconnect();  // same, for every hook mirror, anchored included
-    coop::skin_preview::OnDisconnect();  // despawn the F1-skins mannequin
+    coop::skin_preview::OnDisconnect();  // despawn the skin-picture mannequin
     coop::inventory_pickup_sync::OnDisconnect();
     coop::chat_sync::OnDisconnect();
+    coop::ping::OnDisconnect();  // every mark ends with the session, or with the last client
     coop::command_sync::OnDisconnect();  // every command rate bucket and notice clock
     coop::moderation::cremate::OnDisconnect();  // every trip to the crematorium, with no line
+    coop::moderation::bring_limit::OnDisconnect();  // who was brought when
     coop::stat_orders::OnDisconnect();  // every order and query still waiting is answered Left, the kept session stays
     coop::turbine_sync::OnDisconnect();
     coop::woodchipper_sync::OnDisconnect();
@@ -359,26 +409,28 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     coop::generator_sync::OnDisconnect();
     coop::atv_spawn_ask::OnDisconnect();  // the asks' pace and tally
     coop::soltomia_sync::OnDisconnect();
-    coop::printer_sync::OnDisconnect();
+    coop::printer_sync::OnDisconnect(edge);  // on LastPeerLeft the host keeps its printed objects and its jobs
     coop::upgrade_sync::OnDisconnect();  // and its own upgrade panel buys locally again
-    coop::device_occupancy::OnDisconnect();
+    coop::device_occupancy::OnDisconnect(edge);
     coop::notebook_sync::OnDisconnect();  // and its last-published text
     coop::console_state_sync::OnDisconnect();
     coop::signal_catch_sync::OnDisconnect();
-    coop::laptop_sync::OnDisconnect();
+    coop::laptop_power::OnDisconnect(edge);  // the last level said and held; the chain tracker stays
+    coop::laptop_power_intent::OnDisconnect(edge);
+    coop::laptop_parts_reset::OnDisconnect(edge);
     coop::laptop_tab::OnDisconnect();
     coop::portable_pc_lid::OnDisconnect();
     coop::laptop_buffer_sync::OnDisconnect();  // quad shadow + assembler
     coop::floppybox_sync::OnDisconnect();  // box shadows + taken-ring + canonical retries
     coop::dev::dev_lanes::RearmSelftests();  // [dev] the selftests re-arm for the next session
-    coop::subsystems::desk::OnDisconnect();  // the desk, the drives and the dishes: each lane's counters, shadows and sessions
+    coop::subsystems::desk::OnDisconnect(edge);  // the desk, the drives and the dishes: each lane's counters, shadows and sessions
     coop::oven_progress_sync::OnDisconnect();  // the known ovens + parked masks
     coop::sleep_sync::OnDisconnect();
     coop::nightmare_roll::OnDisconnect();
-    coop::level_visit::OnDisconnect();
+    coop::level_visit::OnDisconnect(edge);
     coop::puppet_hide::OnDisconnect();  // every copy hidden for a dream or a visit is shown
     coop::sleep_rest::OnDisconnect(edge);  // the session ended: a rest goes back; a host's last client left: its sleep is declared again
-    coop::wisp_attack_sync::OnDisconnect();  // clear damage-cancel latch + handled-wisp edges + pending despawns
+    coop::wisp_attack_sync::OnDisconnect(edge);  // the picks and the victims taken; on LastPeerLeft the open grab windows stay
     coop::wisp_tear_mirror::OnDisconnect();  // clear any armed victim-death deadline
     coop::wisp_grab_hold::OnDisconnect();  // release a live self-grab (un-strand MOVE_None) and drop the holds
     coop::player_inventory_sync::OnDisconnect();  // client: clear the send-dedup and any pending apply; host: nothing
@@ -393,9 +445,11 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     coop::verb_lanes::OnDisconnect();  // and each verb lane's counters and summary line (a sender's queue goes with its slot)
     coop::kerfus_lanes::OnDisconnect();  // and the Kerfus lanes' records and waiting states
     coop::served_player::OnDisconnect();  // and every served robot's record: its seams disarm
+    coop::storm_target::OnDisconnect();
     coop::broom_push::OnDisconnect();  // forget pushes not yet handed on
     coop::puppet_carry_drive::OnDisconnect();  // drop all puppet-held clump drives
     coop::element::bind_wait::Clear("disconnect");  // the messages waiting for a bind go with the session
+    coop::copy_lock::OnDisconnect();
     coop::prop_park::OnDisconnect();  // after both receivers gave their props back: the holds a park still has
     coop::rider_hold::OnDisconnect();  // last: any movement still held ticks again
     coop::balance_sync::OnDisconnect();  // reset the balance broadcast dedup
@@ -405,9 +459,17 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     // against Elements, so it must outlive their drain) and the ephemeral zcoop_<pid> slot the join wrote, which the
     // boot sweep's one-hour cutoff would otherwise collect. On a host this clears its own per-slot streams only.
     coop::save_transfer::OnDisconnect();
-    coop::object_content::OnDisconnect();  // the picture lane's tables
+    coop::object_content::OnDisconnect(edge);  // the picture lane's tables
+    // The pictures held and the host's table go as at a new world. A host whose last client left keeps both: his world stands,
+    // and a drop would read and encode every picture in it again.
+    if (edge == DisconnectEdge::SessionEnd) coop::custom_picture::OnWorldChange();
+    // The printer's model files likewise: a host keeps what it made for the guest who comes next, and drops what was still
+    // on its way to the one who left.
+    if (edge == DisconnectEdge::SessionEnd) coop::printer_model::OnSessionEnd();
+    else coop::printer_model::OnLastPeerLeft();
     coop::content_policy::OnDisconnect();  // the host's key and this session's answers go; the gates are shut until the next connect
     coop::content_policy::offer::OnDisconnect();  // what the host offered, and the window about it
+    coop::content_policy::host_list::OnDisconnect();  // the joiners owed the end of the list
     coop::save_notice::OnDisconnect();  // drop the save count and the once-said latch
     coop::fridge_knock_sync::OnDisconnect();
     coop::skele_chair_sync::OnDisconnect();
@@ -420,7 +482,6 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     coop::wire_sync::OnDisconnect();
     coop::joint_sync::OnDisconnect();
     coop::photo_sync::OnDisconnect();  // the parts held, the prints due, the pictures sent
-    coop::tape_sync::OnDisconnect();  // the counts said
     coop::element::Registry::Get().ReportBandPeaksAtSessionEnd();  // the drains above freed their ids: say each id band's peak
     // Every pin on a world-scoped object is session-scoped, so after a full teardown the
     // world-scoped pin count must be zero. A non-zero answer names the module still anchoring the
@@ -434,12 +495,15 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
         if (dropped > 0) UE_LOGI("death_seam: %zu end(s) the teardown's own destroys recorded dropped", dropped);
     }
     coop::kerfur_reports_guard::OnDisconnect();
-    coop::erie_sync::OnDisconnect();
-    coop::zombie_sync::OnDisconnect();
+    coop::erie_carry_sync::OnDisconnect();
     coop::halloween_sync::OnDisconnect();
     coop::prank_sync::OnDisconnect();
     coop::easter_sync::OnDisconnect();
     coop::hunt_target::OnDisconnect();
+    coop::erie_hunt_sync::OnDisconnect();
+    coop::murderfur_sync::OnDisconnect();
+    coop::world_relay_sync::OnDisconnect();
+    coop::shared_scare_sync::OnDisconnect();
     coop::kerfur_hold_sync::OnDisconnect();
     coop::building_ask::OnDisconnect();
     coop::wall_preview_sync::OnDisconnect();  // the previews shown
@@ -449,11 +513,14 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     coop::cave_rock_sync::OnDisconnect();
     coop::shrimp_eater_authority::OnDisconnect();
     coop::arir_rep_sync::OnDisconnect();
-    coop::arir_feed::OnDisconnect();
-    coop::npc_montage_relay::OnDisconnect();
     coop::scout_target::OnDisconnect();
     coop::hole_sync::OnDisconnect();
     coop::firetank_sync::OnDisconnect();
+    coop::wisp_zap_sync::OnDisconnect();
+    coop::boar_war_sync::OnDisconnect();
+    coop::alien_dropper_sync::OnDisconnect();
+    coop::flesh_rain_sync::OnDisconnect();
+    coop::madness_sync::OnDisconnect();
     coop::gray_sync::OnDisconnect();
     coop::anomaly_ask::OnDisconnect();
     coop::hexpillar_sync::OnDisconnect();
@@ -461,15 +528,17 @@ DisconnectStats DisconnectAll(DisconnectEdge edge) {
     coop::sleep_events::OnDisconnect();
     coop::furfur_sight::OnDisconnect();
     coop::velocity_stick::OnDisconnect();
+    coop::snowball_scale::OnDisconnect();
     coop::skullzone_sync::OnDisconnect();
-    coop::argy_spawner::OnDisconnect();
     coop::church_state_sync::OnDisconnect();
+    coop::world_speed_sync::OnDisconnect();
+    coop::evil_ending_sync::OnDisconnect();
+    coop::run_end_deliver::OnDisconnect();
     coop::nest_feed::OnDisconnect();
     coop::furfur_haunt::OnDisconnect();
     coop::wolfgang_sync::OnDisconnect();
     coop::birch_sync::OnDisconnect();
     coop::chair_seat::OnDisconnect();
-    coop::atv_passenger::OnDisconnect();
     coop::battery_charger_sync::OnDisconnect();  // what it told of the chargers, and its counters
     coop::agrav_sync::OnDisconnect();  // the props told lifted
     coop::car_charger_sync::OnDisconnect();  // what it told of the car chargers and batteries

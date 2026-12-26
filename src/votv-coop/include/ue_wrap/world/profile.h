@@ -46,6 +46,12 @@ bool KeybindDisplayName(const wchar_t* name, std::wstring& out);
 bool ReadSettingsAutoGetup(bool& on);
 bool SetSettingsAutoGetup(bool on);
 
+// save_main.settings' hidePlayermodel, which the settings apply turns into the visibility of both body meshes of every
+// mainPlayer (mainPlayer.cpp:3990). A write is memory only, as autoGetup's is. False when there is no profile or a
+// member does not resolve (said once). Game thread.
+bool ReadSettingsHidePlayermodel(bool& on);
+bool SetSettingsHidePlayermodel(bool on);
+
 // save_main.settings' autoscreenshot, the setting the game's own save reads to store a screenshot as the slot's preview
 // (saveSlot_C::save stores `preview` only when it is on). A write is memory only, as autoGetup's is, EXCEPT that the game's own
 // save_main_C::save, which runs right after a world save in the same Blueprint flow (mainGamemode.cpp:1203-1210), writes the
@@ -54,6 +60,22 @@ bool SetSettingsAutoGetup(bool on);
 // member does not resolve (said once). Game thread.
 bool ReadSettingsAutoscreenshot(bool& on);
 bool SetSettingsAutoscreenshot(bool on);
+
+// save_main.settings' enablePopups, which lib_C::addHint reads first and returns at once on when it is off (lib.cpp:1629): a hint
+// raised while it is off shows nothing. A write is memory only, as autoGetup's is: a caller that turned it off gives it back. False
+// when there is no profile or a member does not resolve (said once). Game thread.
+bool ReadSettingsEnablePopups(bool& on);
+bool SetSettingsEnablePopups(bool on);
+
+// save_main.settings' mirrorMode, which the orange wisp's touch sets before it applies the settings (the screen is
+// mirrored). A write is memory only, as autoGetup's is: a caller that wants the player's own value kept gives it back.
+// False when there is no profile or a member does not resolve (said once). Game thread.
+bool ReadSettingsMirrorMode(bool& on);
+bool SetSettingsMirrorMode(bool on);
+
+// `player`'s `isMirror`, the mirrored controls the settings' mirrorMode turns on when the game applies them. False when
+// `player` is not live or declares no such member. Game thread.
+bool ReadPlayerIsMirror(void* player, bool& on);
 
 // save_main_C::progressAchievement(name, popup = true, autosave), which lib_C's own entry forwards to:
 // the achievement progresses on this machine's profile, with its popup. False when it does not resolve.

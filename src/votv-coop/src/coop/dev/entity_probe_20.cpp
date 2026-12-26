@@ -5,6 +5,7 @@
 
 #include "ue_wrap/desk/console_desk.h"
 #include "ue_wrap/desk/phys_mods.h"
+#include "ue_wrap/desk/sat_console.h"
 #include "coop/dev/director/director.h"
 #include "coop/dev/set_clock.h"
 #include "harness/screenshot.h"
@@ -23,9 +24,10 @@ namespace coop::dev::entity_probe::detail {
 // VOTVCOOP_ENTITY_PROBE=skerf: the skerfuro (Ghezra/Multivoid issue 76). HOST 40 s: an Omega spawned. Every peer, 50 s: the
 // Kerfus possessor's own skerfuro, which a client refuses. HOST 52 s: its view turned away, so the Omega it picked goes
 // unseen and the event runs. Every peer, each 3 s from 45 s (`[SKERF]`): the live Omegas' places and each possessor's pick.
+// VOTVCOOP_SKERF_DIG=1: every peer, 56 s, its possessor's manualSpawnMurderfur, which a client refuses; the report adds
+// the murderfur digs standing here.
 bool SkerfMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "skerf";
-    return v;
+    return ArmIs("skerf");
 }
 
 void SkerfStep(bool host, uint64_t t) {
@@ -48,6 +50,18 @@ void SkerfStep(bool host, uint64_t t) {
             if (f.valid() && ue_wrap::Call(p, f)) ++ran;
         }
         UE_LOGI("[SKERF] %s: skerfuro called on %d of %d possessor(s)", host ? "host" : "client", ran, n);
+    }
+    static const bool s_dig = coop::config::ReadEnv("VOTVCOOP_SKERF_DIG") == "1";
+    static bool s_dug = false;
+    if (s_dig && !s_dug && t >= 56000u) {
+        s_dug = true;
+        int ran = 0;
+        for (void* p : R::FindObjectsByClass(L"kerfusPossessor_C")) {
+            if (!p || !R::IsLive(p) || R::NameStartsWith(R::NameOf(p), L"Default__")) continue;
+            ue_wrap::ParamFrame f(R::FindDispatchFunctionCached(R::ClassOf(p), L"manualSpawnMurderfur"));
+            if (f.valid() && ue_wrap::Call(p, f)) ++ran;
+        }
+        UE_LOGI("[SKERF] %s: manualSpawnMurderfur called on %d possessor(s)", host ? "host" : "client", ran);
     }
     if (host && s_step == 1 && t >= 52000u) {
         s_step = 2;
@@ -77,9 +91,12 @@ void SkerfStep(bool host, uint64_t t) {
         std::snprintf(b, sizeof(b), " %p", pick ? *pick : nullptr);
         picks += b;
     }
-    UE_LOGI("[SKERF] %s t=%llu: Omegas%s; possessor picks%s", host ? "host" : "client", static_cast<unsigned long long>(t / 1000u),
-            out.c_str(), picks.c_str());
-    if (host && t >= 117000u) UE_LOGI("[ENTITY] done");
+    int digs = 0;
+    for (void* o : R::FindObjectsByClass(L"murderKerfuroDig_C"))
+        digs += o && R::IsLive(o) && !R::NameStartsWith(R::NameOf(o), L"Default__");
+    UE_LOGI("[SKERF] %s t=%llu: Omegas%s; possessor picks%s; murderfur digs %d", host ? "host" : "client",
+            static_cast<unsigned long long>(t / 1000u), out.c_str(), picks.c_str(), digs);
+    if (host && t >= 117000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=radarmod: the radar's module slots (Ghezra/Multivoid issue 74). HOST 50 s: a colour module spawned and
@@ -87,8 +104,7 @@ void SkerfStep(bool host, uint64_t t) {
 // which a client refuses. HOST 60 s: slot 1 sent before the radar. Slot 1, 66 s: its pull of the host's module (lookAtSlot and lookAtModule set, its action 4). Every
 // peer, each 3 s from 45 s (`[RADARMOD]`): the radar's four slots.
 bool RadarModMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "radarmod";
-    return v;
+    return ArmIs("radarmod");
 }
 
 namespace {
@@ -177,15 +193,14 @@ void RadarModStep(coop::net::Session& session, bool host, uint64_t t) {
     }
     UE_LOGI("[RADARMOD] %s t=%llu: radar %p slots %s", host ? "host" : (slot1 ? "client" : "client2"),
             static_cast<unsigned long long>(t / 1000u), radar, RadarSlots(radar).c_str());
-    if (host && t >= 97000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 97000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=srvalert: the desk's Server Alert module sounds for every player (Ghezra/Multivoid issue 73). HOST
 // 50 s: the module (byte 1) plugged into a free desk slot through the desk's own plugInModule, and the console turned on. HOST
 // 60 s: the first whole server broken. The clients say whether their console's server alarm sounded (serverbox_sync's line).
 bool SrvAlertMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "srvalert";
-    return v;
+    return ArmIs("srvalert");
 }
 
 void SrvAlertStep(bool host, uint64_t t) {
@@ -195,13 +210,22 @@ void SrvAlertStep(bool host, uint64_t t) {
     static uint64_t s_report = 0;
     if (t >= 55000u && t <= 80000u && t >= s_report) {
         s_report = t + 3000u;
-        std::vector<void*> boxes;
-        ue_wrap::serverbox::ReadServers(boxes);
+        std::vector<ue_wrap::serverbox::FarmBox> boxes;
+        ue_wrap::serverbox::ReadFarm(boxes);
         int broken = 0;
-        for (void* b : boxes)
-            if (b && ue_wrap::serverbox::ReadIsBroken(b)) ++broken;
+        for (const auto& b : boxes)
+            if (ue_wrap::serverbox::ReadIsBroken(b.box)) ++broken;
         UE_LOGI("[SRVALERT] %s t=%llu: broken %d of %zu", host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), broken,
                 boxes.size());
+        // The alert's console line, on this machine's own terminal (what its player reads), and the console it shows.
+        std::wstring log, used;
+        void* const term = ue_wrap::sat_console::LocalTerminal();
+        const bool read = term && ue_wrap::sat_console::ReadLog(term, log);
+        void* const usedPanel = term ? ue_wrap::sat_console::ReadUsed(term) : nullptr;
+        if (usedPanel) used = ue_wrap::sat_console::PanelName(usedPanel);
+        UE_LOGI("[SRVALERT] %s t=%llu: terminal %s, its log has the alert line %d, shows console '%ls'", host ? "host" : "client",
+                static_cast<unsigned long long>(t / 1000u), term ? (read ? "read" : "unread") : "none",
+                log.find(L"requires mai") != std::wstring::npos ? 1 : 0, used.empty() ? L"(none)" : used.c_str());
     }
     void* const desk = ue_wrap::console_desk::EnsureResolved() ? ue_wrap::console_desk::Instance() : nullptr;
     static bool s_on = false;
@@ -241,12 +265,13 @@ void SrvAlertStep(bool host, uint64_t t) {
                 plugged ? 1 : 0, after[0], after[1], after[2], after[3]);
     } else if (s_step == 1 && t >= 60000u) {
         s_step = 2;
-        std::vector<void*> boxes;
-        ue_wrap::serverbox::ReadServers(boxes);
+        std::vector<ue_wrap::serverbox::FarmBox> boxes;
+        ue_wrap::serverbox::ReadFarm(boxes);
         bool broke = false;
         // The server breaker's own path, break_type(its type), which calls the console's Server Alert (breakServer does not).
-        for (void* b : boxes) {
-            if (broke || !b || ue_wrap::serverbox::ReadIsBroken(b)) continue;
+        for (const auto& fb : boxes) {
+            void* const b = fb.box;
+            if (broke || ue_wrap::serverbox::ReadIsBroken(b)) continue;
             const int32_t to = R::FindPropertyOffset(R::ClassOf(b), L"type");
             ue_wrap::ParamFrame f(to >= 0 ? R::FindDispatchFunctionCached(R::ClassOf(b), L"break_type") : nullptr);
             if (f.valid() && f.Set<int32_t>(L"type", *reinterpret_cast<int32_t*>(static_cast<char*>(b) + to)) && ue_wrap::Call(b, f))
@@ -256,21 +281,20 @@ void SrvAlertStep(bool host, uint64_t t) {
     }
     if (t >= 80000u && s_step == 2) {
         s_step = 3;
-        UE_LOGI("[ENTITY] done");
+        ArmDone();
     }
 }
 
 
 // VOTVCOOP_ENTITY_PROBE=feedstay: a client feeds the hunting Ariral (npc_arirFollower_C). In single player a held food is
-// taken (its forceDrop, then its pickup) and nothing slaps; the punch branch, which a puppet's empty hand drew, slaps and
+// taken (its forceDrop, then its pickup; coop/creatures/follower_host) and nothing slaps; the punch branch, which a puppet's empty hand drew, slaps and
 // runs the follower off. Slot 1, 30 s: a shrimp pack in hand. HOST 35 s: the arirFollower event, its followers held on the
 // act drill's pad, 29 m from the host. HOST, once its hand lane says slot 1 holds a food: slot 1 sent 2 m off the follower
 // (inside the host's 3 m lend), 1.5 s later beside it; the follower let go 1 s after. HOST 1 and 3 s after (`[FEEDSTAY]`):
 // the follower's distance to slot 1's puppet and to the host and its `slapped`; at 3 s the verdict: it took the food
-// without a slap and stands within 3 m of slot 1. Red: arir_take_off.
+// without a slap and stands within 3 m of slot 1. Red: follower_red "request".
 bool FeedStayMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "feedstay";
-    return v;
+    return ArmIs("feedstay");
 }
 
 void FeedStayStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -357,7 +381,7 @@ void FeedStayStep(coop::net::Session& session, bool host, uint64_t t) {
         UE_LOGI("[FEEDSTAY] verdict %s -- the follower %s slot 1's feed (slapped %d, %.0f cm from it, %.0f cm from the host)",
                 stays ? "PASS" : "FAIL", stays ? "took, and stays beside it after" : "slapped or walked off at", slapped, toSlot,
                 toHost);
-        UE_LOGI("[ENTITY] done");
+        ArmDone();
     }
 }
 
@@ -369,8 +393,7 @@ void FeedStayStep(coop::net::Session& session, bool host, uint64_t t) {
 // to 140 s (`[DEADTARGET]`): SlotAlive of the host, slot 1 and slot 2; at 140 s the verdict: the host and slot 1 each read
 // dead after its kill, and slot 2 never. Red: slot_life_off.
 bool DeadTargetMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "deadtarget";
-    return v;
+    return ArmIs("deadtarget");
 }
 
 bool KillSelf(void* me) {
@@ -407,7 +430,7 @@ void DeadTargetStep(coop::net::Session& /*session*/, bool host, uint64_t t) {
         const bool pass = s_slot1Dead && s_hostDead && !s_slot2Died;
         UE_LOGI("[DEADTARGET] verdict %s -- slot 1's death read %d, the host's %d, slot 2 read dead %d", pass ? "PASS" : "FAIL",
                 s_slot1Dead ? 1 : 0, s_hostDead ? 1 : 0, s_slot2Died ? 1 : 0);
-        UE_LOGI("[ENTITY] done");
+        ArmDone();
     }
 }
 
@@ -436,8 +459,7 @@ int GameOverOnScreen(int& sequences) {
 }
 
 bool BadSunDeathMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "badsundeath";
-    return v;
+    return ArmIs("badsundeath");
 }
 
 void BadSunDeathStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -551,7 +573,7 @@ void BadSunDeathStep(coop::net::Session& session, bool host, uint64_t t) {
                 s_sawGameover ? "ran" : "never ran", arrived ? "arrived" : "did not arrive", scr.blackOnScreen, overOn, sequences,
                 scr.viewTarget.c_str(), paused ? 1 : 0);
         UE_LOGI("[BADSUNDEATH] slot 1: at the verdict (screenshot=%d)", harness::screenshot::Capture(L"badsun-verdict") ? 1 : 0);
-        UE_LOGI("[ENTITY] done");
+        ArmDone();
         s_done = true;
         return;
     }

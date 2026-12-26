@@ -419,6 +419,24 @@ bool ReadPuppetHeadLookProbe(void* puppetActor, PuppetHeadLookProbe& out) {
     return out.haveClamp || out.haveHead;
 }
 
+bool HeadLookOffDeg(void* puppetActor, const FVector& worldTarget, float& outDeg) {
+    void* const comp = GetSkeletalMeshComponent(puppetActor);
+    if (!comp || !R::IsLive(comp) || !IsKerfurAnimBP(LiveAnimInstance(comp))) return false;
+    FVector at{};
+    FRotator r{};
+    if (!E::GetBoneWorldLocationByName(comp, L"head", at) || !E::GetBoneWorldRotationByName(comp, L"head", r)) return false;
+    constexpr float kRad = 0.01745329252f;
+    const float sp = std::sin(r.Pitch * kRad), cp = std::cos(r.Pitch * kRad), sy = std::sin(r.Yaw * kRad),
+                cy = std::cos(r.Yaw * kRad), sr = std::sin(r.Roll * kRad), cr = std::cos(r.Roll * kRad);
+    const FVector up{-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp};
+    const FVector to{worldTarget.X - at.X, worldTarget.Y - at.Y, worldTarget.Z - at.Z};
+    const float len = std::sqrt(to.X * to.X + to.Y * to.Y + to.Z * to.Z);
+    if (!(len > 0.f)) return false;
+    const float dot = (up.X * to.X + up.Y * to.Y + up.Z * to.Z) / len;
+    outDeg = std::acos(dot > 1.f ? 1.f : dot < -1.f ? -1.f : dot) / kRad;
+    return true;
+}
+
 bool ReadKerfurLookAt(void* npcActor, FVector& outWorldTarget) {
     return ReadLookAtOnAnim(NpcBodyAnimInstance(npcActor), outWorldTarget);
 }
@@ -508,6 +526,14 @@ bool ReadCharacterIsCrouched(void* actor) {
     static uint8_t sMask = 0;
     if (sOff == -2 && !R::FindBoolProperty(R::ClassOf(actor), L"bIsCrouched", sOff, sMask)) sOff = -1;
     return sOff >= 0 && (static_cast<const uint8_t*>(actor)[sOff] & sMask) != 0;
+}
+
+float ReadCharacterCrouchedHalfHeight(void* actor) {
+    void* cmc = LiveCmc(actor);
+    if (!cmc) return 0.f;
+    static int32_t sOff = -2;
+    if (sOff == -2) sOff = R::FindPropertyOffset(R::ClassOf(cmc), L"CrouchedHalfHeight");
+    return sOff >= 0 ? ReadAt<float>(cmc, sOff) : 0.f;
 }
 
 bool ReadCharacterIsWalking(void* actor, bool& walking) {

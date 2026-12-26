@@ -15,7 +15,7 @@
 #include "coop/session/net_pump.h"
 #include "coop/world/ambient_births.h"
 #include "coop/world/spawn_authority.h"
-#include "coop/world/sus_hole_intent.h"
+#include "coop/world/spawner_roll_intent.h"
 
 #include "ue_wrap/actors/ambient_creature.h"
 #include "ue_wrap/core/log.h"
@@ -217,7 +217,7 @@ void DrainHost() {
         if (e.cls == AB::Class::Ship && RedWeek2NoShips()) continue;
         const uint8_t family = e.cls == AB::Class::Hole ? fam::kHole : e.cls == AB::Class::Ship ? fam::kShip : fam::kBranch;
         if (e.kind == AB::Kind::Death) {
-            if (family == fam::kHole) coop::sus_hole_intent::OnHoleEnded(e.obj, e.index);  // a client's hole stops counting for it
+            if (family == fam::kHole) coop::spawner_roll_intent::OnHoleEnded(e.obj, e.index);  // it stops counting
             const auto it = g_known.find(e.obj);
             if (it == g_known.end() || it->second.index != e.index) continue;
             Retire(it->second);
@@ -594,27 +594,19 @@ void ClientTick() {
 }
 
 void ResolveWatches() {
-    static bool sTaken = false;
-    static bool sSettled = false;
-    if (!sTaken) {
-        sTaken = SG::WatchName(kRowGetBeeBeehiveBranch, kTag, nullptr, &OnGetBeePost) &&
-                 SG::WatchName(kRowLoadDataBeehiveBranch, kTag, nullptr, &OnLoadDataPost) &&
-                 SG::WatchName(kRowTouchedBeehiveBranch, kTag, nullptr, &OnTouchedPost) &&
-                 SG::WatchName(kRowReceiveDestroyedBeehiveBranch, kTag, &OnDestroyedPre, nullptr);
-        static bool sSaid = false;
-        if (!sTaken && !sSaid) UE_LOGE("ambient_fixture_sync: a watch on the beehive branch was refused -- retried each tick");
-        sSaid = !sTaken;
-        return;
-    }
-    if (sSettled) return;
-    SG::ResolvePendingNames();
-    sSettled = SG::NameWatchSettled(kRowGetBeeBeehiveBranch, kTag) && SG::NameWatchSettled(kRowLoadDataBeehiveBranch, kTag) &&
-               SG::NameWatchSettled(kRowTouchedBeehiveBranch, kTag) &&
-               SG::NameWatchSettled(kRowReceiveDestroyedBeehiveBranch, kTag);
-    if (sSettled && !(SG::NameWatchLive(kRowGetBeeBeehiveBranch, kTag) && SG::NameWatchLive(kRowLoadDataBeehiveBranch, kTag) &&
-                      SG::NameWatchLive(kRowTouchedBeehiveBranch, kTag) &&
-                      SG::NameWatchLive(kRowReceiveDestroyedBeehiveBranch, kTag)))
-        UE_LOGE("ambient_fixture_sync: a watch on the beehive branch is dead -- branches and their nests may not agree");
+    static bool sTried = false;
+    if (sTried) return;
+    sTried = true;
+    // A refusal is final for this game build: one attempt, the outcome said once.
+    const bool bee = SG::WatchName(kRowGetBeeBeehiveBranch, kTag, nullptr, &OnGetBeePost);
+    const bool load = SG::WatchName(kRowLoadDataBeehiveBranch, kTag, nullptr, &OnLoadDataPost);
+    const bool touched = SG::WatchName(kRowTouchedBeehiveBranch, kTag, nullptr, &OnTouchedPost);
+    const bool destroyed = SG::WatchName(kRowReceiveDestroyedBeehiveBranch, kTag, &OnDestroyedPre, nullptr);
+    if (bee && load && touched && destroyed)
+        UE_LOGI("ambient_fixture_sync: the beehive branch's four watches are registered");
+    else
+        UE_LOGE("ambient_fixture_sync: a watch on the beehive branch was refused (getBee=%d loadData=%d touched=%d destroyed=%d) -- "
+                "branches and their nests may not agree", bee ? 1 : 0, load ? 1 : 0, touched ? 1 : 0, destroyed ? 1 : 0);
 }
 
 }  // namespace

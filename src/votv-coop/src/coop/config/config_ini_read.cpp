@@ -20,16 +20,16 @@ using IniScan = internal::IniScan;
 namespace {
 
 // One lock for every multivoid.ini access: writers come from two threads (the render thread's
-// skins and voice panels, the game thread's boot default writes), and an unserialised
+// panels, the game thread's boot default writes), and an unserialised
 // read-modify-write pair let one writer rebuild the file from the other's half-written state.
 // Readers take it too, so a read never sees the pre-rename transition.
 std::mutex g_iniMutex;
 
 // The fault of the last live-ini read that failed this launch (None while none did); the boot
-// sweep reads it for its panel rows. Set for the module-dir ini only, never a selftest corpus path.
+// sweep reads it for its findings. Set for the module-dir ini only, never a selftest corpus path.
 std::atomic<IniFault> g_iniFault{IniFault::None};
 
-// A live-ini read's fault, kept for the panel and the census. A clean read leaves the last fault
+// A live-ini read's fault, kept for the boot sweep and the census. A clean read leaves the last fault
 // standing: they report whether any read this launch ran without the file.
 void NoteLiveScan(IniScan st, IniFault fault) {
     if (st == IniScan::Unreadable) g_iniFault.store(fault, std::memory_order_relaxed);
@@ -89,7 +89,7 @@ std::string ReadIniValueAt(const std::wstring& path, const char* key, const char
         if (found) return;
         std::string k, v;
         if (ParseIniKeyValue(line, k, v) && _stricmp(k.c_str(), key) == 0) {
-            result = CookIniValue(v, /*wsPrecededOnly=*/true);
+            result = KeptText(config_registry::FindRow(key), CookIniValue(v, /*wsPrecededOnly=*/true));
             found = true;
         }
     }, faultOut);
@@ -137,18 +137,29 @@ namespace internal {
 // unreadable file answers like an absent line, the default.
 void RawBelowSession(const std::wstring& iniPath, const config_registry::Row* row,
                      std::string& raw) {
+    if (config_registry::IsResultRow(row)) {
+        raw = DefaultText(*row);
+        return;
+    }
     if (RuntimeLayerGet(row, raw)) return;
     if (row->envVar) {
         const std::string e = ReadEnv(row->envVar);
         if (!e.empty()) {
-            raw = e;
+            raw = KeptText(row, e);
             return;
         }
     }
     std::string v;
+    IniScan scan = IniScan::Ok;
     {
         std::lock_guard<std::mutex> lk(g_iniMutex);
-        v = ReadIniValueAt(iniPath, row->key, kIniAbsent, nullptr, nullptr);
+        v = ReadIniValueAt(iniPath, row->key, kIniAbsent, &scan, nullptr);
+    }
+    // A fail-closed row has no answer from a file that could not be read whole (ResolveFailClosed): neither a line
+    // read before the fault nor the default stands in.
+    if (scan == IniScan::Unreadable && row->failS) {
+        raw = row->failS;
+        return;
     }
     raw = (v == kIniAbsent) ? DefaultText(*row) : v;
 }

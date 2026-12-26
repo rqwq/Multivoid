@@ -9,6 +9,7 @@
 
 #include "coop/build_trust/build_trust.h"
 #include "coop/net/join_wire.h"
+#include "coop/net/peer_identity.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/version.h"
@@ -148,7 +149,6 @@ bool SendJoin(coop::net::Session& session, const Args& a) {
     f.prefsFlags = 1;
     f.game = coop::version::kGameTarget;
     ParseSha(a.shaHex, f.buildSha);
-    f.buildFlags = 0;
     f.gameBuild = a.key;
     const std::vector<uint8_t> payload = coop::net::EncodeJoin(f);
     return session.SendReliableToSlot(0, coop::net::ReliableKind::Join, payload.data(),
@@ -196,6 +196,12 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (parsed == 2) return 2;
+
+    // A session starts on a loaded identity.
+    if (!coop::net::peer_identity::Load()) {
+        std::printf("loadpeer %d: no identity\n", a.index);
+        return 1;
+    }
 
     coop::net::Session session;
     coop::net::Config cfg;

@@ -491,3 +491,42 @@ One contributor's code, from the [credit ledger](../credits.md#the-ledger).
   save collapses come back; the host keeps its marks for a rejoiner when its last client leaves; a decal class a joiner
   lacks is loaded from the lane's own table; and a drill lays blood, poo and a step and rejoins, each with a red, and
   measures one cleaned twin on both peers.
+- **A second player on the ATV** ([#116](https://github.com/VOTV-MP/Multivoid/pull/116)): only one player could ride an ATV. The request let a
+  second player take the spot behind the driver, judged by the host, seated by the game's own chair sit on a sit box the mod puts on
+  the ATV. Kept: that sit, the box, the ask through the seat request and the rider's collision while it sits. On top: three seats from
+  petmav's request, one table for both, a rider whose sit is only started on the host's yes, a seat freed for every reason in one
+  place, a kerfur and a player side by side, a joiner who finds a seated rider, and a drill with a red for each rule.
+- **A ping of a spot** ([#414](https://github.com/VOTV-MP/Multivoid/pull/414)): a player could not show the others a place. The
+  request's key press traced the view and marked the point it met on every screen, through the host. Kept: the ask and the host's
+  answer with their pace, the ray and its miss at the map's bounds, the three ripples in the name's colour, the edge arrow, the four
+  seconds and the frame measure. On top: the marks in the game's own widgets, B on the Binds screen in place of a tap of Alt, a
+  refusal under every screen that holds input, the point held to the wire's bound, a ping from an ATV's seat, and a mark that ends
+  with its player's leave.
+- **A zombie's one skin and its climb** ([#485](https://github.com/VOTV-MP/Multivoid/pull/485)): each player saw another zombie, standing
+  in plain view before it had risen. The request sent the skin's place in the game's own list, hid a buried copy and let the copy
+  play its own rise with the host's step allowed on it. Kept: all three, and the drill's question at each copy's birth and end of
+  climb. On top: the skin, the gait and the helmet as rows of one look table for every creature, a copy born hidden, a climb that a
+  player who joins in its middle picks up where it stands, and the host's collision told as it is.
+- **A hound's dig-out and its hit sound** ([#481](https://github.com/VOTV-MP/Multivoid/pull/481)): a client saw a fossilhound before it dug
+  itself out, and a hit on it was silent. The request hid the copy until the host's hound showed, told a joiner of the ones already
+  out, and sounded a hit for everyone. Kept: that order and the joiner's answer. On top: both travel with the shows and looks every
+  creature shares, and a hit swung by a client's own hand is proven too.
+- **A Krampus that stabbed whoever stood by its copy** ([#429](https://github.com/VOTV-MP/Multivoid/pull/429)): a guest's copy of
+  the Krampus ran its whole Blueprint, and its stab sphere punched that machine's own player. The request refused the copy's graph
+  and redid what its start shows, the mesh's place and the arrival hint. Kept: the cause, the refusal and those two. On top: the
+  copy is one more row of the table every creature shares and keeps its own footsteps, and the host's Krampus stabs the player who
+  walked into it.
+- **The Duende is the host's** ([#461](https://github.com/VOTV-MP/Multivoid/pull/461)): a guest's copy of the Mushroom Duende ran
+  its own Blueprint, so it woke by its own rolls and radius and not when the host's did, and the host's punch never reached a
+  guest. The request refused the copy's graph whole, sent the host's landing, wake and voices to every player and to a joiner, and
+  delivered the punch. Kept: the cause, the refusal and the punch. On top: the landing, the pose and the voices travel with the
+  shows and looks every creature shares, and the copy keeps its own footsteps.
+- **An Ariral that robs a guest as it robs the host** ([#399](https://github.com/VOTV-MP/Multivoid/pull/399)): the host's following
+  Ariral found nothing in a guest's hand and punched them, and a guest's own copy of it took their food and hit them besides. The
+  request found both causes and had the owner of the hand drop the food. Kept: the causes and that drop. On top: it holds for
+  anything a guest holds, not food alone, the host asks and waits for the drop, and what the Ariral carries moves on every screen.
+- **One living Erie for everybody** ([#386](https://github.com/VOTV-MP/Multivoid/pull/386)): an Erie that was laid down or a plush
+  that turned grew a living Erie in every player's game, each with its own rolls, thefts and drags. The request found every body
+  that bears one, refused them on a guest, and asked the host for a guest's feed, hit and cut. Kept: all of that. On top: the
+  births follow the one rule for every creature, an Erie that already stands reaches a joiner, a feed costs the guest its item
+  only once the Erie has eaten it, and each act has a drill.

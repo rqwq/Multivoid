@@ -46,6 +46,10 @@ bool SetGamePaused(bool paused);
 // failed call. Game thread.
 bool TryGetWorldTimeSeconds(float& seconds);
 
+// UGameplayStatics::GetWorldDeltaSeconds on the cached world context: the step, in seconds at the world's time dilation, that a
+// Blueprint's per-frame countdown takes off this frame. False on a resolution miss or a failed call. Game thread.
+bool TryGetWorldDeltaSeconds(float& seconds);
+
 // Spawn `actorClass` at `location` through the deferred GameplayStatics pair (AlwaysSpawn); the
 // AActor* or nullptr. `inertPawn` runs MakePawnInert (engine_pawn.h) on the deferred actor, so the pawn
 // never takes a PlayerController or the local input. `beforeFinish`, when set, runs once on the deferred
@@ -83,9 +87,10 @@ FVector GetActorScale3D(void* actor);
 
 // True iff `actor` was spawned by a UChildActorComponent (a kerfur's eye camera, a console screen
 // child): the parent's construction script spawns and destroys these on every peer (Aprop_C's
-// ignoreSave = ignoreSav || IsChildActor()), so they carry no cross-peer identity. A raw read of
-// the reflected ParentComponent weak pointer, safe off the game thread; a set pointer means child
-// actor even mid-teardown.
+// ignoreSave = ignoreSav || IsChildActor()), so they carry no cross-peer identity; the base
+// computer's five parts are given one (coop/props/named_child). A raw read of the reflected
+// ParentComponent weak pointer, safe off the game thread; a set pointer means child actor even
+// mid-teardown.
 bool IsChildActor(void* actor);
 
 // The same read, saying whether it could be made: `readable` is false when the Actor class is not loaded yet or
@@ -137,6 +142,16 @@ bool SetActorLocation(void* actor, const FVector& location);
 
 // AActor::K2_SetActorRotation (bTeleportPhysics=true). Game thread.
 bool SetActorRotation(void* actor, const FRotator& rotation);
+
+// AActor::K2_SetActorLocationAndRotation (bSweep=false, bTeleport=true): both in one call, through a stack frame whose
+// offsets are read once, so a per-frame drive of many actors pays one engine call and no allocation per actor. Falls back
+// to SetActorLocation then SetActorRotation if the function cannot be read. Game thread.
+// `teleport` false: a plain move (bodies that simulate get the move as velocity); true: the physics state is teleported.
+bool SetActorLocationAndRotation(void* actor, const FVector& location, const FRotator& rotation, bool teleport = true);
+
+// AActor::WasRecentlyRendered(tolerance): any of the actor's primitives drawn within `tolerance` seconds, into `rendered`.
+// One engine call through a stack frame read once. False when it could not be asked. Game thread.
+bool WasRecentlyRendered(void* actor, float tolerance, bool& rendered);
 
 // USceneComponent::K2_GetComponentRotation (world); zero on failure. Game thread.
 FRotator GetComponentWorldRotation(void* component);
@@ -208,15 +223,19 @@ float GetActorCharacterRadius(void* mainPlayerPawn);
 // One lookup when cached; the objects are the world singleton's. Game thread.
 void* GetWorldContext();
 
-// FRotator to FQuat, UE4.27's own formula (ZYX, left-handed): the body of FRotator::Quaternion() in
-// Runtime/Core/Public/Math/Rotator.h. The negative Y term is UE4's convention, not a defect; a
-// right-handed reference shows the opposite signs.
+// A rotator as a quaternion {x, y, z, w} with the engine's axes (X forward, Y right, Z up, left-handed): a turn by yaw
+// about Z, then by pitch about -Y (up is positive), then by roll about -X, each about the axes the one before left.
 void RotatorToQuat(float pitchDeg, float yawDeg, float rollDeg,
                    float& qx, float& qy, float& qz, float& qw);
 
-// The inverse, FQuat to FRotator in UE4.27's convention (the pitch singularity handled as the
-// engine does, at +-90 degrees). The quaternion is taken as a unit one.
+// The inverse, of a unit quaternion: pitch from -90 to 90, yaw and roll from -180 to 180. Straight up and down many pairs
+// of yaw and roll are one orientation, and one of them is given.
 FRotator QuatToRotator(float qx, float qy, float qz, float qw);
+
+// The orientation `t` of the way from `a` to `b` (both unit, {x, y, z, w}): the two mixed by weight, `b` with the sign
+// that lies nearer to `a`, and brought back to unit length. Its turning speed is not quite even, which two
+// neighbouring poses of one stream do not show.
+void QuatBlend(const float a[4], const float b[4], float t, float out[4]);
 
 // The angle between two orientations, degrees, 0 to 180: 2*acos(|dot|) of their quaternions, computed in double
 // on quaternions re-normalised there, so two reads of one orientation give 0 and not the float rounding of a

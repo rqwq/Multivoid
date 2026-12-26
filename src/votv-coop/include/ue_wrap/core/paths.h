@@ -1,12 +1,12 @@
 // ue_wrap/core/paths.h -- the ONE owner of the install's directory anchors: data in ModDataDir(),
 // diagnostics beside the exe.
 //
-// The mod's data (multivoid.ini + .example, multivoid_servers/, coop_players/, multivoid-players.txt,
-// multivoid_thanks.txt, the identity key) lives in the mod's own data folder, ModDataDir(), so a
-// copied game folder carries none of it and a manager's reinstall starts it clean. What stays
-// beside the GAME EXE (ExeDir(), ...\VotV\Binaries\Win64) is a diagnostic or a file a player
-// authors: multivoid.log, multivoid-loaded.txt, multivoid-compat-report.txt, coop-screenshots/,
-// multivoid_reports/, multivoid_locale/. .github/ci/data_paths_gate.py holds the split.
+// The mod's data (settings, the identity key, hosted servers, stored inventories, seen players,
+// download answers and content) lives in ModDataDir(), the mod's own data folder, so a copied game
+// folder carries none of it. What stays beside the GAME EXE (ExeDir(), ...\VotV\Binaries\Win64) is a
+// diagnostic or a file a player authors: multivoid.log, multivoid-loaded.txt,
+// multivoid-compat-report.txt, coop-screenshots/, multivoid_reports/, multivoid_locale/.
+// .github/ci/data_paths_gate.py holds the split.
 // The module's location is loader-dependent (unreal_shimloader virtualizes Mods\ into the r2modman
 // profile, where module-dir writes were measured landing): ModDataDir() resolves the real folder,
 // and the exe dir is the one loader-independent home of the install for the rest.

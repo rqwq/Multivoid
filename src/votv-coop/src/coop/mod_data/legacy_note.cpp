@@ -7,7 +7,9 @@
 
 #include <atomic>
 #include <cstddef>
+#include <filesystem>
 #include <string>
+#include <system_error>
 
 namespace coop::legacy_note {
 namespace {
@@ -66,6 +68,16 @@ void Once(LegacyFile file, const wchar_t* name) {
         return;
     }
     UE_LOGI("legacy %ls beside the exe -- ignoring; this data now lives in %ls", name, data.c_str());
+}
+
+void NoteSavesFolder(const std::wstring& savesDir) {
+    if (savesDir.empty()) return;
+    const std::wstring left = savesDir + L"multivoid";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(left, ec)) return;
+    const std::wstring data = ue_wrap::paths::ModDataDir();
+    UE_LOGW("data: the folder %ls is not read; copy what you want into %ls", left.c_str(),
+            data.empty() ? L"the mod's folder" : data.c_str());
 }
 
 void WarnIfNoDataFolder() {

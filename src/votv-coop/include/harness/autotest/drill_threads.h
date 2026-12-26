@@ -54,6 +54,9 @@ DWORD WINAPI SeedDrillThread(LPVOID arg);
 // VOTVCOOP_RUN_SCANPARITY, either role -- harness/autotest/autotest_scanparity.cpp
 DWORD WINAPI ScanParityThread(LPVOID arg);
 
+// Both save tests wait for the join: subscribes them to it. The timeline thread, before the client dials.
+void WatchJoinForSaveTests();
+
 // VOTVCOOP_RUN_SAVEBLOCK_TEST, client -- harness/autotest/autotest_saveui.cpp
 void RunAutonomousSaveBlockTest();
 DWORD WINAPI SaveBlockTestThread(LPVOID arg);
@@ -168,10 +171,6 @@ DWORD WINAPI KwispProbeThread(LPVOID arg);
 void RunAutonomousPauseGuardTest();
 DWORD WINAPI PauseGuardTestThread(LPVOID arg);
 
-// VOTVCOOP_RUN_PIRAMIDFORCE_TEST, host -- harness/autotest/autotest_piramidforce.cpp
-void RunAutonomousPiramidForceTest();
-DWORD WINAPI PiramidForceTestThread(LPVOID arg);
-
 // VOTVCOOP_RUN_NAV_PROBE, solo -- harness/autotest/autotest_navprobe.cpp
 void RunNavHaltProbe();
 DWORD WINAPI NavHaltProbeThread(LPVOID arg);
@@ -184,8 +183,9 @@ DWORD WINAPI KickProbeThread(LPVOID arg);
 void RunFloodProbe();
 DWORD WINAPI FloodProbeThread(LPVOID arg);
 
-// script_gate_drill=1, solo or host -- harness/autotest/autotest_scriptgate.cpp
+// script_gate_drill=on|settle, solo or host -- harness/autotest/autotest_scriptgate.cpp (on), autotest_scriptgate_settle.cpp (settle)
 void RunScriptGateDrill();
+void RunScriptGateSettleDrill();
 DWORD WINAPI ScriptGateDrillThread(LPVOID arg);
 
 // VOTVCOOP_RUN_MENUSPAWN_DRILL, both peers -- harness/autotest/autotest_menuspawn.cpp
@@ -209,8 +209,9 @@ DWORD WINAPI AmbientCreatureThread(LPVOID arg);
 // VOTVCOOP_RUN_AMBIENT_FIELD -- one set of hexahive holes, sus holes and beehive branches
 DWORD WINAPI AmbientFieldThread(LPVOID arg);
 
-// VOTVCOOP_RUN_SUS_HOLE -- a sus hole a client rolls, made by the host
-DWORD WINAPI SusHoleThread(LPVOID arg);
+// VOTVCOOP_RUN_SPAWNER_ROLL, both peers -- what the cone, sus hole and eye spawners bear --
+// harness/autotest/autotest_spawner_roll.cpp
+DWORD WINAPI SpawnerRollThread(LPVOID arg);
 // VOTVCOOP_RUN_PLANT_STATE, both peers -- harness/autotest/autotest_plant_state.cpp
 DWORD WINAPI PlantStateThread(LPVOID arg);
 
@@ -261,9 +262,6 @@ DWORD WINAPI MushroomThread(LPVOID arg);
 
 // VOTVCOOP_RUN_CROWBAR, both peers -- harness/autotest/autotest_crowbar.cpp
 DWORD WINAPI CrowbarThread(LPVOID arg);
-
-// VOTVCOOP_RUN_ATV_PASSENGER, both peers -- harness/autotest/autotest_atv_passenger.cpp
-DWORD WINAPI AtvPassengerThread(LPVOID arg);
 
 // VOTVCOOP_RUN_KERFUS_WHEELS, both peers -- harness/autotest/autotest_kerfus_wheels.cpp
 DWORD WINAPI KerfusWheelsThread(LPVOID arg);
@@ -328,8 +326,11 @@ DWORD WINAPI RoombaDrillThread(LPVOID arg);
 // VOTVCOOP_RUN_CHIPPER_FEED, both peers -- harness/autotest/autotest_chipper_feed.cpp
 DWORD WINAPI ChipperFeedThread(LPVOID arg);
 
-// VOTVCOOP_RUN_HACKSAW, both peers -- harness/autotest/autotest_hacksaw.cpp
+// VOTVCOOP_RUN_HACKSAW, every peer -- harness/autotest/autotest_hacksaw.cpp
 DWORD WINAPI HacksawThread(LPVOID arg);
+
+// VOTVCOOP_RUN_COINSALE, both peers -- harness/autotest/autotest_coinsale.cpp
+DWORD WINAPI CoinsaleThread(LPVOID arg);
 
 // The row glowstick_drill, both peers -- harness/autotest/autotest_glowstick.cpp
 DWORD WINAPI GlowstickThread(LPVOID arg);
@@ -342,6 +343,9 @@ DWORD WINAPI SwitchDrillThread(LPVOID arg);
 
 // churn_drill, both peers -- harness/autotest/autotest_churn.cpp
 DWORD WINAPI ChurnDrillThread(LPVOID arg);
+
+// VOTVCOOP_RUN_RADIATION, both peers -- harness/autotest/autotest_radiation.cpp
+DWORD WINAPI RadiationThread(LPVOID arg);
 
 
 // wire_drill, the host and client 1 (client 2 for the join arm) -- harness/autotest/autotest_wire_drill.cpp

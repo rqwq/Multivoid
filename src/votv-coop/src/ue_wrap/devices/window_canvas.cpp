@@ -5,6 +5,7 @@
 #include "ue_wrap/devices/window_canvas.h"
 
 #include "ue_wrap/actors/whiteboard.h"   // FlushRenderThread: the engine-wide flush ReadPicture takes
+#include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/gc_pin.h"
@@ -64,7 +65,7 @@ int32_t g_playingByte   = -1;
 uint8_t g_playingMask   = 0;
 bool    g_drawSigChecked = false;
 bool    g_drawSigOk      = false;
-void*   g_splotchMat    = nullptr;  // mat_cleanBrush_glassDirt, the window's own dirt material
+CachedObjRef g_splotchMat;          // mat_cleanBrush_glassDirt, the window's own dirt material
 
 ue_wrap::GcPin g_brush;  // our brush MaterialInstanceDynamic (outer = transient package)
 
@@ -87,15 +88,6 @@ bool EnsureMaterialFns() {
     return g_setScalarFn != nullptr;
 }
 
-// The two parameter names, converted once. StringToFName DISPATCHES ProcessEvent, so converting a
-// literal per call would put an engine dispatch in front of every scalar write -- two per dab
-// replayed. The drone's dust parameter is cached the same way and for the same reason.
-R::FName NameOnce(R::FName& slot, const wchar_t* name) {
-    if (slot.ComparisonIndex == 0 && slot.Number == 0) slot = fname_utils::StringToFName(name);
-    return slot;
-}
-R::FName g_nOpac{0, 0};
-R::FName g_nCol{0, 0};
 
 bool SetScalar(void* mid, R::FName name, float value) {
     ParamFrame f(g_setScalarFn);
@@ -138,9 +130,8 @@ void* EnsureBrush(void* worldContext) {
 
 // The window's own dirt material, the constant instance its `dirty` draws with.
 void* SplotchMaterial() {
-    if (g_splotchMat && R::IsLive(g_splotchMat)) return g_splotchMat;
-    g_splotchMat = R::FindObject(L"mat_cleanBrush_glassDirt", L"MaterialInstanceConstant");
-    return g_splotchMat;
+    if (!g_splotchMat.Alive()) g_splotchMat.Set(R::FindObject(L"mat_cleanBrush_glassDirt", L"MaterialInstanceConstant"));
+    return g_splotchMat.Get();
 }
 
 // K2_DrawMaterial is set up by name; refuse (once, loudly) if the engine's signature differs.
@@ -357,8 +348,12 @@ bool DrawDab(void* window, const Dab& d) {
     if (!canv || !R::IsLive(canv)) return false;
 
     if (!d.splotch) {
-        SetScalar(brush, NameOnce(g_nOpac, L"opac"), d.opac);
-        SetScalar(brush, NameOnce(g_nCol, L"col"), d.col);
+        // The two parameter names, converted once: a name kept is two integers, where a literal converted per call is a
+        // name-pool lookup in front of every scalar write -- two per dab replayed.
+        static const R::FName opacName = fname_utils::StringToFName(L"opac");
+        static const R::FName colName = fname_utils::StringToFName(L"col");
+        SetScalar(brush, opacName, d.opac);
+        SetScalar(brush, colName, d.col);
     }
     ParamFrame f(g_drawFn);
     f.Set<void*>(L"RenderMaterial", brush);

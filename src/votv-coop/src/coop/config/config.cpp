@@ -7,12 +7,12 @@
 
 #include "config_ini_read.h"
 #include "config_internal.h"
-#include "ue_wrap/core/paths.h"
 #include "coop/text/utf8_codec.h"
 #include "coop/config/config_registry.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session_config.h"
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/paths.h"
 
 #include <windows.h>
 
@@ -61,7 +61,7 @@ std::string ReadEnv(const char* name) {
 
 std::string ReadScenario() {
     // The test-launch signal is the process-scoped VOTVCOOP_SCENARIO (set by the test launcher); a
-    // native launch inherits none and boots to VOTV's own main menu, where the MULTIPLAYER button
+    // native launch inherits none and boots to VOTV's own main menu, where the Join a game button
     // drives coop. No on-disk fallback: a scenario file a launcher wrote into the game dir once
     // survived and auto-loaded the next native launch into gameplay; a per-launch mode needs a
     // per-launch signal.
@@ -96,6 +96,8 @@ static std::wstring IniPath() {
     const std::wstring dir = ue_wrap::paths::ModDataDir();
     return dir.empty() ? std::wstring{} : dir + L"\\multivoid.ini";
 }
+
+std::wstring SettingsFilePath() { return IniPath(); }
 
 // The seams the write TU uses (config_internal.h).
 namespace internal {
@@ -151,18 +153,12 @@ std::string CookIniValue(const std::string& v, bool wsPrecededOnly) {
 // The one truthiness vocabulary, case-insensitive: 1, true, yes, on against 0, false, no, off.
 // Anything else, an empty value included, is garbage: 0, the caller's default applies in memory,
 // the sweep reports it, and nothing rewrites the file.
-static int FlagVerdictFromValue(const std::string& raw) {
+int internal::FlagVerdict(const std::string& raw) {
     std::string v = internal::CookIniValue(raw, /*wsPrecededOnly=*/false);
     for (char& c : v) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
     if (v == "1" || v == "true" || v == "yes" || v == "on") return 1;
     if (v == "0" || v == "false" || v == "no" || v == "off") return -1;
     return 0;
-}
-
-int FlagVerdict(const std::string& raw) { return FlagVerdictFromValue(raw); }
-
-std::string CookValue(const std::string& raw) {
-    return internal::CookIniValue(raw, /*wsPrecededOnly=*/false);
 }
 
 // Whole-string numeric parses: "1.25abc" and "" are garbage, not 1.25 and 0 (a prefix-accepting
@@ -197,6 +193,62 @@ static bool EnumTokenMatch(const config_registry::Row* row, const std::string& v
     return false;
 }
 
+// Whether `word` is one of the '|'-separated `tokens`, exactly (both lower-case already).
+static bool InTokens(const char* tokens, const std::string& word) {
+    for (const char* t = tokens; t && *t;) {
+        const char* const bar = std::strchr(t, '|');
+        const size_t len = bar ? static_cast<size_t>(bar - t) : std::strlen(t);
+        if (word.size() == len && std::memcmp(word.data(), t, len) == 0) return true;
+        if (!bar) break;
+        t = bar + 1;
+    }
+    return false;
+}
+
+static std::string LowerTrimmed(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    std::string out = s.substr(b, e - b);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+bool internal::CanonicalWords(const config_registry::RowWords& words, const std::string& text, std::string& out) {
+    const std::string whole = LowerTrimmed(text);
+    if (InTokens(words.alone, whole)) {
+        out = whole;
+        return true;
+    }
+    std::vector<std::string> named;
+    for (size_t from = 0;;) {
+        const size_t comma = whole.find(',', from);
+        const std::string name = LowerTrimmed(whole.substr(from, comma == std::string::npos ? comma : comma - from));
+        if (!InTokens(words.list, name)) return false;
+        named.push_back(name);
+        if (comma == std::string::npos) break;
+        from = comma + 1;
+    }
+    // Each name once, in the order the row declares them.
+    std::string list;
+    for (const char* t = words.list; t && *t;) {
+        const char* const bar = std::strchr(t, '|');
+        const std::string word(t, bar ? static_cast<size_t>(bar - t) : std::strlen(t));
+        if (std::find(named.begin(), named.end(), word) != named.end()) list += (list.empty() ? "" : ",") + word;
+        if (!bar) break;
+        t = bar + 1;
+    }
+    out = list;
+    return true;
+}
+
+std::string internal::KeptText(const config_registry::Row* row, std::string text) {
+    std::string canonical;
+    if (const config_registry::RowWords* words = row ? config_registry::WordsOf(row) : nullptr)
+        if (CanonicalWords(*words, text, canonical)) return canonical;
+    return text;
+}
+
 // The one reader-equivalent validation (config.h), shared by the writer's refusal and the sweep:
 // a value the sweep flags is a value the read rejects, by construction.
 bool ValueValidForKey(const char* key, const std::string& rawValue, std::string* reasonOut) {
@@ -207,7 +259,7 @@ bool ValueValidForKey(const char* key, const std::string& rawValue, std::string*
     char buf[128];
     switch (row->kind) {
         case Kind::Flag:
-            if (FlagVerdictFromValue(v) != 0) return true;
+            if (internal::FlagVerdict(v) != 0) return true;
             if (reasonOut) *reasonOut = "not 1/true/yes/on or 0/false/no/off";
             return false;
         case Kind::Int: {
@@ -233,6 +285,15 @@ bool ValueValidForKey(const char* key, const std::string& rawValue, std::string*
             if (reasonOut) *reasonOut = std::string("not one of: ") + row->tokens;
             return false;
         }
+        case Kind::String:
+            // The text as the readers take it: a String value is not cut at a ';' once it is out of its layer.
+            if (const config_registry::RowWords* words = config_registry::WordsOf(row)) {
+                std::string canonical;
+                if (internal::CanonicalWords(*words, rawValue, canonical)) return true;
+                if (reasonOut) *reasonOut = std::string("not ") + words->alone + ", or a list of " + words->list;
+                return false;
+            }
+            return true;
         default:
             return true;
     }
@@ -250,6 +311,8 @@ static void FillP2PFields(coop::net::Config& c) {
     // (coop/net/session_start.cpp): which master is chosen is the net layer's to say, not config's.
     c.signalingUrl = ResolveString(config_registry::rows::net_signaling);
     c.signalingToken = ResolveString(config_registry::rows::net_signaling_token);
+    c.signalingOrigin = coop::net::online_services::Origin::Typed;   // what the player wrote is their own consent
+    c.usesOnlineServices = false;
 
     // This peer's own signaling identity is not configured: it is the install's durable public key
     // (peer_identity::LocalIdentityString), unique by construction, so the name collision the old
@@ -310,22 +373,11 @@ coop::net::Config ReadNetConfig(bool& enabled) {
     if (c.role == coop::net::Role::Client && c.hostIdentity.empty())
         c.hostIdentity = ResolveString(config_registry::rows::net_host_identity);
 
-    // The lobby password for both roles, so an ini-configured host obeys the same lock the menu
-    // flow sets (otherwise a dedicated or scripted host was silently open). On a host it is the
-    // secret the session requires, gated on `locked` so a stale password does not lock a session
-    // the player did not mean to lock; on a client it is the one to offer, and a host that wants
-    // nothing ignores it.
+    // The lobby password for both roles, so an ini-configured host obeys the same password the menu flow sets (otherwise a
+    // dedicated or scripted host was silently open). On a host it is the secret the session requires, none when it is empty; on
+    // a client it is the one to offer, and a host that wants nothing ignores it.
     if (c.role == coop::net::Role::Host) {
-        if (ResolveFlag(config_registry::rows::net_lobby_locked)) {
-            c.lobbyPassword = ResolveString(config_registry::rows::net_lobby_password);
-            // The same downgrade HostWithSave does: a lock with no secret cannot be enforced, and
-            // locked=1 with an empty password produced a host that required a password while
-            // announcing itself open, on the lane where nobody is at a screen to notice.
-            if (c.lobbyPassword.empty())
-                UE_LOGW("config: net.lobby_locked=1 but net.lobby_password is empty -- "
-                        "hosting OPEN. A lock with no secret refuses everyone while the "
-                        "browser shows an unlocked server.");
-        }
+        c.lobbyPassword = ResolveString(config_registry::rows::net_lobby_password);
     } else {
         // A client offers net.join_password, never net.lobby_password: the second is the secret
         // this player's own hosted sessions require, and reading it here made anyone who had ever
@@ -363,7 +415,7 @@ int LookupTriStateAt(const std::wstring& path, const char* key) {
         std::string k, v;
         if (ParseIniLine(line, k, v) && _stricmp(k.c_str(), key) == 0) {
             found = true;
-            verdict = FlagVerdictFromValue(v);
+            verdict = internal::FlagVerdict(v);
         }
     });
     return verdict;
@@ -392,11 +444,13 @@ bool PickRawLayered(const config_registry::Row* row, std::string& raw, bool* fro
     if (scanOut) *scanOut = IniScan::Ok;
     if (faultOut) *faultOut = IniFault::None;
     if (SessionLayerGet(row, raw)) return true;
+    // A result row has no layer under the session: nothing this install holds or says gives it a value.
+    if (config_registry::IsResultRow(row)) return false;
     if (RuntimeLayerGet(row, raw)) return true;
     if (row->envVar) {
         const std::string e = ReadEnv(row->envVar);
         if (!e.empty()) {
-            raw = e;
+            raw = KeptText(row, e);
             if (fromEnvOut) *fromEnvOut = true;
             return true;
         }
@@ -409,7 +463,7 @@ bool PickRawLayered(const config_registry::Row* row, std::string& raw, bool* fro
 
 bool FlagFromRaw(const config_registry::Row* row, bool have, const std::string& raw) {
     if (!have) return row->defB;
-    const int v = FlagVerdictFromValue(raw);
+    const int v = internal::FlagVerdict(raw);
     return v == 0 ? row->defB : v > 0;
 }
 long IntFromRaw(const config_registry::Row* row, bool have, const std::string& raw) {
@@ -424,7 +478,7 @@ float FloatFromRaw(const config_registry::Row* row, bool have, const std::string
     if (!have) return row->defF;
     double v = 0;
     if (!ParseWholeDouble(CookIniValue(raw, false), v)) return row->defF;
-    if (v < row->lo || v > row->hi) return row->defF;
+    if (!(v >= row->lo && v <= row->hi)) return row->defF;  // written so a "nan" is out of range too
     return static_cast<float>(v);
 }
 std::string EnumFromRaw(const config_registry::Row* row, bool have, const std::string& raw) {
@@ -535,6 +589,14 @@ FailClosedRead ResolveFailClosed(const config_registry::FailClosedEnumRow& h, st
 std::string ResolveString(const config_registry::StringRow& h) {
     std::string raw;
     if (!internal::PickRawLayered(h.row, raw)) return h.row->defS;
+    // A row of declared words reads a text that is none of them as its default; the boot sweep says so.
+    if (config_registry::WordsOf(h.row) && !ValueValidForKey(h.row->key, raw, nullptr)) return h.row->defS;
+    return raw;
+}
+
+std::string BelowSessionText(const config_registry::Row& row) {
+    std::string raw;
+    internal::RawBelowSession(internal::LiveIniPath(), &row, raw);
     return raw;
 }
 

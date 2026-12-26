@@ -6,6 +6,7 @@
 #include "coop/element/registry.h"
 #include "coop/dev/atv_riders_arm.h"
 #include "coop/interactables/atv_drill_events.h"
+#include "coop/interactables/atv_index_internal.h"
 #include "coop/interactables/atv_seat_table.h"
 #include "coop/interactables/atv_sync_internal.h"
 #include "coop/net/session.h"
@@ -118,9 +119,11 @@ void OnSitOnCarPost(const sg::Call& c) {
     if (!e) return;
     const uint32_t eid = coop::element::Registry::Get().EidForActor(c.object);
     if (eid == coop::element::kInvalidId) {
+        // A host alone gives a creature no id until a player joins: the entry waits and is seeded once there is one.
         if (!g_saidNoEid.exchange(true))
-            UE_LOGW("atv_rider_watch: a '%ls' sat on ATV %p and has no element id -- no rider is named (said once per session)",
+            UE_LOGI("atv_rider_watch: a '%ls' sat on ATV %p and has no element id yet (said once per session)",
                     R::ClassNameOf(c.object).c_str(), car);
+        SeedRider(*e);
         return;
     }
     const float seatCm = SaidSeating(eid, c.object, car, e->key);
@@ -157,43 +160,29 @@ sg::Verdict OnTryToOccupyCarPre(const sg::Call& c) {
     return RefuseOnMirror(c, "tryToOccupyCar", 1, g_occupyRefused, g_saidOccupy);
 }
 
-// One watch: registered with the gate, then asked each call until it settles live or dead.
+// One watch, asked once.
 struct Watch {
     const ue_wrap::facts::Function& row;
     const char*                     label;
     int                             tag;
     sg::PreFn                       pre;
     sg::PostFn                      post;
-    bool                            registered;
-    bool                            settled;
+    bool                            tried;
 };
 
-Watch g_sitOnCar{kRowSitOnCar, "kerfurOmega_C.sitOnCar POST", kTagSitOnCar, nullptr, &OnSitOnCarPost, false, false};
-Watch g_getOffCar{kRowGetOffCar, "kerfurOmega_C.getOffCar PRE", kTagGetOffCar, &OnGetOffCarPre, nullptr, false, false};
+Watch g_sitOnCar{kRowSitOnCar, "kerfurOmega_C.sitOnCar POST", kTagSitOnCar, nullptr, &OnSitOnCarPost, false};
+Watch g_getOffCar{kRowGetOffCar, "kerfurOmega_C.getOffCar PRE", kTagGetOffCar, &OnGetOffCarPre, nullptr, false};
 Watch g_tryToOccupyCar{kRowTryToOccupyCar, "kerfurOmega_C.tryToOccupyCar PRE", kTagTryToOccupyCar, &OnTryToOccupyCarPre,
-                       nullptr, false, false};
+                       nullptr, false};
 
-// The shape of kerfur_seat_probe's InstallWatch: a refused registration is asked again while the gate is not armed; a watch
-// whose name resolved dead is said once, with the reason.
+// A refusal is final for this game build: one attempt, the outcome said once.
 void InstallWatch(Watch& w) {
-    if (w.settled) return;
-    if (!w.registered) w.registered = sg::WatchName(w.row, w.tag, w.pre, w.post);
-    if (!w.registered) {
-        if (sg::IsInstalled()) {
-            w.settled = true;
-            UE_LOGE("atv_rider_watch: watch '%s' NOT live: the gate refused the registration", w.label);
-        }
-        return;
-    }
-    sg::ResolvePendingNames();
-    if (sg::NameWatchLive(w.row, w.tag)) {
-        w.settled = true;
-        UE_LOGI("atv_rider_watch: watch '%s' live", w.label);
-    } else if (sg::NameWatchSettled(w.row, w.tag)) {
-        w.settled = true;
-        UE_LOGE("atv_rider_watch: watch '%s' NOT live: its name resolved dead (the class declares no such function, a "
-                "native one, or the table is full)", w.label);
-    }
+    if (w.tried) return;
+    w.tried = true;
+    if (sg::WatchName(w.row, w.tag, w.pre, w.post))
+        UE_LOGI("atv_rider_watch: watch '%s' registered", w.label);
+    else
+        UE_LOGE("atv_rider_watch: watch '%s' refused by the gate", w.label);
 }
 
 }  // namespace
@@ -241,7 +230,15 @@ void Install(coop::net::Session* session) {
     InstallWatch(g_tryToOccupyCar);
 }
 
-void OnDisconnect() {
+void OnDisconnect(coop::subsystems::DisconnectEdge edge) {
+    if (edge == coop::subsystems::DisconnectEdge::LastPeerLeft) {
+        for (auto& kv : coop::atv_sync::detail::g_atvs) {
+            if (kv.second.seatRider == 0) continue;
+            coop::atv_seat_table::SetRider(kv.second, 0, nullptr, "last leave");
+            SeedRider(kv.second);
+        }
+        return;
+    }
     const uint32_t getOff = g_getOffRefused.exchange(0), occupy = g_occupyRefused.exchange(0);
     if (getOff || occupy)
         UE_LOGI("atv_rider_watch: session end -- this client's own calls on the host's kerfur mirrors refused: getOffCar=%u "

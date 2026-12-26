@@ -5,7 +5,9 @@
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
 #include "coop/element/intent_authority.h"   // IntentTarget: the asker's reach to the ATM
+#include "coop/net/intent_bucket.h"
 #include "coop/net/net_clock.h"
+#include "coop/net/refusal_tally.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/hand_item.h"           // HeldItem: the host's record of the asker's hand
@@ -55,11 +57,6 @@ constexpr size_t kMaxPending = 8;
 constexpr uint64_t kPendingMaxAgeMs = 20000;
 
 std::atomic<N::Session*> g_session{nullptr};
-struct Watch {
-    bool registered = false;
-    bool settled = false;
-};
-Watch g_hint, g_usedOn, g_debit;
 Counts g_counts;
 
 struct PendingBill {
@@ -185,22 +182,6 @@ sg::Verdict OnDebitPre(const sg::Call& c) {
     return sg::Verdict::Cancel;
 }
 
-void SettleWatch(Watch& w, const ue_wrap::facts::Function& row, int tag, sg::PreFn pre, const char* what) {
-    if (w.settled) return;
-    if (!w.registered) {
-        w.registered = sg::WatchName(row, tag, pre, nullptr);
-        if (!w.registered) {
-            w.settled = true;
-            UE_LOGE("atm_intent: the gate took no watch on %ls -- a client's %s runs on its own copy only", row.Name(), what);
-            return;
-        }
-    }
-    if (!sg::NameWatchSettled(row, tag)) return;
-    w.settled = true;
-    if (sg::NameWatchLive(row, tag)) UE_LOGI("atm_intent: the watch on %ls is live", row.Name());
-    else UE_LOGE("atm_intent: the watch on %ls settled dead -- a client's %s runs on its own copy only", row.Name(), what);
-}
-
 // ---- the host ----
 
 struct Near {
@@ -227,6 +208,11 @@ void* FindAtm(const N::AtmAskPayload& p) {
     return n.best;
 }
 
+// HOST: each sender's withdrawals and deposits, a bill at a time, at a hand's pace; refusals summed per window.
+constexpr N::IntentBudget kBudget{10.0f, 5.0f};
+N::IntentBucket g_bucket[N::kMaxPeers];
+N::RefusalTally g_refusals{"atm_intent"};
+
 void Answer(N::Session& s, uint8_t slot, uint32_t nonce, bool granted) {
     N::AtmAnswerPayload a{};
     a.nonce = nonce;
@@ -236,9 +222,7 @@ void Answer(N::Session& s, uint8_t slot, uint32_t nonce, bool granted) {
 
 void Refuse(N::Session& s, uint8_t slot, const N::AtmAskPayload& p, const char* why) {
     ++g_counts.refused;
-    if (g_counts.refused <= 20 || g_counts.refused % 50 == 0)
-        UE_LOGI("atm_intent: HOST slot %u's %s refused (%s)", static_cast<unsigned>(slot),
-                p.op == static_cast<uint8_t>(N::AtmOp::Deposit) ? "deposit" : "withdrawal", why);
+    g_refusals.Note(slot, why, N::RefusalTally::Clock::now());
     if (p.op == static_cast<uint8_t>(N::AtmOp::Deposit)) Answer(s, slot, p.nonce, false);
     else coop::balance_sync::SendCurrentToSlot(slot);   // the asker took the price off its own mirror already
 }
@@ -312,20 +296,33 @@ void Withdraw(N::Session& s, uint8_t slot, const N::AtmAskPayload& p, void* atm)
 
 }  // namespace
 
-void Install(N::Session* session) { g_session.store(session, std::memory_order_release); }
+void Install(N::Session* session) {
+    g_session.store(session, std::memory_order_release);
+    static bool s_watched = false;
+    static const bool s_off = coop::config::ResolveFlag(coop::config_registry::rows::atm_intent_off);
+    if (s_watched || s_off) return;
+    s_watched = true;
+    const struct { const ue_wrap::facts::Function& row; int tag; sg::PreFn pre; const char* what; } kWatches[] = {
+        {kRowHint, kTagHint, &OnHintPre, "ATM withdrawal"},
+        {kRowUsedOn, kTagUsedOn, &OnUsedOnPre, "ATM deposit"},
+        {kRowAddPoints, kTagDebit, &OnDebitPre, "ATM screen debit"}};
+    for (const auto& w : kWatches)
+        if (!sg::WatchName(w.row, w.tag, w.pre, nullptr))
+            UE_LOGE("atm_intent: the gate took no watch on %ls -- a client's %s runs on its own copy only", w.row.Name(), w.what);
+}
 
 void Tick() {
+    g_refusals.Flush(N::RefusalTally::Clock::now());
     static const bool s_off = coop::config::ResolveFlag(coop::config_registry::rows::atm_intent_off);
     if (s_off || !g_session.load(std::memory_order_acquire)) return;
-    SettleWatch(g_hint, kRowHint, kTagHint, &OnHintPre, "ATM withdrawal");
-    SettleWatch(g_usedOn, kRowUsedOn, kTagUsedOn, &OnUsedOnPre, "ATM deposit");
-    SettleWatch(g_debit, kRowAddPoints, kTagDebit, &OnDebitPre, "ATM screen debit");
 }
 
 void OnAsk(N::Session& session, const N::AtmAskPayload& p, uint8_t senderSlot) {
     UE_ASSERT_GAME_THREAD("atm_intent::OnAsk");
     if (session.role() != N::Role::Host) return;
     if (p.op != static_cast<uint8_t>(N::AtmOp::Deposit) && p.op != static_cast<uint8_t>(N::AtmOp::Withdraw)) return;
+    if (senderSlot == 0 || senderSlot >= N::kMaxPeers) return;
+    if (!g_bucket[senderSlot].Take(kBudget, N::NowMs())) return Refuse(session, senderSlot, p, "past the slot's budget");
     void* const atm = FindAtm(p);
     if (!atm) return Refuse(session, senderSlot, p, "no ATM stands there");
     const auto tok = EL::IntentTarget::ForClientIntent(session, senderSlot, kReachUU);
@@ -363,6 +360,8 @@ void OnDisconnect() {
                 g_counts.withdrawsAsked, g_counts.withdrawsRun, g_counts.withdrawnPoints, g_counts.depositsAsked,
                 g_counts.depositsPaid, g_counts.billsSpent, g_counts.refused);
     g_counts = Counts{};
+    for (N::IntentBucket& b : g_bucket) b.Reset();
+    g_refusals.Clear();
     g_pending.clear();
     g_nextNonce = 0;
 }

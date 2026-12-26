@@ -15,6 +15,7 @@
 #include "coop/props/prop_save_data.h"
 #include "coop/props/pile_look.h"
 #include "coop/props/prop_element_tracker.h"
+#include "coop/props/named_child.h"  // the base computer's parts, the child actors that are props of the session
 #include "coop/config/config_registry.h"  // [dev] hold_snapshot_sec, the held-bracket drill
 #include "coop/session/join_beacon.h"  // a deferred or draining bracket says so, once a second
 #include "coop/props/prop_wire_parity.h"  // PhysFlagsOf
@@ -162,6 +163,11 @@ void StartEnumerationFor(int peerSlot) {
     g_snapshotCandidates.clear();
     g_snapshotCandidateIdx = 0;
     int skippedDying = 0, skippedDead = 0;
+    // The base computer's loose parts are named and enrolled for the joiner before the candidates are read.
+    coop::named_child::NameForSession([](void* part) {
+        PT::MarkPropElement(part, ue_wrap::prop::GetInteractableKeyString(part), R::ClassNameOf(part),
+                            PT::EnrollSource::kExpressSeam);
+    });
     // SnapshotActorsByType copies (actor, id, index) under the registry mutex; no Element is
     // dereferenced after it releases. Only the eid is kept: the actor is judged live now, for the
     // majority-dead guard, and resolved again from the eid at the candidate's turn.
@@ -321,8 +327,8 @@ bool BuildPropSpawnPayload_(void* obj, coop::element::ElementId eid, int32_t int
     if (!obj) return skip(Skip::kNotLive);
     // A child actor (a kerfur's eye cam) is never expressed: without MarkPropElement it would go
     // out as a keyed payload with elementId 0 and re-create a floating mirror the gated destroy
-    // seam never tears down. Predicate and rationale: ue_wrap::engine::IsChildActor.
-    if (ue_wrap::engine::IsChildActor(obj)) return skip(Skip::kChildActor);
+    // seam never tears down. The base computer's named parts are expressed (coop/props/named_child).
+    if (coop::named_child::Excluded(obj)) return skip(Skip::kChildActor);
     // Dev only, ini-gated: skipping chipPile expression leaves the joiner's natives unclaimed, so
     // its sweep would doom them en masse and the completeness floor must keep them. A no-op without
     // the ini key.
@@ -375,10 +381,11 @@ bool BuildPropSpawnPayload_(void* obj, coop::element::ElementId eid, int32_t int
     const auto scl = ue_wrap::engine::GetActorScale3D(obj);
     p.scaleX = scl.X; p.scaleY = scl.Y; p.scaleZ = scl.Z;
     // kSimulatePhysics only for an Aprop_C that is positively awake (not static, frozen or asleep,
-    // and its root body not at rest), so a settled prop mirrors kinematic at the host's resting
-    // transform; a non-Aprop_C interactable is kinematic by design. The raw Static, frozen, sleep
-    // and removeWOrespawn bits and the list_props Name go too, so the receiver's init builds the
-    // real prop (mesh, mass, collision), not the CDO cube.
+    // and its root body not at rest): without it a receiver moves its own copy with simulation off.
+    // The copy then simulates unless static, frozen or asleep by its flag (prop_wire_parity); a
+    // non-Aprop_C interactable sends no flags. The raw Static, frozen, sleep and removeWOrespawn
+    // bits and the list_props Name go too, so the receiver's init builds the real prop (mesh, mass,
+    // collision), not the CDO cube.
     p.physFlags = 0;
     p.pryMask = 0;
     p.propName.len = 0;

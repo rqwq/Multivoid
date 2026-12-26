@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include "coop/session/disconnect_edge.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -43,21 +45,16 @@ void Install(coop::net::Session* session);
 // event_feed). On the HOST it is a client's block: applied to the host's copy only if the sender is the
 // ATV's syncer, then re-sent to the other clients stamped with the host's seat and syncer. On a CLIENT it
 // is the host's: the stamp is taken as the table, and the pose and condition correct the local simulating
-// rig toward the wire (a velocity write plus a bounded corrective term, warping via the game's own
-// teleportVehicle only past a speed-scaled threshold) unless this peer syncs the ATV itself or has a
+// rig toward the wire (a velocity write plus a bounded corrective term, re-placed whole by
+// ue_wrap/devices/atv_rig only past a speed-scaled threshold) unless this peer syncs the ATV itself or has a
 // request for it in flight. Called from event_feed.
 void OnReliable(const coop::net::AtvStatePayload& payload, uint8_t senderPeerSlot);
 
 // Receiver entry (CLIENT-only): the host's AtvAnswer to this client's latest AtvSeat or AtvTakeover. The
 // latest request's answer writes the table and moves this peer to it (a refused sit dismounts, a refused
-// grab drops); an older one is logged and changes nothing. Called from event_feed.
+// grab drops); an older one is logged and changes nothing. An answer that names a passenger seat goes to the
+// rider's module (atv_passenger.h) instead, so a rider's copy never becomes a syncer. Called from event_feed.
 void OnAnswer(const coop::net::AtvAnswerPayload& payload);
-
-// This machine's own passenger sit (`sit`) or leave on `actor`. The host's table judges the host's own at once
-// (Granted or Refused); a client sends AtvSeat for the passenger spot (Sent), whose answer reaches
-// coop::atv_passenger::OnAnswer. Failed when the ATV is not indexed or the send did not go. Game thread.
-enum class PassengerAsk : uint8_t { Granted, Refused, Sent, Failed };
-PassengerAsk AskPassenger(void* actor, bool sit);
 
 // Receiver entry (CLIENT-only): an AtvSpawn arrived. The host announces an ATV of its world under
 // its game Key. A key that cannot name an ATV is dropped. The ATV this world already holds under the
@@ -113,10 +110,11 @@ void QueueConnectBroadcastForSlot(int peerSlot);
 // ATV must not deny a seat nobody is in.
 void Tick();
 
-// Session teardown: disarm the collision guard, give EVERY surviving ATV its brain back
+// SessionEnd: disarm the collision guard, give EVERY surviving ATV its brain back
 // unconditionally (single-player must own its own vehicles again), destroy every mirror this
-// lane spawned, then clear the index.
-void OnDisconnect();
+// lane spawned, then clear the index. On LastPeerLeft (a host whose last client left) the index and the host's seat rows
+// stay: what the leaver held is freed by its own slot's departure, as when one of two guests leaves.
+void OnDisconnect(coop::subsystems::DisconnectEdge edge);
 
 // Interaction query: true iff `actor` is indexed as an ATV currently occupied, by the host's stamp, by another
 // network peer (occupantSlot != 0xFF && occupantSlot != LocalSlot()). Populates `outOccupantSlot` if non-null.

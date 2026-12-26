@@ -52,15 +52,14 @@ void RemoteStep(coop::net::Session& session, bool host, uint64_t t) {
     const int32_t ao = lamp ? R::FindPropertyOffset(R::ClassOf(lamp), L"active") : -1;
     UE_LOGI("[REMOTE] %s t=%llu: lamp on %d", host ? "host" : "client", static_cast<unsigned long long>(t / 1000u),
             ao >= 0 ? static_cast<int>(*(static_cast<const uint8_t*>(lamp) + ao)) : -1);
-    if (host && t >= 92000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 92000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=shotguns: a kavotia gun's and an Igetis gun's shot. HOST 60 s: slot 1 sent 1.5 m before it. Slot 1:
 // 66 s a kavotia gun into its hand, 68 s its fire; 74 s an Igetis gun into its hand, 76 s its fire; 80 s a doohickey gun,
 // 82 s its fire. Every peer, each 1 s from 62 s (`[SHOTGUNS]`): the kavotia and tentacle-ball shots it holds.
 bool ShotgunsMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "shotguns";
-    return v;
+    return ArmIs("shotguns");
 }
 
 void ShotgunsStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -111,15 +110,14 @@ void ShotgunsStep(coop::net::Session& session, bool host, uint64_t t) {
     };
     UE_LOGI("[SHOTGUNS] %s t=%llu: kavotia shots %d | tentacle balls %d", host ? "host" : "client",
             static_cast<unsigned long long>(t / 1000u), count(L"kavotiaShot_C"), count(L"tentacleBallShot_C"));
-    if (host && t >= 86000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 86000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=sonic: a sonic gun's blast. HOST 60 s: three boxes 2 m before it, 0.5 m apart, slot 1 sent 1 m
 // behind it facing them. Slot 1: 66 s a sonic gun into its hand, 68 s its blast. Every peer, each 1 s from 62 s (`[SONIC]`):
 // the boxes' mean distance from where they were laid.
 bool SonicMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "sonic";
-    return v;
+    return ArmIs("sonic");
 }
 
 void SonicStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -172,15 +170,14 @@ void SonicStep(coop::net::Session& session, bool host, uint64_t t) {
     }
     UE_LOGI("[SONIC] %s t=%llu: boxes %d moved %.0f cm on average", host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), n,
             n ? sum / static_cast<float>(n) : 0.f);
-    if (host && t >= 80000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 80000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=discs: a disc box's take and put. HOST 60 s: a disc box 3 m before it, slot 1 sent 1.5 m before it.
 // Slot 1: 66 s its take (action 7); 72 s a USB stick into its hand, 74 s its put (playerUsedOn); 80 s its take again. Every
 // peer, each 2 s from 62 s (`[DISCS]`): the box's list.
 bool DiscsMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "discs";
-    return v;
+    return ArmIs("discs");
 }
 
 void DiscsStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -240,15 +237,14 @@ void DiscsStep(coop::net::Session& session, bool host, uint64_t t) {
         for (int32_t i = 0; i < num && i < 24; ++i) list += static_cast<char>('0' + (*a)[i]);
     }
     UE_LOGI("[DISCS] %s t=%llu: discs [%s]", host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), list.c_str());
-    if (host && t >= 88000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 88000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=dart: a dart thrown into the floor sticks. HOST 60 s: slot 1 sent 1 m before it. Slot 1: 66 s a dart
 // into its hand, 68 s its look 60 degrees down, 69 s its throw. Every peer, each 2 s from 62 s (`[DART]`): the nearest
 // dart's place and rotation.
 bool DartMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "dart";
-    return v;
+    return ArmIs("dart");
 }
 
 void DartStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -293,15 +289,14 @@ void DartStep(coop::net::Session& session, bool host, uint64_t t) {
     UE_LOGI("[DART] %s t=%llu: dart %d at (%.0f, %.0f, %.0f) rot (%.0f, %.0f, %.0f) physics %d", host ? "host" : "client",
             static_cast<unsigned long long>(t / 1000u), ok ? 1 : 0, at.X, at.Y, at.Z, rot.Pitch, rot.Yaw, rot.Roll,
             dart && E::IsActorRootSimulatingPhysics(dart) ? 1 : 0);
-    if (host && t >= 92000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 92000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=evilerie: a held evil Erie hold's 100th hit drags it off. HOST 60 s: slot 1 sent 1 m before it. Slot
 // 1: 66 s an evil Erie hold into its hand, 68 s its count set to 99 and a hit with it (playerHitWith). Every peer, each 2 s
 // from 62 s (`[EVIL]`): the dragged Eries.
 bool EvilErieMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "evilerie";
-    return v;
+    return ArmIs("evilerie");
 }
 
 void EvilErieStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -343,15 +338,14 @@ void EvilErieStep(coop::net::Session& session, bool host, uint64_t t) {
     int drags = 0;
     for (void* d : R::FindObjectsByClass(L"erieDrag_C")) drags += d && R::IsLive(d) && !R::NameStartsWith(R::NameOf(d), L"Default__");
     UE_LOGI("[EVIL] %s t=%llu: dragged Eries %d", host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), drags);
-    if (host && t >= 88000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 88000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=bunny: a bunny egg eaten by a client starts the angry bunny. HOST 60 s: a bunny egg 2 m before it,
 // slot 1 sent 1 m before it. Slot 1: 66 s to 72 s its four bites of the egg (action 4). Every peer, each 2 s from 62 s
 // (`[BUNNY]`): the eggs there, the bunny spawners and the angry bunnies.
 bool BunnyMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "bunny";
-    return v;
+    return ArmIs("bunny");
 }
 
 void BunnyStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -391,7 +385,7 @@ void BunnyStep(coop::net::Session& session, bool host, uint64_t t) {
     UE_LOGI("[BUNNY] %s t=%llu: eggs %d | spawners %d | angry bunnies %d", host ? "host" : "client",
             static_cast<unsigned long long>(t / 1000u), count(L"prop_easteregg_bunnyOwn_C"), count(L"bunnySpawner_C"),
             count(L"superHolyShitAngryBunny_C"));
-    if (host && t >= 92000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 92000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=spawners: the world spawners whose rolls were each machine's. Every peer at 60 s runs the
@@ -400,8 +394,7 @@ void BunnyStep(coop::net::Session& session, bool host, uint64_t t) {
 // forty times and the boar war's event 20 m off. Every peer, each 2 s from
 // 62 s (`[SPAWNERS]`): what they made.
 bool SpawnersMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "spawners";
-    return v;
+    return ArmIs("spawners");
 }
 
 void SpawnersStep(bool host, uint64_t t) {
@@ -463,18 +456,19 @@ void SpawnersStep(bool host, uint64_t t) {
                     R::ToString(R::NameOf(o)).c_str(), q.X, q.Y, q.Z);
         }
     }
-    if (host && t >= 96000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 96000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=buildask: a client's building acts, asked of the host (coop/building/building_ask). HOST 60 s: two
 // boxes, a finished wall, a wall builder and a poster item before it, slot 1 sent 1 m before it. Slot 1, by the game's own
-// bodies on what the host made: 66 s the wall builder's addWall; 70 s the poster item's put, its hit on the ground below;
-// 74 s the take of the poster that put made; 78 s tryGetNail, then a nail between the two boxes as a nailgun's makes one;
-// 84 s a hit on that nail; 88 s a hit on the wall; 92 s its fix. Every peer, each 2 s from 62 s (`[BASK]`): the pieces
-// there and the wall's health.
+// bodies on what the host made, each tool taken into its hand first (the host judges the held tool): 64 s a wall builder,
+// 66 s the wall builder's addWall; 68 s a poster, 70 s the poster item's put, its hit on the ground below; 74 s the take of
+// the poster that put made; 76 s a nailgun, 78 s a nail into box A as a projectile's ends (its nailNail), 80 s a nail into
+// box B as a hand nail's ends (its attach) -- each a local nail the host makes, traced down from 40 cm over its box;
+// 84 s a hit on a nail; 88 s a hit on the wall; 90 s a wall fixer, 92 s the wall's fix. Every peer, each 2 s from 62 s
+// (`[BASK]`): the pieces there and the wall's health; slot 1's local nails end at once, the host's two stay.
 bool BuildAskMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "buildask";
-    return v;
+    return ArmIs("buildask");
 }
 
 bool BaskCall(void* obj, const wchar_t* fn, const std::function<void(ue_wrap::ParamFrame&)>& set) {
@@ -507,10 +501,48 @@ void BuildAskStep(coop::net::Session& session, bool host, uint64_t t) {
     if (!s_have) return;
     if (!host && coop::players::Registry::Get().LocalPeerId() == 1) {
         static int s_step = 0;
-        static const uint64_t kAt[] = {66000u, 70000u, 74000u, 78000u, 84000u, 88000u, 92000u};
-        if (s_step < 7 && t >= kAt[s_step]) {
+        static const uint64_t kAt[] = {64000u, 66000u, 68000u, 70000u, 74000u, 76000u, 78000u, 80000u, 84000u, 88000u, 90000u, 92000u};
+        const auto take = [&](const wchar_t* cls) {
+            const std::wstring row = RowOfClass(cls);
+            const bool ok = !row.empty() && coop::dev::drill_hand::TakeIntoHandNow(row.c_str(), cls);
+            UE_LOGI("[BASK] slot 1: %ls into its hand (row '%ls', ok=%d)", cls, row.c_str(), ok ? 1 : 0);
+        };
+        // A new nail over `box`, pointing down through it, `length` 120 cm, ended by its nailNail or attach as a tool's is.
+        const auto nailInto = [&](void* box, bool attach) {
+            ue_wrap::FVector pb{};
+            if (!box || !E::TryGetActorLocation(box, pb)) return false;
+            const ue_wrap::FVector np{pb.X, pb.Y, pb.Z + 40.f};
+            const ue_wrap::FRotator down{-90.f, 0.f, 0.f};
+            const CR::Resolved r = CR::ResolveClass(L"nail_C", CR::AnyFamily(), CR::Load::Immediate);
+            void* const nail = r.state == CR::ClassState::Found ? E::BeginDeferredSpawn(r.cls, np, down) : nullptr;
+            if (!nail) return false;
+            BaskWrite<float>(nail, L"length", 120.f);
+            if (!E::FinishDeferredSpawn(nail, np, down)) return false;
+            return BaskCall(nail, attach ? L"attach" : L"nailNail", [&](ue_wrap::ParamFrame& f) { f.Set<bool>(L"a", false); });
+        };
+        // Box A is the one nearest its spot; box B the other one about the pair's middle, as they settle.
+        const auto boxNear = [&](bool b) -> void* {
+            void* const a = Tools2NearestOf(L"prop_box_C", at(300.f, 0.f, 30.f), 200.f);
+            if (!b) return a;
+            for (void* o : R::FindObjectsByClass(L"prop_box_C")) {
+                ue_wrap::FVector q{};
+                if (o && o != a && R::IsLive(o) && !R::NameStartsWith(R::NameOf(o), L"Default__") && E::TryGetActorLocation(o, q) &&
+                    (q.X - s_base.X - 300.f) * (q.X - s_base.X - 300.f) + (q.Y - s_base.Y - 35.f) * (q.Y - s_base.Y - 35.f) < 300.f * 300.f)
+                    return o;
+            }
+            return nullptr;
+        };
+        if (s_step < 12 && t >= kAt[s_step]) {
             const int step = s_step++;
             if (step == 0) {
+                take(L"prop_wallbuilder_C");
+            } else if (step == 2) {
+                take(L"prop_poster_C");
+            } else if (step == 5) {
+                take(L"prop_nailgun_C");
+            } else if (step == 10) {
+                take(L"prop_wallfixer_C");
+            } else if (step == 1) {
                 // The holder's aim puts the tool's `rot` where the wall goes: here 4 m before the boxes.
                 void* const tool = Tools2NearestOf(L"prop_wallbuilder_C", at(200.f, -200.f, 30.f), 400.f);
                 void* rot = nullptr;
@@ -522,8 +554,19 @@ void BuildAskStep(coop::net::Session& session, bool host, uint64_t t) {
                     f.Set<bool>(L"bTeleport", true);
                 });
                 UE_LOGI("[BASK] slot 1: the wall builder's addWall (aimed=%d ran=%d)", placed ? 1 : 0, BaskCall(tool, L"addWall") ? 1 : 0);
-            } else if (step == 1) {
-                void* const item = Tools2NearestOf(L"prop_poster_C", at(200.f, -300.f, 30.f), 400.f);
+            } else if (step == 3) {
+                // The host's poster item before the boxes, not the one this player now holds.
+                void* item = nullptr;
+                float best = 600.f * 600.f;
+                const ue_wrap::FVector spot = at(200.f, -300.f, 30.f);
+                for (void* o : R::FindObjectsByClass(L"prop_poster_C")) {
+                    ue_wrap::FVector q{};
+                    if (!o || o == coop::hand_item::LocalHandActor() || !R::IsLive(o) || R::NameStartsWith(R::NameOf(o), L"Default__") ||
+                        !E::TryGetActorLocation(o, q))
+                        continue;
+                    const float d2 = (q.X - spot.X) * (q.X - spot.X) + (q.Y - spot.Y) * (q.Y - spot.Y) + (q.Z - spot.Z) * (q.Z - spot.Z);
+                    if (d2 < best) best = d2, item = o;
+                }
                 ue_wrap::FVector p{};
                 E::TryGetActorLocation(item, p);
                 ue_wrap::trace::Hit h;
@@ -540,44 +583,18 @@ void BuildAskStep(coop::net::Session& session, bool host, uint64_t t) {
                                    });
                 UE_LOGI("[BASK] slot 1: the poster item's put (aimed=%d ran=%d)", aimed ? 1 : 0,
                         aimed && BaskCall(item, L"put") ? 1 : 0);
-            } else if (step == 2) {
+            } else if (step == 4) {
                 void* const poster = Tools2NearestOf(L"poster_C", at(200.f, -300.f, 30.f), 600.f);
                 UE_LOGI("[BASK] slot 1: the poster's take (found=%d ran=%d)", poster ? 1 : 0,
                         BaskCall(poster, L"actionOptionIndex", [&](ue_wrap::ParamFrame& f) {
                             f.Set<void*>(L"player", me);
                             f.Set<uint8_t>(L"action", 7);
                         }) ? 1 : 0);
-            } else if (step == 3) {
-                const bool asked = BaskCall(me, L"tryGetNail");
-                void* const a = Tools2NearestOf(L"prop_box_C", at(300.f, 0.f, 30.f), 200.f);
-                void* b = nullptr;
-                for (void* o : R::FindObjectsByClass(L"prop_box_C")) {
-                    ue_wrap::FVector q{};
-                    if (o && o != a && R::IsLive(o) && !R::NameStartsWith(R::NameOf(o), L"Default__") && E::TryGetActorLocation(o, q) &&
-                        (q.X - s_base.X - 300.f) * (q.X - s_base.X - 300.f) + (q.Y - s_base.Y - 35.f) * (q.Y - s_base.Y - 35.f) < 300.f * 300.f)
-                        b = o;
-                }
-                ue_wrap::FVector pa{};
-                E::TryGetActorLocation(a, pa);
-                void* nail = nullptr;
-                if (a && b && a != b) {
-                    const CR::Resolved r = CR::ResolveClass(L"nail_C", CR::AnyFamily(), CR::Load::Immediate);
-                    nail = r.state == CR::ClassState::Found ? E::SpawnActor(r.cls, pa) : nullptr;
-                    R::FName ka{}, kb{};
-                    const int32_t ko = R::FindPropertyOffset(R::ClassOf(a), L"Key");
-                    if (nail && ko >= 0) {
-                        std::memcpy(&ka, static_cast<uint8_t*>(a) + ko, sizeof(ka));
-                        std::memcpy(&kb, static_cast<uint8_t*>(b) + ko, sizeof(kb));
-                        BaskWrite<void*>(nail, L"actor_a", a);
-                        BaskWrite<void*>(nail, L"actor_b", b);
-                        BaskWrite(nail, L"actor_a_key", ka);
-                        BaskWrite(nail, L"actor_b_key", kb);
-                        BaskCall(nail, L"aea");
-                    }
-                }
-                UE_LOGI("[BASK] slot 1: tryGetNail (ran=%d) and a nail between the boxes (box a=%d b=%d made=%d)", asked ? 1 : 0,
-                        a ? 1 : 0, b && b != a ? 1 : 0, nail ? 1 : 0);
-            } else if (step == 4) {
+            } else if (step == 6 || step == 7) {
+                void* const box = boxNear(step == 7);
+                UE_LOGI("[BASK] slot 1: a nail into box %c by its %s (box=%d ran=%d)", step == 6 ? 'A' : 'B',
+                        step == 6 ? "nailNail" : "attach", box ? 1 : 0, nailInto(box, step == 7) ? 1 : 0);
+            } else if (step == 8) {
                 void* const nail = Tools2NearestOf(L"nail_C", at(300.f, 0.f, 30.f), 3000.f);
                 ue_wrap::FVector np{};
                 E::TryGetActorLocation(nail, np);
@@ -588,7 +605,7 @@ void BuildAskStep(coop::net::Session& session, bool host, uint64_t t) {
                             f.Set<void*>(L"actor", me);
                             f.Set<float>(L"damage", 10.f);
                         }) ? 1 : 0);
-            } else if (step == 5) {
+            } else if (step == 9) {
                 void* const wall = Tools2NearestOf(L"customWall_C", at(0.f, 400.f, 0.f), 300.f);
                 UE_LOGI("[BASK] slot 1: a hit on the wall (found=%d ran=%d)", wall ? 1 : 0,
                         BaskCall(wall, L"addDamage", [&](ue_wrap::ParamFrame& f) {
@@ -618,7 +635,7 @@ void BuildAskStep(coop::net::Session& session, bool host, uint64_t t) {
             host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), count(L"customWall_unfinished_C"),
             count(L"customWall_C"), count(L"poster_C") + count(L"poster_c_C"), count(L"prop_poster_C"), count(L"nail_C"),
             static_cast<double>(health));
-    if (host && t >= 102000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 102000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=omegahold: an Omega's carried object and murder mode, and a client's take_object
@@ -627,8 +644,7 @@ void BuildAskStep(coop::net::Session& session, bool host, uint64_t t) {
 // back); 80 s kill. Every peer, each 2 s from 50 s (`[OHOLD]`): the Omega's held object, whether it is attached to it,
 // murder mode, and the hand's item.
 bool OmegaHoldMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "omegahold";
-    return v;
+    return ArmIs("omegahold");
 }
 
 }  // namespace coop::dev::entity_probe::detail

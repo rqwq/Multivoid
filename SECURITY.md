@@ -26,14 +26,14 @@ would rather stay anonymous. If a report shows people are actively at risk, it j
 **In scope** — anything in this repository and the services it talks to:
 
 - the mod itself (`main.dll`) — the network layer, the save transfer, the message parsers,
-  the authority checks, the overlay
+  the authority checks, the in-game screens
 - the master / signaling servers (`server/`) and `master.multivoid.dev`
 - the website and the release/installer path (a malicious update channel, a tampered artifact)
 
 **Out of scope** — report these to the people who own them, not to us:
 
 - *Voices of the Void* itself, Unreal Engine 4, and anything in a vendored dependency
-  (GameNetworkingSockets, MinHook, Dear ImGui, UE4SS)
+  (GameNetworkingSockets, MinHook, UE4SS)
 - cheating in a co-op session — see below; it is a design position, not a vulnerability
 - anything that needs the attacker to already be running code on your machine
 
@@ -73,7 +73,7 @@ attacker. Encrypting this leg is the next transport-security item on the list.
   above is where one would sit.
 - **Cheat prevention is deliberately not a feature.** Co-op is not competitive, and an
   anti-cheat layer is a different problem from an authority layer. Fixing "any peer can assert
-  anything" is on the roadmap; detecting a cheater is not.
+  anything" is work the project takes on; detecting a cheater is not.
 
 Known weaknesses are tracked privately while they are open, and described publicly once they are
 fixed — in the release notes for the build that fixes them. If you believe a specific weakness is

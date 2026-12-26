@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include "coop/session/subsystems.h"  // DisconnectEdge
+
 #include <cstdint>
 #include <string>
 
@@ -42,8 +44,8 @@ namespace coop::net { class Session; }
 // untitled_untitled's hook check ends the map for a grappling hook in the map only, not for one in the world.
 // The game's own clip check (mainGamemode_C::canBackrooms, which the player's tick asks before every clip trip) is
 // answered no for this machine's player while a visit runs and for 5 s after it, so the view's jump into the map and
-// back out is not a clip, and while the host has closed the backrooms (world.backrooms, F1's Administration > Server
-// settings): no clip is taken and no trip is sent. Open, the game's own logic answers. A visit already running ends as
+// back out is not a clip, and while the host has closed the backrooms (world.backrooms, Settings > Multiplayer: Co-op rules
+// section): no clip is taken and no trip is sent. Open, the game's own logic answers. A visit already running ends as
 // usual.
 
 namespace coop::level_visit {
@@ -62,8 +64,16 @@ void Tick();
 // A slot's occupant left: what its poses recorded is forgotten.
 void OnPeerLeft(uint8_t slot);
 
-// The session ended: a visit in progress is undone and the player put back where it clipped.
-void OnDisconnect();
+// SessionEnd: a visit in progress is undone and the player put back where it clipped. LastPeerLeft: everything is kept,
+// the trip is this machine's own and goes on. No world change needs a listener of its own: a travel out of the gameplay
+// world ends the session (the registry reaper's end of a travel), so SessionEnd finishes the visit then, and with guests
+// on the same state lives by the same rule.
+void OnDisconnect(coop::subsystems::DisconnectEdge edge);
+
+// One listener offered the caller of each QuitGame this module lets through, before it runs (a lane that must act
+// before the game ends); it refuses nothing. Game thread.
+using QuitListener = void (*)(void* caller);
+void SetQuitListener(QuitListener listener);
 
 // One of the maps a clip sends a player to (the case of the name does not matter): the visit's, which no other
 // seam refuses. Any thread.
@@ -74,9 +84,21 @@ bool IsVisitMap(const std::wstring& level);
 // machine's, and goes with the map). Game thread.
 bool InVisitedMap(void* actor);
 
+// What slot `slot`'s last pose said: its player stands below the visit floor, in a visited map. Game thread.
+bool SlotBelow(int slot);
+
 // [dev] Instruments for the drill: whether a visit is under way (its trip let through, loading or arrived), its map, and
 // how it last ended. Game thread.
 bool Visiting();
+// The pause menu's quit while this machine's player is in a dimension: the visit ends home on the next tick and the
+// quit is not a leave (coop/player/run_end_travel asks, game thread). False when no dimension visit takes it.
+bool QuitHome();
+// Where this machine's player goes back to from its visit under way (where it set off: a cave's entrance), for the
+// position a save or a profile records while it is down there. False with no visit. Game thread.
+bool ReturnSpot(float& x, float& y, float& z);
+// A death in a dimension ended the visit: where its revive puts the player (where the trip set off), taken once by
+// coop/player/death_revive in place of the bed. False when no such death is owed. Game thread.
+bool TakeDeathHome(float& x, float& y, float& z);
 std::wstring CurrentMap();
 std::wstring LastEnd();
 void* CurrentLevel();  // the visited ULevel once the player is in it, else null

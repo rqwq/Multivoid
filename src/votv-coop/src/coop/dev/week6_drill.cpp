@@ -8,13 +8,16 @@
 #include "coop/net/session.h"
 #include "coop/session/teleport_client.h"
 #include "coop/player/players_registry.h"
+#include "ue_wrap/actors/creature_look.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/reflection_props.h"
+#include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_component.h"
+#include "ue_wrap/facts/function_row.h"
 #include "ue_wrap/world/world_singleton.h"
 
 #include <windows.h>
@@ -70,6 +73,17 @@ float Float(void* obj, const wchar_t* name) {
     float v = -1.f;
     if (off >= 0) std::memcpy(&v, static_cast<const uint8_t*>(obj) + off, sizeof(v));
     return v;
+}
+
+// The grays arm counts each Gray's hum: its own `sound` event, which activates the Audio and re-arms its timer.
+UE_FACT_FN(kRowGraySound, "dev.week6_drill", L"grayTest_C", L"sound", Declared);
+constexpr int kTagGraySound = 0x57364753;   // 'W6GS'
+uint32_t g_hums = 0;
+bool g_humWatched = false;
+
+ue_wrap::script_gate::Verdict OnGraySoundPre(const ue_wrap::script_gate::Call&) {
+    ++g_hums;
+    return ue_wrap::script_gate::Verdict::Run;
 }
 
 void* Field(void* obj, const wchar_t* name) {
@@ -149,7 +163,10 @@ void Act(bool host, int slot, uint64_t t) {
             static bool s_ordered = false;
             FVector at{};
             E::TryGetActorLocation(dev[0], at);
-            const FVector to{at.X + 7000.f, at.Y, at.Z + 300.f};
+            // VOTVCOOP_WEEK6_HOLE_COVER=1: slot 1 stands at the box, by the main computer, indoors (cover from the guards).
+            static const bool s_cover = coop::config::ReadEnv("VOTVCOOP_WEEK6_HOLE_COVER") == "1";
+            const FVector to = s_cover ? FVector{g_boxAt.X, g_boxAt.Y, g_boxAt.Z + 50.f}
+                                       : FVector{at.X + 7000.f, at.Y, at.Z + 300.f};
             if (s_hostOut) {
                 UE_LOGI("[WEEK6] host: 70 m from the device at (%.0f,%.0f,%.0f) (ok=%d)", to.X, to.Y, to.Z,
                         E::SetActorLocation(me, to) ? 1 : 0);
@@ -264,10 +281,17 @@ void Report(bool host, uint64_t t) {
             void* const car = Field(ue_wrap::world_singleton::Gamemode(), L"car");
             more += L", grays=" + std::to_wstring(Live(L"grayTest_C").size()) + L", ragdoll " +
                     std::to_wstring(Bool(me, L"isRagdoll")) + L", atv zapped " + std::to_wstring(Bool(car, L"zapped"));
+            int onArm = 0, humming = 0;
+            for (void* g : Live(L"grayTest_C")) {
+                onArm += ue_wrap::creature_look::MeshOnArm(g) ? 1 : 0;
+                humming += ue_wrap::creature_look::AudioPlaying(g, L"Audio") ? 1 : 0;
+            }
+            more += L", mesh on arm " + std::to_wstring(onArm) + L", humming " + std::to_wstring(humming) + L", hums " +
+                    std::to_wstring(g_hums);
         }
         if (arm == "boars")
             for (const wchar_t* k : {L"boarInvasion_C", L"grayboar_C", L"grayboarPawn_C", L"firetank_C",
-                                     L"npc_ariral_shooter_C"})
+                                     L"npc_ariral_shooter_C", L"arirGun_shoot_C"})
                 more += std::wstring(L", ") + k + L"=" + std::to_wstring(Live(k).size());
         if (arm == "droptank" || arm == "grays" || arm == "boars") {
             for (const wchar_t* k : {L"firetankDeploy_C", L"firetank_C", L"grayboar_C"})
@@ -299,6 +323,8 @@ void Tick(coop::net::Session* session) {
         UE_LOGI("[WEEK6] drill armed arm=%s slot=%d", Arm().c_str(), slot);
     }
     const uint64_t t = Now() - g_startAt;
+    if (Arm() == "grays" && !g_humWatched)
+        g_humWatched = ue_wrap::script_gate::WatchName(kRowGraySound, kTagGraySound, &OnGraySoundPre, nullptr);
     Act(host, slot, t);
     if (Arm() == "hole") {
         for (void* o : Live(L"kavotiaShot_C")) g_shots.insert(o);

@@ -4,12 +4,15 @@
 // See coop/creatures/kerfur_convert.h.
 
 #include "coop/creatures/kerfur_convert.h"
+#include "coop/player/gamer_glow.h"
 
 #include "coop/creatures/kerfur_color_sync.h"      // a new form's colour
 #include "coop/creatures/kerfur_convert_client.h"  // the wire apply
 #include "coop/creatures/kerfur_convert_host.h"    // the converge and the request execution
 #include "coop/creatures/kerfur_entity.h"          // the resolved classes, ReleaseKerfurForEid
 #include "coop/creatures/kerfur_form_assembler.h"  // HasCapturedForm
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/element/registry.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
@@ -37,7 +40,6 @@ namespace coop::kerfur_convert {
 namespace {
 
 namespace R  = ue_wrap::reflection;
-namespace GT = ue_wrap::game_thread;
 namespace sg = ue_wrap::script_gate;
 namespace EL = coop::element;
 
@@ -195,6 +197,8 @@ sg::Verdict OnGamerUsePre(const sg::Call& c) {
     auto* s = LoadSession();
     const InlineTurnOn* const k = InlineOf(c.object);
     if (!s || !s->running() || !k) return sg::Verdict::Run;
+    static const bool redOff = coop::config::ResolveFlag(coop::config_registry::rows::kerfur_inline_use_off);
+    if (redOff) return sg::Verdict::Run;  // dev red of the sibling drill's gamer arm, never set
     const int32_t off = c.locals ? R::FindParamOffset(c.function, L"action") : -1;
     if (off < 0 || c.locals[off] != kActionTurnOn) return sg::Verdict::Run;
     if (!PointInlineSpawn(c.object, *k) || !g_spawnKerfuroFn) return sg::Verdict::Run;
@@ -309,8 +313,7 @@ void Install(coop::net::Session* session) {
     }
 
     // The verbs themselves, at the gate: a name watch fires for a collar variant's own override as for
-    // the base's. The name resolves on the game thread (kerfur_form_assembler's tick drives the gate's
-    // pending names); a refused registration is a full table, logged by the gate.
+    // the base's. The watch settles at the call; a refused registration is a full table, logged by the gate.
     const bool off = sg::WatchName(kRowDropKerfurProp, kWatchTurnOff, &OnVerbPre, &OnVerbPost);
     const bool on  = sg::WatchName(kRowSpawnKerfuro, kWatchTurnOn, &OnVerbPre, &OnVerbPost);
     bool anyInline = false;
@@ -342,7 +345,7 @@ bool TryCaptureKerfurPropDestroy(void* actor, coop::element::ElementId dyingEid)
     if (!actor) return false;
     auto* s = LoadSession();
     if (!s || !s->connected() || s->role() != coop::net::Role::Host) return false;
-    if (!g_kerfurPropClass || !GT::IsGameThread()) return false;  // the destroy seam is GT; defensive
+    if (!g_kerfurPropClass) return false;
     void* cls = R::ClassOf(actor);
     if (!cls || !R::IsDescendantOfAny(cls, &g_kerfurPropClass, 1)) return false;
     // Outside a conversion verb this prop form is simply gone, and so is its kerfur's record, or its id
@@ -365,7 +368,8 @@ bool TryCaptureKerfurPropDestroy(void* actor, coop::element::ElementId dyingEid)
 // materials' `color`. A client's copy of an Omega is inert and does not tick, so it stood black, and with the material's
 // colour at zero it could read as unseen (VOTV-MP/Multivoid#185). Here the same rainbow is written on such a copy, from
 // this machine's clock: the hue is the copy's own, as each machine's own tick would make it. It is painted 30 times a
-// second, not each frame (a paint is ~12 us), from a list of the copies refreshed twice a second.
+// second, not each frame (a paint is ~12 us), from a list of the copies made again after a birth or a death the object
+// index reports, not on a timer; a copy that ticks paints itself and is passed over at the paint.
 namespace {
 struct GamerCopy {
     void* npc;
@@ -373,9 +377,13 @@ struct GamerCopy {
     void* mesh;
 };
 std::vector<GamerCopy> g_gamerCopies;
-std::chrono::steady_clock::time_point g_gamerScanAt{}, g_gamerPaintAt{};
-constexpr auto kGamerScanGap = std::chrono::milliseconds(500);
+std::chrono::steady_clock::time_point g_gamerPaintAt{};
 constexpr auto kGamerPaintGap = std::chrono::microseconds(33333);
+bool g_gamerDirty = true;        // the list is made again at the next paint: a birth or death since, or none made yet
+bool g_gamerListening = false;
+void OnGamerBornOrGone(void*, void*, void* cls, int32_t) {
+    if (cls && cls == g_gamerNpcClass) g_gamerDirty = true;
+}
 }  // namespace
 
 void PaintGamerCopies() {
@@ -385,33 +393,22 @@ void PaintGamerCopies() {
     if (now < g_gamerPaintAt) return;
     g_gamerPaintAt += kGamerPaintGap;   // on a schedule, so it averages 30 at any frame rate above that
     if (g_gamerPaintAt < now) g_gamerPaintAt = now;
-    if (now >= g_gamerScanAt) {
-        g_gamerScanAt = now + kGamerScanGap;
+    if (!g_gamerListening)
+        g_gamerListening = ue_wrap::object_index::AddListener(
+            ue_wrap::object_index::Listener{nullptr, &OnGamerBornOrGone, &OnGamerBornOrGone});
+    if (g_gamerDirty) {
+        g_gamerDirty = false;
         g_gamerCopies.clear();
-        for (void* npc : GamerNpcs()) {
-            if (ue_wrap::engine::IsActorTickEnabled(npc)) continue;   // a copy that ticks paints itself
+        for (void* npc : GamerNpcs())
             if (void* const mesh = Field<void*>(npc, L"Mesh", nullptr))
                 g_gamerCopies.push_back(GamerCopy{npc, R::InternalIndexOf(npc), mesh});
-        }
     }
     if (g_gamerCopies.empty()) return;
-    // UE4's FLinearColor::HSVToLinearRGB with H in degrees, S 1 and V 2, as the gamer graph calls it.
-    const double seconds = std::chrono::duration<double>(now.time_since_epoch()).count();
-    const double h = std::fmod(seconds * 360.0, 360.0), c = 2.0;
-    const double x = c * (1.0 - std::fabs(std::fmod(h / 60.0, 2.0) - 1.0));
-    double r = 0, g = 0, b = 0;
-    switch (static_cast<int>(h / 60.0) % 6) {
-    case 0: r = c; g = x; break;
-    case 1: r = x; g = c; break;
-    case 2: g = c; b = x; break;
-    case 3: g = x; b = c; break;
-    case 4: r = x; b = c; break;
-    default: r = c; b = x; break;
-    }
-    const ue_wrap::FVector rgb{static_cast<float>(r), static_cast<float>(g), static_cast<float>(b)};
+    const auto color = coop::gamer_glow::ColorAt(now);
+    const ue_wrap::FVector rgb{color.R, color.G, color.B};
     static const R::FName kColor = ue_wrap::fname_utils::StringToFName(L"color");
     for (const GamerCopy& copy : g_gamerCopies) {
-        if (!R::IsLiveByIndex(copy.npc, copy.idx)) continue;
+        if (!R::IsLiveByIndex(copy.npc, copy.idx) || ue_wrap::engine::IsActorTickEnabled(copy.npc)) continue;   // it paints itself
         void* const fn = R::FindDispatchFunctionCached(R::ClassOf(copy.mesh), L"SetVectorParameterValueOnMaterials");
         ue_wrap::ParamFrame f(fn);
         if (fn && f.valid() && f.SetRaw(L"ParameterName", &kColor, sizeof(kColor)) &&
@@ -423,6 +420,7 @@ void PaintGamerCopies() {
 void OnDisconnect() {
     g_open.clear();  // game thread, as the gate callbacks and the destroy seam that read it
     g_gamerCopies.clear();
+    g_gamerDirty = true;
     g_saidEventRefusal = false;
     coop::kerfur_convert_host::OnDisconnect();
 }

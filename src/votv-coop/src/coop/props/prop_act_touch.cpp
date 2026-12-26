@@ -1,17 +1,17 @@
 // coop/props/prop_act_touch.cpp -- the Touch family (family 30 of prop_act's registry): a client's press on a prop of no state family,
 // run by the host; and the bodies of the host's alone that a client's copy never runs.
-//
+
 // 0.9.0n. A spatula's right use adds (0, 0, 300) cm/s and a spin of its player's facing times 300 deg/s to what its trace hits; a
 // spooky pumpkin's take (action 4) counts it on the gamemode's Halloween master and ends it; a food's `slice` (the kitchen knife's
 // left use) spawns its pieces and destroys it; a safe cracked or hacked unlocks and `opened` spawns its loot. Each ran on the
 // machine that did it: the flip moved one copy the host's drive put back, the pieces and the loot stood there alone. Now a client's
 // press is cancelled and asked (Apply::HostRun): the host runs it on its copy for the asker's body, inside its feedback scope, and
-// what it makes is its birth. A client's swing at a Tio is the hit lane's (coop/player/hit_intent), not asked here. A client's
-// copy of a shared prop also runs none of the host's bodies below (a dirty jar's wash, a soft physgun's tick and charge, an IGP's
-// and a gravity gun's microwave, a gray boar's drive and punch, a popcorn bag's pops): the host's result crosses as its births,
-// destroys and poses, and a copy of the client's own keeps its body. The host asks of a press what the game's own body asks of its caller: a flip's asker holds a
-// spatula, a safe is locked and its typed code is the safe's `password` (a hack types none: the asker holds a hacksaw).
-// Ported from Ghezra/Multivoid's prop verb lane.
+// what it makes is its birth.
+
+// A client's swing at a Tio is the hit lane's (coop/player/hit_intent), not asked here. A client's
+// copy of a shared prop also runs none of the host's bodies below (a dirty jar's wash by either water entry, a soft physgun's tick and charge, an IGP's
+// and a gravity gun's microwave, a gray boar's drive and punch, a popcorn bag's pops): the host's
+// result crosses as its births, destroys and poses, and a copy of the client's own keeps its body.
 
 #include "prop_act_kit.h"  // co-located private header
 
@@ -21,27 +21,38 @@
 #include "coop/element/registry.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
+#include "coop/creatures/served_player.h"
 #include "coop/player/hand_item.h"
+#include "coop/player/players_registry.h"
 #include "coop/props/prop_act_families.h"
 #include "coop/props/prop_act_judge.h"
 #include "coop/props/prop_act_request.h"
 #include "coop/props/prop_act_run.h"
 #include "coop/props/prop_act_state.h"
+#include "coop/props/prop_drop_intent.h"
+#include "coop/props/prop_echo_suppress.h"
 
 #include "ue_wrap/actors/prop_use.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/component_calls.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/reflection_props.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_attach.h"
 #include "ue_wrap/engine/hit_result.h"
 #include "ue_wrap/facts/function_row.h"
 
+#include <cstring>
 #include <optional>
 #include <string>
 #include <unordered_set>
+
+// The host asks of a press what the game's own body asks of its caller: a flip's asker holds a
+// spatula, a safe is locked and its typed code is the safe's `password` (a hack types none: the asker holds a hacksaw). An
+// armed grenade, lemonade or pipe bomb of the host's ends on the host alone: a client's copy counts down and is held one
+// step short until the host's destroy (a throw not yet answered ends untold). Ported from Ghezra/Multivoid's prop verb lane.
 
 namespace coop::prop_act_touch {
 namespace {
@@ -70,6 +81,10 @@ UE_FACT_FN(kRowSliceGib, "prop_act_touch", L"prop_bloodGib_C", L"slice", Declare
 UE_FACT_FN(kRowSafeOpened, "prop_act_touch", L"prop_safe_C", L"opened", Declared);
 // The bodies of the host's alone.
 UE_FACT_FN(kRowJarWater, "prop_act_touch", L"prop_dirtyjar_C", L"enteredTheWater", Declared);
+UE_FACT_FN(kRowJarWaterOrigin, "prop_act_touch", L"prop_dirtyjar_C", L"enterWaterOrigin", Declared);
+UE_FACT_FN(kRowStepHusk, "prop_act_touch", L"prop_bananaHusk_C", L"steppedOn", Declared);
+UE_FACT_FN(kRowStepBego, "prop_act_touch", L"prop_bego_C", L"steppedOn", Declared);
+UE_FACT_FN(kRowStepSoap, "prop_act_touch", L"prop_food_soap_C", L"steppedOn", Declared);
 UE_FACT_FN(kRowSoftTick, "prop_act_touch", L"prop_physgun_soft_C", L"ReceiveTick", Declared);
 UE_FACT_FN(kRowSoftCharge, "prop_act_touch", L"prop_physgun_soft_C", L"microwaveElec", Declared);
 UE_FACT_FN(kRowIgpMicrowave, "prop_act_touch", L"prop_igp_C", L"microwave", Declared);
@@ -78,6 +93,11 @@ UE_FACT_FN(kRowBoarTick, "prop_act_touch", L"prop_boarGray_C", L"ReceiveTick", D
 UE_FACT_FN(kRowBoarTouch, "prop_act_touch", L"prop_boarGray_C",
            L"BndEvt__prop_boarGray_Sphere_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature", Declared);
 UE_FACT_FN(kRowPopcorn, "prop_act_touch", L"prop_popcorn_C", L"microwave", Declared);
+// The fuses: the graph or tick that counts each one down (a poop or soap grenade runs the grenade's graph).
+UE_FACT_FN(kRowFuseGrenade, "prop_act_touch", L"prop_grenade_C", L"ExecuteUbergraph_prop_grenade", Declared);
+UE_FACT_FN(kRowFuseGrenadeA, "prop_act_touch", L"prop_grenade_a_C", L"ExecuteUbergraph_prop_grenade_a", Declared);
+UE_FACT_FN(kRowFuseLemonade, "prop_act_touch", L"prop_lemonade_C", L"ExecuteUbergraph_prop_lemonade", Declared);
+UE_FACT_FN(kRowFusePipe, "prop_act_touch", L"prop_pipebomb_C", L"ReceiveTick", Declared);
 constexpr int kTagBase = 0x504D5400;   // "PMT" + the watch's place
 
 // The ops (verb[0]); none takes an argument.
@@ -96,6 +116,8 @@ constexpr float kFlipUp = 300.f;     // cm/s added up
 constexpr float kFlipSpin = 300.f;   // deg/s added about the asker's facing
 constexpr const char* kDead = "a client's press on a prop runs on its own copy alone, unasked, and what it makes stands there alone";
 constexpr const char* kGateDead = "a client's copy runs a body that is the host's, and makes or moves what the host's copy made";
+constexpr const char* kStepDead = "a remote player's puppet steps on a husk, bego or soap on every machine: each punches it and kicks its copy";
+constexpr const char* kFuseDead = "a client's copy of an explosive ends by its own fuse, and can take the host's copy before it blasts";
 
 bool AskOff() {
     static const bool s = coop::config::ResolveFlag(coop::config_registry::rows::prop_act_port_ask_off);
@@ -226,10 +248,82 @@ sg::Verdict PreSafe(const sg::Call& c) {
 
 // CLIENT: a body of the host's alone, on a copy of the host's prop; a copy with no shared element id is this client's own and keeps
 // its body (a soft physgun in this player's own hand, its gravity gun that player's birth).
+// A step on a banana husk, a bego or a soap punches the stepper and kicks the item. A remote player's puppet steps too (its
+// footsteps run the game's own step), so each machine runs its own player's step alone: the stepper's machine punches its player
+// and kicks its copy, whose motion the body push carries. The red (step_own_off) lets a puppet's step run.
+sg::Verdict PreOwnStep(const sg::Call& c) {
+    static const bool off = coop::config::ResolveFlag(coop::config_registry::rows::step_own_off);
+    static R::ParamOffset sPlayer(L"player");
+    const int32_t at = c.function ? sPlayer.Of(c.function) : -1;
+    void* stepper = nullptr;
+    if (off || at < 0 || !c.locals) return sg::Verdict::Run;
+    std::memcpy(&stepper, c.locals + at, sizeof(stepper));
+    return stepper && stepper != coop::players::Registry::Get().Local() ? sg::Verdict::Cancel : sg::Verdict::Run;
+}
+
+// A gray boar's drive steers at its machine's camera: on the host it reads the player nearest the boar, a client's puppet or the
+// host, re-measured at each of its ticks (coop/creatures/served_player); a client's copy runs none of it.
+sg::Verdict PreHostOnly(const sg::Call& c);
+sg::Verdict PreBoarTick(const sg::Call& c) {
+    static const bool off = coop::config::ResolveFlag(coop::config_registry::rows::boar_serve_off);
+    ue_wrap::FVector at{};
+    if (K::IsHost() && !off && c.object && E::TryGetActorLocation(c.object, at))
+        coop::served_player::ServeNearest(c.object, at, coop::served_player::kPlayerCamera);
+    return PreHostOnly(c);
+}
+
 sg::Verdict PreHostOnly(const sg::Call& c) {
     EL::ElementId eid = EL::kInvalidId;
     if (!K::IsClient() || GateOff() || !PF::SharedTarget(c.object, EL::ElementType::Prop, eid)) return sg::Verdict::Run;
     return sg::Verdict::Cancel;
+}
+
+// ---- a fuse ----
+
+constexpr float kFuseNear = 1.0f;                 // s: the world's step is asked only for a counter under this
+constexpr float kFrameFallback = 1.0f / 30.0f;    // s: the step taken when the world's cannot be read
+
+// CLIENT: before the step that would end a copy. A copy in a hand takes it (its blast crosses as a request). A shared prop's
+// copy and a throw still queued here are held one step short of it, for the host to end: the step is refilled, not cancelled,
+// so the countdown goes on and asks again. A throw sent and not yet answered takes the step without telling the host, since a
+// held copy would stay armed for ever if the host refused the throw.
+void LastStep(void* prop, float& counter, float step) {
+    using coop::prop_drop_intent::ThrowState;
+    if (coop::hand_item::IsHandAxisActor(prop)) return;
+    EL::ElementId eid = EL::kInvalidId;
+    const bool shared = PF::SharedTarget(prop, EL::ElementType::Prop, eid);
+    const ThrowState state = shared ? ThrowState::None : coop::prop_drop_intent::StateOf(prop);
+    if (shared || state == ThrowState::Queued) {
+        counter = 2.f * step;   // one step is left after this one
+    } else if (state == ThrowState::Sent) {
+        coop::prop_echo_suppress::MarkIncomingDestroy(prop);   // its own destroy, which the host must not hear
+        UE_LOGI("prop_act_touch: CLIENT a throw the host has not answered reached its fuse's end; the host is not told");
+    }
+}
+
+// CLIENT: the step of a grenade's or a lemonade's fuse that would end the copy. Their graphs take the world's delta off
+// `timer` and blast at zero. Their other entries run on into that step, see a timer of zero or more than a step, or are a
+// press of the item in hand.
+sg::Verdict PreFuse(const sg::Call& c) {
+    if (!K::IsClient() || GateOff()) return sg::Verdict::Run;
+    float* const timer = K::FloatAt(c.object, L"timer");
+    if (!timer || !(*timer > 0.f && *timer < kFuseNear)) return sg::Verdict::Run;
+    float step = 0.f;
+    if (!E::TryGetWorldDeltaSeconds(step)) step = kFrameFallback;
+    if (*timer - step <= 0.f) LastStep(c.object, *timer, step);
+    return sg::Verdict::Run;
+}
+
+// The same for the pipe bomb, whose tick takes its own DeltaSeconds off `time`.
+sg::Verdict PreFusePipe(const sg::Call& c) {
+    if (!K::IsClient() || GateOff() || !c.locals) return sg::Verdict::Run;
+    static R::ParamOffset s_delta(L"DeltaSeconds");
+    const int32_t at = s_delta.Of(c.function);
+    float* const time = K::FloatAt(c.object, L"time");
+    if (at < 0 || !time || !(*time > 0.f)) return sg::Verdict::Run;
+    const float step = *reinterpret_cast<const float*>(c.locals + at);
+    if (*time - step <= 0.f) LastStep(c.object, *time, step);
+    return sg::Verdict::Run;
 }
 
 // ---- the host's half ----
@@ -299,7 +393,13 @@ bool ApplyHostRun(N::Session&, uint8_t slot, const N::PropActRequestPayload& req
         // Its own take, as that player's: the Halloween master counts it and the pumpkin ends (its destroy crosses).
         ok = ue_wrap::prop_use::CallActionOptionIndex(prop, body, nullptr, {}, kActTake, nullptr);
         break;
-    case kOpSlice: CC::CallParamlessNamed(prop, L"slice"); ok = true; break;   // its pieces host-born, its end the host's destroy
+    case kOpSlice:
+        // Its pieces host-born, its end the host's destroy. The sibling drill's sharknife red (prop_act_touch_slice_off)
+        // leaves the asked slice unrun.
+        if (coop::config::ResolveFlag(coop::config_registry::rows::prop_act_touch_slice_off)) break;
+        CC::CallParamlessNamed(prop, L"slice");
+        ok = true;
+        break;
     case kOpSafe:
         // Unlocked and opened once: the loot is the host's births.
         K::SetBool(prop, L"locked", false);
@@ -331,13 +431,21 @@ const PF::WatchDef kWatches[] = {
     {kRowSliceGib, kTagBase + 10, &PreSlice, "blood gib slice", kDead},
     {kRowSafeOpened, kTagBase + 11, &PreSafe, "safe opening", kDead, &PostSafe},
     {kRowJarWater, kTagBase + 12, &PreHostOnly, "dirty jar wash", kGateDead},
+    {kRowJarWaterOrigin, kTagBase + 20, &PreHostOnly, "dirty jar wash (its water origin)", kGateDead},
+    {kRowStepHusk, kTagBase + 21, &PreOwnStep, "banana husk step", kStepDead},
+    {kRowStepBego, kTagBase + 22, &PreOwnStep, "bego step", kStepDead},
+    {kRowStepSoap, kTagBase + 23, &PreOwnStep, "soap step", kStepDead},
     {kRowSoftTick, kTagBase + 13, &PreHostOnly, "soft physgun tick", kGateDead},
     {kRowSoftCharge, kTagBase + 14, &PreHostOnly, "soft physgun charge", kGateDead},
     {kRowIgpMicrowave, kTagBase + 15, &PreHostOnly, "IGP blast", kGateDead},
     {kRowGravgunCharge, kTagBase + 16, &PreHostOnly, "gravity gun charge", kGateDead},
-    {kRowBoarTick, kTagBase + 17, &PreHostOnly, "gray boar drive", kGateDead},
+    {kRowBoarTick, kTagBase + 17, &PreBoarTick, "gray boar drive", kGateDead},
     {kRowBoarTouch, kTagBase + 18, &PreHostOnly, "gray boar punch", kGateDead},
     {kRowPopcorn, kTagBase + 19, &PreHostOnly, "popcorn pops", kGateDead},
+    {kRowFuseGrenade, kTagBase + 24, &PreFuse, "grenade fuse", kFuseDead},
+    {kRowFuseGrenadeA, kTagBase + 25, &PreFuse, "grenade_a fuse", kFuseDead},
+    {kRowFuseLemonade, kTagBase + 26, &PreFuse, "lemonade fuse", kFuseDead},
+    {kRowFusePipe, kTagBase + 27, &PreFusePipe, "pipe bomb fuse", kFuseDead},
 };
 
 const PF::Family kFamily = {

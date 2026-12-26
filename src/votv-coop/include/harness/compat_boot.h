@@ -30,8 +30,12 @@ void WritePassed();
 // none is marked pending. Writes the file.
 void WriteStandDown(const std::string& why);
 
+// Whether `[dev] scan_ledger_red` names the scan row `token` (the row's name in compat_boot.cpp's table). A row whose scan is
+// itself able to refuse (FNameCtor) reads this to refuse for real, so the drill stands the mod down as a player's game would.
+bool RedArm(const char* token);
+
 // After a passing boot, every runtime tick (at the menu and in a world): when a scan was decided since the
-// engine section was written -- the overlay's after the boot, the save hook's with a session -- rewrite the
+// engine section was written -- the present's, say -- rewrite the
 // section and the file. One atomic load when nothing moved. Game thread.
 void RefreshIfScansMoved();
 

@@ -8,18 +8,25 @@
 #include "coop/mod_data/legacy_note.h"
 #include "coop/net/blob_chunks.h"  // Fnv64, the file's integrity hash
 #include "coop/save/save_transfer.h"  // HostSlot, the world the profiles belong to
+#include "coop/save/slot_lock.h"
 #include "coop/session/player_handshake.h"  // IsValidGuid
 #include "coop/text/utf8_codec.h"
+#include "l10n/l10n.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/hot_path_guard.h"   // UE_ASSERT_GAME_THREAD
 #include "ue_wrap/core/paths.h"
+#include "player_profile_sets.h"  // co-located: Follow and Forget on a named folder
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cwchar>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -42,7 +49,8 @@ struct Held {
     bool                 uncut = false;     // gathered, not yet on disk
 };
 std::unordered_map<std::string, Held> g_held;
-std::unordered_set<std::string> g_quarantined;  // stored profile unreadable: never written over
+std::unordered_set<std::string> g_quarantined;  // stored profile unreadable and not movable: never written over
+std::unordered_set<std::string> g_keepSaid;     // the copy of their old profile failed: said once
 
 // The slot whose directory holds this world's profile set on disk: the slot the world was loaded
 // from, then whichever slot a save of it was last written to. Empty while the world has no file.
@@ -77,6 +85,7 @@ void DropHeldOfAnotherWorld() {
                 "previous one dropped", g_held.size());
     g_held.clear();
     g_quarantined.clear();
+    g_keepSaid.clear();
     g_setSlot = coop::save_transfer::HostSlot();
     g_heldForSerial = serial;
     // The seams drill's red arm (never set): the new world is not announced.
@@ -85,33 +94,42 @@ void DropHeldOfAnotherWorld() {
     for (size_t i = 0; i < g_worldSubs.size(); ++i) g_worldSubs[i](serial);
 }
 
-// <mod data dir>/coop_players/<slot>, empty if a piece is missing. The slot name is the game's and
-// becomes ONE path component, so a name that could be more than one is refused.
-fs::path SlotDir(const std::wstring& slot) {
-    if (slot.empty() || slot == L"." || slot == L".." ||
-        slot.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos)
-        return {};
-    const std::wstring base = ue_wrap::paths::ModDataDir();
-    if (base.empty()) return {};
-    return fs::path(base) / L"coop_players" / slot;
+constexpr const wchar_t* kFolder = L"coop_players";
+
+// The slot name is the game's and becomes ONE path component, so a name that could be more than one is refused.
+bool OneComponent(const std::wstring& slot) {
+    return !slot.empty() && slot != L"." && slot != L".." &&
+           slot.find_first_of(L"\\/:*?\"<>|") == std::wstring::npos;
 }
 
-// <mod data dir>/coop_players/<the set's slot>/<guid>.json, empty if any piece is missing.
+// The stored sets: a folder of slots in the mod's folder, none while the mod has no folder.
+sets::Slots Stored() {
+    const std::wstring base = ue_wrap::paths::ModDataDir();
+    sets::Slots at;
+    if (!base.empty()) at.folder = fs::path(base) / kFolder;
+    return at;
+}
+
+// The folder of one slot's set, empty if a piece is missing.
+fs::path SlotDir(const std::wstring& slot) { return sets::Dir(Stored(), slot); }
+
+// <the slot's folder>/<guid>.json, empty if any piece is missing.
 fs::path PlayerFilePath(const std::string& guid) {
-    // Defence in depth (the wire boundary already validates): a GUID that is not exactly 32 hex
-    // characters never becomes a path component; an empty path makes every write no-op, so a
-    // non-hex GUID cannot traverse.
+    // Defence in depth (the wire boundary already validates): only a GUID of exactly 32 hex characters becomes a path
+    // component; for any other the path is empty and every write a no-op.
     if (!coop::player_handshake::IsValidGuid(guid)) return {};
     const fs::path dir = SlotDir(g_setSlot);
     if (dir.empty()) return {};
     return dir / (std::wstring(guid.begin(), guid.end()) + L".json");
 }
 
-// Is this one of the set's files: <32 hex>.json, or the .bak of one?
-bool IsProfileFile(const fs::path& file) {
-    std::wstring name = file.filename().wstring();
-    if (name.size() > 4 && name.compare(name.size() - 4, 4, L".bak") == 0) name.resize(name.size() - 4);
-    if (name.size() != 32 + 5 || name.compare(32, 5, L".json") != 0) return false;
+// The names of a kept original: <guid>.v3.json, and for a later, different profile <guid>.v3-<8 hex>.json.
+constexpr std::wstring_view kKeptSuffix = L".v3.json";
+constexpr std::wstring_view kKeptHashMark = L".v3-";
+
+// Whether `name` is <32 hex> followed by `suffix`.
+bool IsGuidNamed(const std::wstring& name, std::wstring_view suffix) {
+    if (name.size() != 32 + suffix.size() || std::wstring_view(name).substr(32) != suffix) return false;
     std::string guid;
     for (size_t i = 0; i < 32; ++i) {
         if (name[i] > 0x7F) return false;
@@ -120,8 +138,55 @@ bool IsProfileFile(const fs::path& file) {
     return coop::player_handshake::IsValidGuid(guid);
 }
 
-// The set's files in `dir`. False when the directory could not be read to its end: a listing cut
-// short is not the set, and a caller that removes what is "not in the set" must not act on one.
+// A profile of an older version kept beside its conversion (KeepOriginal). Never read as anyone's profile.
+bool IsKeptOriginal(const fs::path& file) {
+    const std::wstring name = file.filename().wstring();
+    if (IsGuidNamed(name, kKeptSuffix)) return true;
+    constexpr size_t kHashAt = 32 + kKeptHashMark.size(), kExtAt = kHashAt + 8;
+    if (name.size() != kExtAt + 5 || name.compare(32, kKeptHashMark.size(), kKeptHashMark) != 0 ||
+        name.compare(kExtAt, 5, L".json") != 0)
+        return false;
+    for (size_t i = kHashAt; i < kExtAt; ++i)
+        if (!std::iswxdigit(name[i])) return false;
+    return IsGuidNamed(name.substr(0, 32), L"");
+}
+
+// Is this one of the set's files: <32 hex>.json, the .bak of one, or a kept original?
+bool IsSetFile(const fs::path& file) {
+    std::wstring name = file.filename().wstring();
+    if (name.size() > 4 && name.compare(name.size() - 4, 4, L".bak") == 0) name.resize(name.size() - 4);
+    return IsGuidNamed(name, L".json") || IsKeptOriginal(file);
+}
+
+// A profile that did not read, set aside for a person to rescue: <32 hex>.json or its .bak, then
+// .unread-<digits>. It goes where the set goes, is never counted as one, written over or removed.
+bool IsUnreadAside(const fs::path& file) {
+    constexpr std::wstring_view kMark = L".unread-";
+    const std::wstring name = file.filename().wstring();
+    const size_t at = name.find(kMark);
+    if (at == std::wstring::npos) return false;
+    const std::wstring_view digits = std::wstring_view(name).substr(at + kMark.size());
+    if (digits.empty() || digits.find_first_not_of(L"0123456789") != std::wstring_view::npos) return false;
+    const std::wstring base = name.substr(0, at);
+    return IsGuidNamed(base, L".json") || IsGuidNamed(base, L".json.bak");
+}
+
+// The files that go with a set: its own, and the unreadable ones set aside.
+bool Travels(const fs::path& file) { return IsSetFile(file) || IsUnreadAside(file); }
+
+// The whole of `file`. A stream iterator stops at the first read error without setting badbit, so the bytes are checked
+// against the size the file system gave before the read.
+bool Slurp(const fs::path& file, std::string& bytes) {
+    std::error_code sizeEc;
+    const std::uintmax_t size = fs::file_size(file, sizeEc);
+    std::ifstream in(file, std::ios::binary);
+    if (!in || sizeEc) return false;
+    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return bytes.size() == size;
+}
+
+// The files in `dir` that go with a set. False when the directory could not be read to its end: a listing
+// cut short is not the set, and a caller that removes what is "not in the set" must not act on one.
 bool ProfileFilesIn(const fs::path& dir, std::vector<fs::path>& out) {
     out.clear();
     bool everyEntryAnswered = true;
@@ -132,7 +197,7 @@ bool ProfileFilesIn(const fs::path& dir, std::vector<fs::path>& out) {
         std::error_code entryEc;
         const bool regular = it->is_regular_file(entryEc);
         if (entryEc) { everyEntryAnswered = false; continue; }
-        if (regular && IsProfileFile(it->path())) out.push_back(it->path());
+        if (regular && Travels(it->path())) out.push_back(it->path());
     }
     return everyEntryAnswered && !ec;
 }
@@ -222,13 +287,8 @@ bool ReadFile(const std::string& guid, std::vector<uint8_t>& outBlob) {
     return false;
 }
 
-bool WriteFile(const std::string& guid, const std::vector<uint8_t>& blob, const std::string& nickJson) {
-    const fs::path file = PlayerFilePath(guid);
-    if (file.empty()) return false;
-    std::error_code ec;
-    // Keep the last good file as .bak before overwriting.
-    if (fs::exists(file, ec))
-        fs::copy_file(file, fs::path(file).concat(L".bak"), fs::copy_options::overwrite_existing, ec);
+// The text of a profile file holding `blob`.
+std::string FileText(const std::vector<uint8_t>& blob, const std::string& nickJson) {
     const uint64_t fnv = coop::blob_chunks::Fnv64(blob);
     const long long epoch = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
@@ -243,6 +303,18 @@ bool WriteFile(const std::string& guid, const std::vector<uint8_t>& blob, const 
     json += ",\"blob\":\"";
     json += Hex(blob);
     json += "\"}\n";
+    return json;
+}
+
+bool WriteFile(const std::string& guid, const std::vector<uint8_t>& blob, const std::string& nickJson) {
+    const fs::path file = PlayerFilePath(guid);
+    if (file.empty()) return false;
+    std::error_code ec;
+    // Keep the last good file as .bak before overwriting: a primary that does not read (this profile came from the .bak)
+    // must not take the good copy's place.
+    if (std::vector<uint8_t> good; ParseBlobFile(file, good))
+        fs::copy_file(file, fs::path(file).concat(L".bak"), fs::copy_options::overwrite_existing, ec);
+    const std::string json = FileText(blob, nickJson);
     const atomic_file::Result r =
         atomic_file::Write(file, json, atomic_file::Mode::Replace, atomic_file::Sync::ToDisk);
     if (!r.ok()) {
@@ -253,52 +325,146 @@ bool WriteFile(const std::string& guid, const std::vector<uint8_t>& blob, const 
     return true;
 }
 
-// A save of this world was written to `written`, which is not where the set stands: a quicksave
-// names a new <main>_SUB_<n> file, and a plain save made after loading a subsave names the main
-// slot (saveSlot_C::saveToSlot). That file now holds THIS world, so the directory beside it has to
-// hold this world's set and nothing else: what stood there belonged to the world the file held
-// before, and a player of that world would come back carrying items this one still has on the
-// floor. The set is copied byte for byte -- a file that does not read stays as it is there too --
-// and stands under `written` from then on. False leaves everything as it was for the next save.
-//
-// Nothing is removed before every copy has landed, and nothing at all on an answer that is not an
-// answer: a directory that cannot be asked about is not an absent one, and a listing cut short is
-// not the set. With no slot known for this world (a process never told which file it came from)
-// the lineage is unknown too, so the directory beside the written file is taken as it stands; a
-// save the host picker creates is cleared where it is created (ForgetSlot).
+enum class Keep { Written, Already, Other, Failed };
+
+// Writes `text`, a profile file holding `blob`, as `kept`, never over a file that is there. Already: the file there holds
+// that blob. Other: it holds another, or does not read. Failed: the write failed. `why` says the last two.
+Keep KeepAs(const fs::path& kept, const std::string& text, const std::vector<uint8_t>& blob, std::string& why) {
+    const atomic_file::Result r =
+        atomic_file::Write(kept, text, atomic_file::Mode::CreateOnly, atomic_file::Sync::ToDisk);
+    if (r.ok()) return Keep::Written;
+    if (!atomic_file::TargetExisted(r)) {
+        why = atomic_file::Describe(r);
+        return Keep::Failed;
+    }
+    std::vector<uint8_t> there;
+    if (ParseBlobFile(kept, there) && there == blob) return Keep::Already;
+    why = "its name holds another profile, or a file that does not read";
+    return Keep::Other;
+}
+
+// Keeps the older profile `blob` (`text` is its whole file) of `guid` in `dir` for good: as <guid>.v3.json, or beside a
+// different one there as <guid>.v3-<hash>.json. `kept` is the name it stands under, or was refused under.
+Keep KeepOriginalIn(const fs::path& dir, const std::string& guid, const std::string& text, const std::vector<uint8_t>& blob,
+                    fs::path& kept, std::string& why) {
+    const std::wstring stem(guid.begin(), guid.end());
+    kept = dir / (stem + std::wstring(kKeptSuffix));
+    const Keep done = KeepAs(kept, text, blob, why);
+    if (done != Keep::Other) return done;
+    char hex[9] = {};
+    std::snprintf(hex, sizeof(hex), "%08x", static_cast<unsigned>(coop::blob_chunks::Fnv64(blob) >> 32));
+    kept = dir / (stem + std::wstring(kKeptHashMark) + std::wstring(hex, hex + 8) + L".json");
+    return KeepAs(kept, text, blob, why);
+}
+
+// The set goes where the world was saved (sets::Follow), and stands there from then on.
 bool FollowWrittenSlot(const std::wstring& written) {
-    if (written == g_setSlot) return true;
-    const fs::path to = SlotDir(written);
+    if (!sets::Follow(Stored(), g_setSlot, written)) return false;
+    g_setSlot = written;
+    return true;
+}
+
+// Takes `dir` out from under its name and deletes nothing: renamed `<dir>.kept-<seconds>`, `-<n>` appended
+// while that name is taken. The new name, empty when the folder stays.
+fs::path PutAside(const fs::path& dir) {
+    const std::wstring stamped = dir.native() + L".kept-" + std::to_wstring(
+        std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    for (unsigned n = 0; n < 100; ++n) {
+        const fs::path to = n == 0 ? fs::path(stamped) : fs::path(stamped + L"-" + std::to_wstring(n));
+        std::error_code ec;
+        if (fs::exists(to, ec)) continue;
+        fs::rename(dir, to, ec);
+        return ec ? fs::path() : to;
+    }
+    return {};
+}
+
+// The folders a new save could neither empty nor set aside: an older world's files may stand in them, so this
+// process reads and writes nothing there.
+std::mutex g_leftMutex;
+std::vector<std::wstring> g_left;
+
+bool IsLeft(const fs::path& dir) {
+    std::lock_guard<std::mutex> hold(g_leftMutex);
+    for (const std::wstring& left : g_left)
+        if (::_wcsicmp(left.c_str(), dir.c_str()) == 0) return true;
+    return false;
+}
+
+// Records what a new save's clearing of `dir` came to. True when the folder has just become one left alone.
+bool SetLeft(const fs::path& dir, bool stayed) {
+    std::lock_guard<std::mutex> hold(g_leftMutex);
+    for (auto it = g_left.begin(); it != g_left.end(); ++it) {
+        if (::_wcsicmp(it->c_str(), dir.c_str()) != 0) continue;
+        if (!stayed) g_left.erase(it);
+        return false;
+    }
+    if (stayed) g_left.push_back(dir.native());
+    return stayed;
+}
+
+}  // namespace
+
+namespace sets {
+
+fs::path Dir(const Slots& at, const std::wstring& slot) {
+    if (!OneComponent(slot) || at.folder.empty()) return {};
+    fs::path dir = at.folder / slot;
+    if (IsLeft(dir)) return {};
+    return dir;
+}
+
+bool LeftAlone(const Slots& at, const std::wstring& slot) {
+    return OneComponent(slot) && !at.folder.empty() && IsLeft(at.folder / slot);
+}
+
+// A save of this world written under another name than the set's: a quicksave names a new <main>_SUB_<n>
+// file, and a plain save made after loading a subsave names the main slot (saveSlot_C::saveToSlot). That
+// file now holds THIS world, so the folder beside it has to hold this world's set and nothing else: what
+// stood there belonged to the world the file held before, and a player of that world would come back
+// carrying items this one still has on the floor. The set is copied byte for byte -- a file that does not
+// read stays as it is there too.
+//
+// Nothing is removed before every copy has landed, and nothing on an answer that is not an answer: a
+// folder that cannot be asked about is not an absent one, and a listing cut short is not the set. With no
+// slot known for this world (a process never told which file it came from) the lineage is unknown, so the
+// folder beside the written file is taken as it stands.
+bool Follow(const Slots& at, const std::wstring& setSlot, const std::wstring& written) {
+    if (written == setSlot) return true;
+    if (LeftAlone(at, written)) return false;  // said once, by the new save that could not clear it
+    const fs::path to = Dir(at, written);
     std::error_code ec;
     if (!to.empty()) fs::create_directories(to, ec);
     if (to.empty() || ec) {
-        UE_LOGW("player_profile: the profile directory of the slot '%ls' could not be made (%s) -- "
-                "nothing cut, everything stays for the next save", written.c_str(),
-                to.empty() ? "not a name for one directory, or no data folder" : ec.message().c_str());
+        if (!at.quiet)
+            UE_LOGW("player_profile: the profile directory of the slot '%s' could not be made (%s) -- "
+                    "nothing cut, everything stays for the next save", ue_wrap::log::Text(written).c_str(),
+                    to.empty() ? "not a name for one directory, or no data folder" : ec.message().c_str());
         return false;
     }
-    if (g_setSlot.empty()) {
-        UE_LOGI("player_profile: the world was saved to '%ls' and no slot was known for it -- its "
-                "profiles stand there from now on, the directory taken as it is", written.c_str());
-        g_setSlot = written;
+    if (setSlot.empty()) {
+        if (!at.quiet)
+            UE_LOGI("player_profile: the world was saved to '%s' and no slot was known for it -- its "
+                    "profiles stand there from now on, the directory taken as it is",
+                    ue_wrap::log::Text(written).c_str());
         return true;
     }
-    const fs::path from = SlotDir(g_setSlot);
+    const fs::path from = Dir(at, setSlot);
     const fs::file_type fromIs = from.empty() ? fs::file_type::not_found : fs::status(from, ec).type();
     if (fromIs != fs::file_type::directory && fromIs != fs::file_type::not_found) {
-        UE_LOGE("player_profile: '%ls' could not be asked about (%s) -- nothing cut, everything "
-                "stays for the next save", from.c_str(), ec.message().c_str());
+        if (!at.quiet)
+            UE_LOGE("player_profile: '%s' could not be asked about (%s) -- nothing cut, everything "
+                    "stays for the next save", ue_wrap::log::Text(from.wstring()).c_str(), ec.message().c_str());
         return false;
     }
     const bool haveFrom = fromIs == fs::file_type::directory;
-    if (haveFrom && fs::equivalent(from, to, ec)) {  // one directory under two spellings
-        g_setSlot = written;
-        return true;
-    }
+    if (haveFrom && fs::equivalent(from, to, ec)) return true;  // one directory under two spellings
     std::vector<fs::path> set, there;
     if ((haveFrom && !ProfileFilesIn(from, set)) || !ProfileFilesIn(to, there)) {
-        UE_LOGE("player_profile: the profiles under '%ls' or '%ls' could not be listed -- nothing "
-                "cut, everything stays for the next save", g_setSlot.c_str(), written.c_str());
+        if (!at.quiet)
+            UE_LOGE("player_profile: the profiles under '%s' or '%s' could not be listed -- nothing "
+                    "cut, everything stays for the next save", ue_wrap::log::Text(setSlot).c_str(),
+                    ue_wrap::log::Text(written).c_str());
         return false;
     }
     // Names compared the way the file system compares them: one file under two spellings of its
@@ -312,44 +478,101 @@ bool FollowWrittenSlot(const std::wstring& written) {
     std::unordered_set<std::wstring> names;
     for (const fs::path& file : set) {
         // Cached: the old slot keeps the intact set, so a power cut just after the copy can cost
-        // the new slot's copy and never the old one.
-        // A stream iterator stops at the first read error without setting badbit, so the bytes are
-        // checked against the size the file system gave before the read.
+        // the new slot's copy and never the old one. A kept original is never written over.
         std::string bytes;
         std::string why = "could not read";
-        {
-            std::error_code sizeEc;
-            const std::uintmax_t size = fs::file_size(file, sizeEc);
-            std::ifstream in(file, std::ios::binary);
-            if (in && !sizeEc) {
-                bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-                if (bytes.size() == size) why.clear();
+        if (Slurp(file, bytes)) {
+            why.clear();
+            std::vector<uint8_t> blob;
+            if (IsKeptOriginal(file) && ParseBlobFile(file, blob)) {
+                const std::wstring name = file.filename().wstring();  // 32 hex digits first (IsKeptOriginal)
+                std::string guid;
+                for (size_t i = 0; i < 32; ++i) guid.push_back(static_cast<char>(name[i]));
+                fs::path kept;
+                const Keep done = KeepOriginalIn(to, guid, bytes, blob, kept, why);
+                // Both names taken there: the save goes on, and the slot it came from still holds this one.
+                if (done == Keep::Other && !at.quiet)
+                    UE_LOGW("player_profile: '%s' stays beside the slot '%s' only (%s)",
+                            ue_wrap::log::Text(file.wstring()).c_str(), ue_wrap::log::Text(setSlot).c_str(), why.c_str());
+                if (done != Keep::Failed) why.clear();
+            } else {
+                // A kept original that does not read, or an unread one: copied where nothing stands.
+                const bool keeps = IsKeptOriginal(file) || IsUnreadAside(file);
+                const atomic_file::Result r = atomic_file::Write(
+                    to / file.filename(), bytes, keeps ? atomic_file::Mode::CreateOnly : atomic_file::Mode::Replace,
+                    atomic_file::Sync::Cached);
+                if (!r.ok() && !(keeps && atomic_file::TargetExisted(r))) why = atomic_file::Describe(r);
             }
         }
-        if (why.empty()) {
-            const atomic_file::Result r = atomic_file::Write(
-                to / file.filename(), bytes, atomic_file::Mode::Replace, atomic_file::Sync::Cached);
-            if (!r.ok()) why = atomic_file::Describe(r);
+        // An unread one that cannot be copied stays where it is: it holds back no set.
+        if (!why.empty() && IsUnreadAside(file)) {
+            if (!at.quiet)
+                UE_LOGW("player_profile: '%s' stays beside the slot '%s' only (%s)",
+                        ue_wrap::log::Text(file.wstring()).c_str(), ue_wrap::log::Text(setSlot).c_str(), why.c_str());
+            why.clear();
         }
         if (!why.empty()) {
-            UE_LOGE("player_profile: copying '%ls' beside the slot '%ls' failed (%s) -- nothing "
-                    "removed there, nothing cut, everything stays for the next save", file.c_str(),
-                    written.c_str(), why.c_str());
+            if (!at.quiet)
+                UE_LOGE("player_profile: copying '%s' beside the slot '%s' failed (%s) -- nothing "
+                        "removed there, nothing cut, everything stays for the next save",
+                        ue_wrap::log::Text(file.wstring()).c_str(), ue_wrap::log::Text(written).c_str(), why.c_str());
             return false;
         }
         names.insert(folded(file));
     }
     size_t removed = 0;
     for (const fs::path& stale : there)
-        if (!names.count(folded(stale)) && fs::remove(stale, ec)) ++removed;
-    UE_LOGI("player_profile: the world was saved to '%ls', its profiles stood under '%ls' -- %zu "
-            "file(s) of the set copied beside the new file, %zu left by the world that slot held "
-            "before removed", written.c_str(), g_setSlot.c_str(), set.size(), removed);
-    g_setSlot = written;
+        if (!names.count(folded(stale)) && !IsKeptOriginal(stale) && !IsUnreadAside(stale) && fs::remove(stale, ec))
+            ++removed;
+    if (!at.quiet)
+        UE_LOGI("player_profile: the world was saved to '%s', its profiles stood under '%s' -- %zu "
+                "file(s) of the set copied beside the new file, %zu left by the world that slot held "
+                "before removed", ue_wrap::log::Text(written).c_str(), ue_wrap::log::Text(setSlot).c_str(),
+                set.size(), removed);
     return true;
 }
 
-}  // namespace
+size_t Forget(const Slots& at, const std::wstring& slot) {
+    if (!OneComponent(slot) || at.folder.empty()) return 0;
+    const fs::path dir = at.folder / slot;  // not Dir(): a folder left alone is tried again by the next new save
+    coop::slot_lock::SlotLock lock;
+    std::error_code ec;
+    size_t removed = 0;
+    bool stayed = false;
+    if (!lock.Acquire(at.lockScope, slot, 0)) {
+        // Another game hosts this save: nothing is deleted, the folder leaves the name instead.
+        if (fs::status(dir, ec).type() != fs::file_type::not_found) {
+            const fs::path kept = PutAside(dir);
+            stayed = kept.empty();
+            if (!stayed && !at.quiet)
+                UE_LOGI("player_profile: the save '%s' is new and its files are held elsewhere -- %s is kept as %s",
+                        ue_wrap::log::Text(slot).c_str(), ue_wrap::log::Text(dir.wstring()).c_str(),
+                        ue_wrap::log::Text(kept.wstring()).c_str());
+        }
+    } else {
+        // A listing cut short still names files that are there, and every one of them is a stranger
+        // to a save that was just created: what it did list goes, but for an unread one, left for its rescue.
+        std::vector<fs::path> files;
+        const fs::file_type is = fs::status(dir, ec).type();
+        if (is == fs::file_type::directory) stayed = !ProfileFilesIn(dir, files);
+        else stayed = is != fs::file_type::not_found;
+        for (const fs::path& file : files) {
+            if (IsUnreadAside(file)) continue;
+            if (fs::remove(file, ec)) ++removed;
+            else if (ec) stayed = true;
+        }
+        if (removed && !at.quiet)
+            UE_LOGI("player_profile: the save '%s' is new -- %zu profile file(s) a deleted save of that "
+                    "name had left beside it removed", ue_wrap::log::Text(slot).c_str(), removed);
+    }
+    if (SetLeft(dir, stayed) && !at.quiet)
+        UE_LOGW("player_profile: the save '%s' is new, and what an older save of that name left could be neither "
+                "removed nor set aside (%s) -- this run of the game reads and writes no stored inventories under "
+                "that name", ue_wrap::log::Text(slot).c_str(), ue_wrap::log::Text(dir.wstring()).c_str());
+    return removed;
+}
+
+}  // namespace sets
 
 // Encoding is the codec's job; escaping is this site's, because the container is JSON. Raw UTF-8
 // is valid inside a JSON string, only the two structural metacharacters have to go, and they
@@ -416,34 +639,86 @@ Found Get(const std::string& guid, std::vector<uint8_t>& outBlob) {
     return onDisk ? Found::Unreadable : Found::Absent;
 }
 
-void Quarantine(const std::string& guid) {
+const char* Quarantine(const std::string& guid) {
     DropHeldOfAnotherWorld();
     g_held.erase(guid);
+    const fs::path file = PlayerFilePath(guid);
+    if (!file.empty() && !g_quarantined.count(guid)) {
+        // The name no longer ends in .json or .bak, so the set's copies and removals leave the files alone.
+        const std::wstring aside = L".unread-" + std::to_wstring(
+            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+        // Both or neither: a .bak left alone under its name would be read as the profile at a later world load.
+        const fs::path bak = fs::path(file).concat(L".bak");
+        std::error_code ec;
+        fs::rename(file, fs::path(file).concat(aside), ec);
+        const bool primaryRenamed = !ec;
+        bool moved = primaryRenamed || ec == std::errc::no_such_file_or_directory;
+        if (moved) {
+            fs::rename(bak, fs::path(bak).concat(aside), ec);
+            moved = !ec || ec == std::errc::no_such_file_or_directory;
+            if (!moved && primaryRenamed) {
+                fs::rename(fs::path(file).concat(aside), file, ec);
+                if (ec)
+                    UE_LOGE("player_profile: '%s' could not take its name back (%s)",
+                            ue_wrap::log::Text(file.wstring()).c_str(), ec.message().c_str());
+            }
+        }
+        if (moved) {
+            UE_LOGE("player_profile: the stored profile of guid=%s did NOT read -- its files are kept beside the "
+                    "set as '*%s' for recovery, and this player starts a new profile", guid.c_str(),
+                    ue_wrap::log::Text(aside).c_str());
+            return l10n::T("The saved items of %1$s could not be read, so they start again. The old file is kept in "
+                           "the Multivoid folder.");
+        }
+    }
     if (g_quarantined.insert(guid).second)
-        UE_LOGE("player_profile: the stored profile of guid=%s did NOT read -- nothing of this player "
-                "is held or written for the rest of this hosted world; the files are left as they "
-                "are for recovery", guid.c_str());
+        UE_LOGE("player_profile: the stored profile of guid=%s did NOT read and could not be moved aside -- "
+                "nothing of this player is held or written for the rest of this hosted world; its files stay "
+                "for recovery", guid.c_str());
+    return l10n::T("The saved items of %1$s could not be read, and the old file could not be set aside. They start "
+                   "again, and nothing they carry will be saved in this session.");
+}
+
+bool KeepOriginal(const std::string& guid) {
+    DropHeldOfAnotherWorld();
+    if (g_setSlot.empty()) return true;  // a world with no file (a New Game not saved yet) has no profile file
+    const fs::path file = PlayerFilePath(guid);
+    std::vector<uint8_t> blob;
+    std::string text, why = "no profile file that reads";
+    const auto held = g_held.find(guid);
+    if (held != g_held.end()) {
+        blob = held->second.blob;
+        text = FileText(blob, held->second.nick);
+    } else {
+        // The file that reads, as it stands: the primary, else its .bak.
+        fs::path source = file;
+        if (!ParseBlobFile(source, blob) && !ParseBlobFile(source.concat(L".bak"), blob)) source.clear();
+        if (!source.empty() && !Slurp(source, text)) text.clear();
+    }
+    if (!file.empty() && !text.empty()) {
+        fs::path kept;
+        std::error_code ec;
+        fs::create_directories(file.parent_path(), ec);
+        const Keep done = KeepOriginalIn(file.parent_path(), guid, text, blob, kept, why);
+        if (done == Keep::Written || done == Keep::Already) {
+            UE_LOGI("player_profile: the old profile of guid=%s is kept as '%s'%s", guid.c_str(),
+                    ue_wrap::log::Text(kept.wstring()).c_str(), done == Keep::Written ? "" : " (it was already there)");
+            return true;
+        }
+    }
+    if (g_keepSaid.insert(guid).second)
+        UE_LOGW("player_profile: the old profile of guid=%s could NOT be kept (%s) -- it is not replaced, tried again",
+                guid.c_str(), why.c_str());
+    return false;
 }
 
 void NoteLegacyFolder() {
     coop::legacy_note::Once(coop::legacy_note::LegacyFile::CoopPlayers, L"coop_players");
 }
 
-size_t ForgetSlot(const std::wstring& slot) {
-    const fs::path dir = SlotDir(slot);
-    size_t removed = 0;
-    std::error_code ec;
-    // A listing cut short still names files that are there, and every one of them is a stranger
-    // to a save that was just created: what it did list goes.
-    std::vector<fs::path> files;
-    if (!dir.empty() && fs::is_directory(dir, ec)) ProfileFilesIn(dir, files);
-    for (const fs::path& file : files)
-        if (fs::remove(file, ec)) ++removed;
-    if (removed)
-        UE_LOGI("player_profile: the save '%ls' is new -- %zu profile file(s) a deleted save of that "
-                "name had left beside it removed", slot.c_str(), removed);
-    return removed;
-}
+std::wstring ProfileDirOf(const std::wstring& slot) { return SlotDir(slot).wstring(); }
+
+size_t ForgetSlot(const std::wstring& slot) { return sets::Forget(Stored(), slot); }
 
 bool AnythingPending() {
     DropHeldOfAnotherWorld();
@@ -466,6 +741,7 @@ void MarkWorldGathered() {
 size_t CutToDisk(const std::wstring& writtenSlot) {
     DropHeldOfAnotherWorld();
     if (!FollowWrittenSlot(writtenSlot)) return 0;
+    if (sets::LeftAlone(Stored(), g_setSlot)) return 0;  // nothing is written there; what is held stays held
     size_t written = 0;
     bool dirReady = false;
     for (auto it = g_held.begin(); it != g_held.end();) {

@@ -32,7 +32,8 @@ enum class AtvRequest : uint8_t { Sit, Leave, Takeover };
 
 // HOST: a client's AtvSeat / AtvTakeover, from sender `slot` (1..kMaxPeers-1, checked by the dispatch). Judged in
 // the design's order; every judged request is answered to its sender with AtvAnswer, a request from a slot whose
-// world is not ready alone is counted and not answered.
+// world is not ready alone is counted and not answered. An AtvSeat for a passenger seat (1..3) is the passenger judge's
+// (atv_passenger_judge.h); this module's own tests judge the driver's seat only.
 void OnSeat(const coop::net::AtvSeatPayload& p, uint8_t slot);
 void OnTakeover(const coop::net::AtvTakeoverPayload& p, uint8_t slot);
 
@@ -40,11 +41,6 @@ void OnTakeover(const coop::net::AtvTakeoverPayload& p, uint8_t slot);
 // `already_seated` and `occupied`, a takeover by `seated` and `synced`. No reach, no bucket, no answer (the host
 // may cheat; it is its own authority). True when the table granted it. Called from atv_sync's Tick.
 bool JudgeLocal(coop::atv_sync::AtvEntry& e, AtvRequest req);
-
-// HOST: the host's own player's passenger sit (`sit`) or leave on `e`, judged by the table's tests only: a sit is
-// refused by `already_seated`, `occupied` and `no_driver`, a leave when the host is not the passenger. True when the
-// table took it. Called from atv_passenger's Tick.
-bool JudgeLocalPassenger(coop::atv_sync::AtvEntry& e, bool sit);
 
 // HOST: whether `slot` is the syncer a hand-back just replaced, inside the window its late block is still honest: a
 // round trip and two sends of it. AdmitBlock counts such a block `late_syncer` and the explosion request's judge
@@ -65,6 +61,7 @@ bool AdmitBlock(coop::atv_sync::AtvEntry& e, const coop::net::AtvStatePayload& p
 void RunPass(uint64_t nowMs);
 
 // The table reset: the seat empty, the syncer the host, the clocks, the stream bucket, the trap and blown marks cleared, a stamp due.
+// The passenger rows are not part of it: a rider stays when the driver goes.
 // A departure runs this alone (a neighbour leaving never cancels this machine's own request); the successor reset
 // of a repointed entry runs it with ResetRequests (the actor changed).
 void ClearTable(coop::atv_sync::AtvEntry& e);

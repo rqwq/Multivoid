@@ -1,4 +1,4 @@
-// coop/moderation/moderation.h -- host-side player-admin actions: kick, ban, unban, teleport-to-me.
+// coop/moderation/moderation.h -- host-side player-admin actions: kick, ban, unban, teleport.
 //
 // The command handlers (coop/commands/moderation_commands) are the callers, and the dispatcher
 // decides who may run them, on an offline id, and on an id no record names (the console alone):
@@ -15,8 +15,12 @@
 
 #pragma once
 
+#include "coop/text/utf8_codec.h"
+
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace coop::net {
 class Session;
@@ -60,8 +64,16 @@ inline PlayerToken TokenFor(int slot, uint16_t playerNo, uint32_t generation) {
 // What a verb did. Done: it acted. NoSession: no running hosted session. Gone: the token's player
 // is no longer in that seat. NoId: the target has no (valid) player id to key a ban on. NotBanned:
 // an unban of an id that was not banned. Failed: the verb was refused by the engine side (a
-// teleport whose host pose could not be read).
-enum class ModResult : uint8_t { Done, NoSession, Gone, NoId, NotBanned, Failed };
+// teleport the host's own body could not take). Same: a teleport whose two ends are one player.
+// NoPosition: a teleport whose destination has no readable position. Seated: a teleport whose subject occupies a
+// seat in the host's own table (a seat is left by the player, never by a move). NotMuted: an unmute
+// of an id that was not muted. HostsRecord: a guest's mute, ban or lift against a record the host made.
+// CallerSeated, NoFirmGround: a teleport to a place a guest claims, whose guest holds a seat, or whose claim is no
+// firm ground (coop/player/firm_ground).
+enum class ModResult : uint8_t {
+    Done, NoSession, Gone, NoId, NotBanned, Failed, Same, NoPosition, Seated, NotMuted, HostsRecord, CallerSeated,
+    NoFirmGround
+};
 
 // The reason a kick or a ban carries when none was typed: it rides the close and a ban's record
 // stores it.
@@ -77,15 +89,66 @@ void SetSession(coop::net::Session* session);
 // thread; logs nothing.
 bool HostedSessionRunning();
 
+// The session while a hosted session runs, else null: what a verb module beside this one (mute) acts
+// through. Game thread; logs nothing.
+coop::net::Session* HostedSession();
+
 // The slot's remote address as a ban key, or empty. An address is a ban key only when it is the
 // player's own, on a direct path: GNS clears the address of an ICE-relayed path
 // (p2p_ice.cpp:621-623) and an unknown path has none. The read is gated on `generation`, so it
 // never names a successor. Any thread.
 std::string EnforceableAddress(const coop::net::Session& s, int slot, uint32_t generation);
 
-// Disconnect the captured player; `reason` rides the close (null/empty reads kKickDefaultReason).
+// Whether a ban of a player can refuse their address too, as the question before a ban shows it. Known: the host holds
+// an address a ban can name. None: it holds none, so only the id is refused. HostDecides: a guest's case, which is never
+// told an address; the queries below answer Known or None.
+enum class AddressState : uint8_t { Known, None, HostDecides };
+// The state an address stands for: Known for one a ban can name (ban_list::IsBannableAddress). PURE.
+AddressState AddressStateFor(std::string_view address);
+// The seated player of `slot`, by the address BanPlayer would take now; None outside a hosted session. Game thread.
+AddressState AddressStateOf(int slot);
+// The record of `id` in seen_players, by the address BanOffline would take; None for an id with no record. Any thread.
+AddressState AddressStateOfRecord(const char* id);
+
+// The id the identity proof established for player `playerNo` in `slot`, read by the generation that row was born from:
+// the word a command line names that player with, seated or not. Empty when the seat has changed hands, nothing is proved
+// yet, or no hosted session runs. Game thread.
+std::string ProvedIdOf(int slot, uint16_t playerNo);
+
+// The text a kick's or a ban's close carries. A guest's holds their name and the typed reason apart, the reason empty
+// when none was typed, so the reader writes the line in their own language: the end's own sentence names nobody (MTA's
+// KickPlayer names the admin, CStaticFunctionDefinitions.cpp:11903). `makerNick` is empty for the host, whose close
+// keeps the typed reason, else the verb's default. Control characters leave both parts, so neither holds the
+// separator between them. PURE.
+inline constexpr char kMakerSeparator = '\x1f';
+inline std::string CloseText(std::string_view makerNick, std::string_view typed, std::string_view fallback) {
+    const std::string name = coop::text::SanitizeUtf8(makerNick.data(), makerNick.size());
+    const std::string reason = coop::text::SanitizeUtf8(typed.data(), typed.size());
+    if (name.empty()) return reason.empty() ? std::string(fallback) : reason;
+    return name + kMakerSeparator + reason;
+}
+
+// A close's text as its reader takes it apart. `maker` is filled only when the text holds exactly one separator with a
+// name before it, and `reason` is then what follows. Any other text has no maker and is all `reason`. Both are filtered
+// of control characters. PURE.
+struct CloseParts {
+    std::string maker;
+    std::string reason;
+};
+inline CloseParts ReadCloseText(std::string_view text) {
+    const size_t at = text.find(kMakerSeparator);
+    if (at != std::string_view::npos && text.find(kMakerSeparator, at + 1) == std::string_view::npos) {
+        CloseParts parts{coop::text::SanitizeUtf8(text.data(), at),
+                         coop::text::SanitizeUtf8(text.data() + at + 1, text.size() - at - 1)};
+        if (!parts.maker.empty()) return parts;
+    }
+    return {std::string(), coop::text::SanitizeUtf8(text.data(), text.size())};
+}
+
+// Disconnect the captured player; CloseText of `reason` (may be null or empty) rides the close. `by`, here and on the
+// two bans, is the maker's proved id, "" for the host.
 // Gone when the target has since left or been replaced -- see the token note above.
-ModResult KickPlayer(const PlayerToken& token, const char* reason);
+ModResult KickPlayer(const PlayerToken& token, const char* reason, const char* by);
 
 // KickPlayer with the end reason the kicked player sees: the same checks, the same Gone, `why` as the free detail (null
 // or empty reads kKickDefaultReason). KickPlayer is this with EndReason::KickedByHost. MTA's KickPlayer names the
@@ -107,7 +170,7 @@ ModResult KickPlayerWithReason(const PlayerToken& token, const char* why, coop::
 // NoId if it does but their identity proof has not landed. This is the whole point of the token:
 // a permanent ban is the least reversible thing the host can do, so it must never land on
 // whoever happens to hold the seat now.
-ModResult BanPlayer(const PlayerToken& token, const char* reason, bool byAddress);
+ModResult BanPlayer(const PlayerToken& token, const char* reason, bool byAddress, const char* by);
 
 // Permanently ban a player id nobody seated holds (an offline player, or one never seen here:
 // MTA bans a serial it has not seen). `id` is 32 hex digits, lowered here; NoId for anything
@@ -116,16 +179,33 @@ ModResult BanPlayer(const PlayerToken& token, const char* reason, bool byAddress
 // seated is kicked (by id only; see the BanPlayer note on MTA's wider IP kick). Who may ban an
 // id with no record is the dispatcher's rule (its GateOffline step: the console only), not this
 // verb's.
-ModResult BanOffline(const char* id, const char* reason, bool byAddress);
+ModResult BanOffline(const char* id, const char* reason, bool byAddress, const char* by);
 
-// Remove a ban. NotBanned for an id that was not banned.
-ModResult Unban(const char* playerId);
+// Remove a ban. NotBanned for an id that was not banned. `by`, here and on the two bans, is the maker's proved id,
+// "" for the host; a guest's ban holds the id alone, never an address (coop/moderation/record_maker).
+ModResult Unban(const char* playerId, const char* by);
 
-// Teleport the captured player to the host's current pose. Token-taking like the others:
-// teleporting the wrong person is not destructive, but a consistent rule is what keeps the check
-// from being forgotten where it matters. The token's generation rides the queued send too, so a
-// successor admitted after the call is never moved. Gone for a seat that changed hands; Failed
-// when the host's own pose could not be read.
-ModResult TeleportPlayerToMe(const PlayerToken& token);
+// One end of a teleport: slot 0 is the host (playerNo and generation unused); a slot from 1 is a
+// client, captured the way a PlayerToken is, from one ledger row.
+struct TeleportEnd {
+    int      slot = -1;
+    uint16_t playerNo = 0;
+    uint32_t generation = 0;
+    // A destination only: the place is a pose a guest claims, so the subject lands only on firm ground there.
+    bool     guestsClaim = false;
+};
+
+// Whether two ends are one player: the slot names the seat, and a client end that went stale is
+// refused as Gone before this is asked. PURE and thread-free.
+inline bool SameEnd(const TeleportEnd& a, const TeleportEnd& b) { return a.slot == b.slot; }
+
+// Move `subject` to where `dest` stands now. Each client end is validated like a token, against the session's
+// generation and the ledger's playerNo, and the generation is read again where the order is sent, so a successor
+// admitted after the call is never moved. In order: NoSession, Gone for a stale end, Same for one player, Seated for a
+// subject in a seat, NoPosition when the destination's pose cannot be read, then for a guest's claim CallerSeated and
+// NoFirmGround (the subject is put on the floor the host's own world holds under the claim, not at the claimed
+// height), Failed when the move was not made (the host's own body cannot take it, or the order was not sent), Done
+// once the move is made or the order is sent.
+ModResult TeleportPlayerTo(const TeleportEnd& subject, const TeleportEnd& dest);
 
 }  // namespace coop::moderation

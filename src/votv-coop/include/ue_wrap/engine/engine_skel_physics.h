@@ -30,6 +30,13 @@ bool SetAllBodiesSimulate(void* skeletalComponent, bool simulate);
 // identity.
 bool ReadComponentWorldTransform(void* sceneComponent, FTransform& out);
 
+// Where an attached spawn (UGameplayStatics::Spawn*Attached) on `sceneComponent` starts, by its EAttachLocation: 0 takes
+// `place` as an offset in the component's frame, 1 as a world point already, the snapping ones start at the component
+// itself. `place` goes in as the call's Location and comes out a world point. The call's socket is not read: the one
+// creature graph that spawns a sound this way names none. False: the component is null or gone, when the engine spawns
+// nothing, or its transform did not read.
+bool AttachedSpawnPlace(void* sceneComponent, uint8_t locationType, FVector& place);
+
 // UPrimitiveComponent::IsAnyRigidBodyAwake; false when the call did not run, `awake` then false.
 bool ReadAnyBodyAwake(void* primitiveComponent, bool& awake);
 
@@ -39,7 +46,7 @@ bool ReadAnyBodyAwake(void* primitiveComponent, bool& awake);
 bool SetCollisionResponseToChannel(void* primitiveComponent, uint8_t channel, uint8_t response);
 int GetCollisionResponseToChannel(void* primitiveComponent, uint8_t channel);
 
-// The FName of a bone, interned once (Conv_StringToName allocates); false when the name table is not ready. The overloads
+// The FName of a bone, interned once; false when the name could not be made. The overloads
 // below that take the FName skip the per-call name lookup, for a caller that reads or writes one bone on every packet.
 bool InternBoneName(const wchar_t* boneName, reflection::FName& out);
 
@@ -60,8 +67,8 @@ bool WriteBodyLinearVelocity(void* primitiveComponent, const reflection::FName& 
 // USceneComponent::K2_DetachFromComponent, every rule KeepWorld: the component stays where it is.
 bool DetachComponentKeepWorld(void* sceneComponent);
 
-// K2_AttachToComponent to `parent`, no socket, every rule SnapToTarget (the relative transform
-// becomes identity); set the wanted relative transform after it.
+// K2_AttachToComponent to `parent`, no socket: the location and the rotation snap to it (set the wanted relative ones after),
+// the scale is kept. A remote player's Mesh is drawn at 0.9 of its size, and a snapped scale would leave it at full size.
 bool AttachComponentSnapToTarget(void* sceneComponent, void* parent);
 
 // A scene component's AttachParent, read raw; null when unattached, dead or unreadable.

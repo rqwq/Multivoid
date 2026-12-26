@@ -32,8 +32,9 @@ void* GetNativeBodyMeshComponent(void* mainPlayerActor);
 void* GetComponentSkeletalMeshAsset(void* skinnedComponent);
 
 // Spawn the puppet: AmainPlayer_C with inertPawn (AutoPossessPlayer and AutoPossessAI zero,
-// input blocked), the local player's skin and AnimClass copied onto its mesh_playerVisible (the
-// class default may carry none; the game applies the skin at save load), its GameMode pointer
+// input blocked), the given skin and AnimClass copied onto its mesh_playerVisible (the class
+// default may carry no skin; the game applies it at save load; a null skin or AnimClass keeps the
+// class's own, which needs no local player), its GameMode pointer
 // nulled and the gamemode's mainPlayer restored after BeginPlay, the post-process components
 // destroyed and the first-person arms hidden. The actor, or nullptr; logs a local-vs-puppet
 // AnimBP state diff. `beforeFinish` and `ctx` go to engine::SpawnActor: the callback runs on the
@@ -42,6 +43,10 @@ void* GetComponentSkeletalMeshAsset(void* skinnedComponent);
 // destroyed, so the caller undoes what the callback set.
 void* SpawnPuppet(const FVector& loc, void* skeletalMeshAsset, void* animClass,
                   engine::BeforeFinishFn beforeFinish = nullptr, void* ctx = nullptr);
+
+// Hand in who is a puppet: the head-look state gate, which fires for every body of the shared AnimBP, writes only
+// where `isPuppetBody(ctx, actor)` is true, and writes nothing until a test is handed in. Game thread.
+void SetPuppetBodyTest(bool (*isPuppetBody)(void* ctx, void* actor), void* ctx);
 
 // The puppet's USkeletalMeshComponent (the first such child), cached per actor; nullptr if none.
 void* GetSkeletalMeshComponent(void* puppetActor);
@@ -110,6 +115,11 @@ struct PuppetHeadLookProbe {
 };
 bool ReadPuppetHeadLookProbe(void* puppetActor, PuppetHeadLookProbe& out);
 
+// How far, in degrees, the puppet's visible head is turned from `worldTarget`: the angle between the head bone's own Z axis,
+// which the AnimBP's LookAt node turns to its target, and the line from the bone to the target. False when the body has no
+// live kerfur AnimInstance or the bone does not read. Game thread.
+bool HeadLookOffDeg(void* puppetActor, const FVector& worldTarget, float& outDeg);
+
 // Diagnostic: log the live AnimInstance's key pose-driver variables off a SkeletalMeshComponent,
 // on the local body and on the puppet, to see which differs. Null-safe.
 void DumpAnimState(const wchar_t* label, void* skeletalMeshComponent);
@@ -141,6 +151,10 @@ bool ReadCharacterIsFalling(void* actor);
 // True iff `actor` is an ACharacter whose bIsCrouched is set (the crouch its own Crouch made). False on a null or dead
 // actor, or a class without the bit.
 bool ReadCharacterIsCrouched(void* actor);
+
+// The capsule half height the character's movement gives it while crouched (CrouchedHalfHeight), or 0 when it cannot be
+// read. Game thread.
+float ReadCharacterCrouchedHalfHeight(void* actor);
 
 // Whether `actor`'s CMC reports MOVE_Walking (not falling, swimming, flying or none): the state the game's
 // save test names "not in mid air". False, `walking` untouched, on a null or dead actor or CMC.

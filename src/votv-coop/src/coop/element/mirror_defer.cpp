@@ -3,6 +3,8 @@
 
 #include "coop/element/mirror_defer.h"
 
+#include "coop/dev/show_red.h"              // [dev] the creature shows drill's red arm
+
 #include "ue_wrap/engine/engine.h"          // SetActorHiddenInGame + SetActorEnableCollision
 #include "ue_wrap/engine/engine_attach.h"   // a mirror's primitives: OwnPrimitiveComponents, Get/SetComponentCollisionEnabled
 #include "ue_wrap/core/cached_obj_ref.h"
@@ -45,6 +47,10 @@ std::unordered_map<uint32_t, HiddenRec> g_hidden;
 // confirmed mirror would otherwise vanish it until quiescence. The rule
 // is: do not re-hide on the idempotent re-spawn return, for any mirror kind.
 std::unordered_set<uint32_t> g_revealed;
+// eids the host itself hides (SetHostHidden), and whether the host's collision is on where it said (SetHostSolid). Kept
+// across Arm and Reset: a re-bracketed world keeps its copies.
+std::unordered_set<uint32_t> g_hostHidden;
+std::unordered_map<uint32_t, bool> g_hostSolid;
 bool g_armed = false;
 // The dev hold of the lift and the quiescence reveal (SetLiftHold), and which of the two waits on it.
 LiftHold g_liftHold = nullptr;
@@ -65,15 +71,19 @@ void NotifyRevealed(const std::vector<uint32_t>& eids) {
 // Reveal one record: Show + restore what the hide changed of collision (Off: the actor flag back on;
 // PhysicsOnly: each primitive's value the hide found, for those still live). Liveness-gated -- a record
 // whose actor was destroyed by the quiescence sweep (a ghost) is simply dropped, never touched.
-void RevealRec(const HiddenRec& r) {
+void RevealRec(uint32_t eid, const HiddenRec& r) {
     if (!R::IsLiveByIndex(r.actor, r.idx)) return;  // swept ghost / GC'd -> nothing to reveal
-    ue_wrap::engine::SetActorHiddenInGame(r.actor, false);
+    if (!g_hostHidden.count(eid) || coop::dev::show_red::RevealsHidden())  // [dev] red reveal
+        ue_wrap::engine::SetActorHiddenInGame(r.actor, false);
     switch (r.collision) {
     case HideCollision::Keep:
         break;
-    case HideCollision::Off:
-        ue_wrap::engine::SetActorEnableCollision(r.actor, true);
+    case HideCollision::Off: {
+        const auto solid = g_hostSolid.find(eid);
+        ue_wrap::engine::SetActorEnableCollision(r.actor, coop::dev::show_red::RevealsSolid() ||  // [dev] red
+                                                              solid == g_hostSolid.end() || solid->second);
         break;
+    }
     case HideCollision::PhysicsOnly:
         for (const CompRec& c : r.comps)
             if (void* comp = c.comp.Get()) ue_wrap::engine::SetComponentCollisionEnabled(comp, static_cast<uint8_t>(c.prev));
@@ -131,6 +141,35 @@ bool HidePhysicsOnly(void* actor, std::vector<CompRec>& changed, int& primitives
 
 }  // namespace
 
+void SetHostHidden(uint32_t eid, void* actor, bool hidden) {
+    UE_ASSERT_GAME_THREAD("mirror_defer::SetHostHidden");
+    if (!actor) return;
+    if (hidden)
+        g_hostHidden.insert(eid);
+    else
+        g_hostHidden.erase(eid);
+    if (!g_hidden.count(eid)) ue_wrap::engine::SetActorHiddenInGame(actor, hidden);
+}
+
+void SetHostSolid(uint32_t eid, void* actor, bool solid) {
+    UE_ASSERT_GAME_THREAD("mirror_defer::SetHostSolid");
+    if (!actor) return;
+    g_hostSolid[eid] = solid;
+    const auto hidden = g_hidden.find(eid);
+    if (hidden != g_hidden.end() && hidden->second.collision == HideCollision::Off) return;  // the reveal gives it
+    ue_wrap::engine::SetActorEnableCollision(actor, solid);
+}
+
+void ForgetHostWords(uint32_t eid) {
+    if (!g_hostHidden.empty()) g_hostHidden.erase(eid);
+    if (!g_hostSolid.empty()) g_hostSolid.erase(eid);
+}
+
+void ForgetAllHostWords() {
+    g_hostHidden.clear();
+    g_hostSolid.clear();
+}
+
 bool OnReveal(void (*fn)(uint32_t eid)) {
     UE_ASSERT_GAME_THREAD("mirror_defer::OnReveal");
     if (!fn) return false;
@@ -147,7 +186,7 @@ void Arm() {
     // so a full teardown's dead actors are a harmless no-op. Same reveal-then-clear discipline as Reset().
     std::vector<uint32_t> revealed;
     revealed.reserve(g_hidden.size());
-    for (auto& kv : g_hidden) { RevealRec(kv.second); revealed.push_back(kv.first); }
+    for (auto& kv : g_hidden) { RevealRec(kv.first, kv.second); revealed.push_back(kv.first); }
     g_armed = true;
     g_liftWaiting = g_quiescenceWaiting = false;
     g_hidden.clear();
@@ -163,7 +202,7 @@ void Reset() {
     // dead -> liveness-gated reveal is a harmless no-op), then drop all tracking + disarm.
     std::vector<uint32_t> revealed;
     revealed.reserve(g_hidden.size());
-    for (auto& kv : g_hidden) { RevealRec(kv.second); revealed.push_back(kv.first); }
+    for (auto& kv : g_hidden) { RevealRec(kv.first, kv.second); revealed.push_back(kv.first); }
     g_armed = false;
     g_liftWaiting = g_quiescenceWaiting = false;
     g_hidden.clear();
@@ -181,7 +220,7 @@ void OnMirrorSpawned(uint32_t eid, void* actor, HideCollision collision, bool ho
         // The same actor again: the first record stands (it holds what the mirror had before any hide). A
         // different actor under this eid: the old one is shown and restored before the new one is hidden.
         if (prior->second.actor == actor && prior->second.idx == idx) return;
-        RevealRec(prior->second);
+        RevealRec(eid, prior->second);
         g_hidden.erase(prior);
     }
     ue_wrap::engine::SetActorHiddenInGame(actor, true);
@@ -228,7 +267,7 @@ void RevealConfirmedAtLift() {
     std::vector<uint32_t> revealed;
     for (auto it = g_hidden.begin(); it != g_hidden.end();) {
         if (it->second.hold) { ++it; continue; }  // local twin still visible -> wait for quiescence
-        RevealRec(it->second);
+        RevealRec(it->first, it->second);
         g_revealed.insert(it->first);
         revealed.push_back(it->first);
         it = g_hidden.erase(it);
@@ -249,7 +288,7 @@ void RevealAllSurvivorsAtQuiescence() {
     }
     std::vector<uint32_t> revealed;
     revealed.reserve(g_hidden.size());
-    for (auto& kv : g_hidden) { RevealRec(kv.second); revealed.push_back(kv.first); }
+    for (auto& kv : g_hidden) { RevealRec(kv.first, kv.second); revealed.push_back(kv.first); }
     g_hidden.clear();
     g_armed = false;
     UE_LOGI("mirror_defer: quiescence-reveal -- %zu held/tail mirror(s) shown; deferred-hide window "

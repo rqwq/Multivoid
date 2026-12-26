@@ -10,8 +10,7 @@
 #include "coop/net/wire_key_util.h"
 #include "coop/building/building_ask.h"
 #include "coop/creatures/kerfur_hold_sync.h"
-#include "coop/creatures/erie_sync.h"
-#include "coop/creatures/zombie_sync.h"
+#include "coop/creatures/erie_carry_sync.h"
 #include "coop/world/halloween_sync.h"
 #include "coop/world/easter_sync.h"
 #include "coop/world/arir_rep_sync.h"
@@ -27,7 +26,7 @@
 #include "coop/interactables/car_charger_sync.h"
 #include "coop/world/agrav_sync.h"
 #include "coop/world/anomaly_ask.h"
-#include "coop/creatures/npc_montage_relay.h"
+#include "coop/player/level_visit_cave.h"
 
 #include "ue_wrap/core/log.h"
 
@@ -63,6 +62,17 @@ void DropWay(const net::Session::ReliableMessage& m) {
 
 bool HandleForkWorldEvent(net::Session& session, const net::Session::ReliableMessage& msg) {
     switch (msg.kind) {
+    case net::ReliableKind::CaveBreatherAsk: {  // CLIENT->HOST -- a cave's kick-out (coop/player/level_visit_cave)
+        if (session.role() != net::Role::Host || msg.senderPeerSlot < 1 || msg.payloadLen != sizeof(net::CaveBreatherPayload)) {
+            UE_LOGW("event_feed: CaveBreatherAsk dropped (role, sender slot %d or length %zu)", msg.senderPeerSlot,
+                    static_cast<size_t>(msg.payloadLen));
+            break;
+        }
+        net::CaveBreatherPayload p{};
+        std::memcpy(&p, msg.payload, sizeof(p));
+        ::coop::level_visit_cave::OnBreatherAsk(static_cast<uint8_t>(msg.senderPeerSlot), p.at, p.yaw);
+        break;
+    }
     case net::ReliableKind::CameraNameAsk:
     case net::ReliableKind::CameraNameState:
     case net::ReliableKind::TvCameraAsk:
@@ -139,15 +149,6 @@ bool HandleForkWorldEvent(net::Session& session, const net::Session::ReliableMes
         ::coop::easter_sync::OnGive(p, msg.senderPeerSlot);
         break;
     }
-    case net::ReliableKind::ZombieState: {
-        if (!ToClient(session, msg)) { DropWay(msg); break; }
-        // HOST->ALL a zombie's skin and rise (coop/creatures/zombie_sync); the handler takes a client's.
-        if (msg.payloadLen != sizeof(net::ZombieStatePayload)) break;
-        net::ZombieStatePayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        ::coop::zombie_sync::OnState(p);
-        break;
-    }
     case net::ReliableKind::HalloweenPumpkins: {
         if (!ToClient(session, msg)) { DropWay(msg); break; }
         // HOST->ALL the Halloween mode's pumpkins (coop/world/halloween_sync); chunked.
@@ -186,12 +187,12 @@ bool HandleForkWorldEvent(net::Session& session, const net::Session::ReliableMes
             DropWay(msg);
             break;
         }
-        // CLIENT->HOST an act on the living Erie, HOST->CLIENT its answer (coop/creatures/erie_sync); chunked.
+        // CLIENT->HOST a take or a landing of the living Erie, HOST->CLIENT its answer (coop/creatures/erie_carry_sync); chunked.
         if (msg.payloadLen != sizeof(net::BlobChunkPayload)) break;
         net::BlobChunkPayload chunk{};
         std::memcpy(&chunk, msg.payload, sizeof(chunk));
-        if (msg.kind == net::ReliableKind::EriePlushAsk) ::coop::erie_sync::OnAskChunk(chunk, msg.senderPeerSlot);
-        else ::coop::erie_sync::OnAnswerChunk(chunk);
+        if (msg.kind == net::ReliableKind::EriePlushAsk) ::coop::erie_carry_sync::OnAskChunk(chunk, msg.senderPeerSlot);
+        else ::coop::erie_carry_sync::OnAnswerChunk(chunk);
         break;
     }
     case net::ReliableKind::BuildingAsk: {
@@ -384,19 +385,6 @@ bool HandleForkWorldEvent(net::Session& session, const net::Session::ReliableMes
             if (!p.eid || !inRange(p.hsv[0], 360.f) || !inRange(p.hsv[1], 1.f) || !inRange(p.hsv[2], 64.f)) break;
             ::coop::kerfur_color_sync::OnState(p);
         }
-        break;
-    }
-    case net::ReliableKind::NpcMontage: {
-        // HOST->ALL a creature's montage start (coop/creatures/npc_montage_relay).
-        if (session.role() == net::Role::Host || msg.payloadLen != sizeof(net::NpcMontagePayload)) {
-            UE_LOGW("event_feed: a creature montage the wrong way or of %zu bytes from slot %d -- dropping",
-                    static_cast<size_t>(msg.payloadLen), msg.senderPeerSlot);
-            break;
-        }
-        net::NpcMontagePayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        p.component[sizeof(p.component) - 1] = p.montage[sizeof(p.montage) - 1] = p.section[sizeof(p.section) - 1] = 0;
-        ::coop::npc_montage_relay::OnReliable(p);
         break;
     }
     case net::ReliableKind::ArirRepIntent: {

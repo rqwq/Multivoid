@@ -47,7 +47,7 @@ uint32_t g_swapEid = 0;          // the unfinished wall h7 builds a wall from, a
 std::wstring g_swapKey;
 
 // A mark read off the wire, kept until the op before it on the lane has been applied: a birth can be parked for its class
-// to load, a destroy held for the nail watch, a rejoined client's piece waits for its replay.
+// to load, a rejoined client's piece waits for its replay.
 struct Held {
     BS::Decoded op;
     uint64_t    atMs;
@@ -97,6 +97,8 @@ void Ok(const char* leg, uint8_t step) {
     UE_LOGI("building-state: %s ok at the mark of step %u", leg, static_cast<unsigned>(step));
 }
 
+}  // namespace
+
 // A mark for a piece that must stand.
 bool JudgeStands(const BS::Decoded& op, const char* leg) {
     void* const copy = CopyOf(op.eid);
@@ -114,6 +116,8 @@ bool JudgeStands(const BS::Decoded& op, const char* leg) {
     Ok(leg, op.mark.step);
     return true;
 }
+
+namespace {
 
 // h4: the client's own damage call on the host's wall must change nothing; decided when the call returns.
 bool JudgeOwnDamage() {
@@ -135,21 +139,25 @@ bool JudgeOwnDamage() {
     return true;
 }
 
-// h5: the destroyed wall's copy is gone.
-bool JudgeGone(const BS::Decoded& op) {
+}  // namespace
+
+// h5, the hit arms' replaced wall and the rug arm's take-up (`leg`): the destroyed piece's copy is gone.
+bool JudgeGone(const BS::Decoded& op, const char* leg) {
     void* const copy = CopyOf(op.eid);
     int standing = 0;
     std::pair<const std::wstring*, int> c{&op.mark.key, 0};
     coop::building_enrol::WalkLivePieces(&CountKey, &c);
     standing = c.second;
     if (copy || standing > 0) {
-        End(Outcome::Fail, "h5: the host destroyed the wall and its copy still stands at the mark (bound=%d, carrying the key=%d)",
-            copy ? 1 : 0, standing);
+        End(Outcome::Fail, "%s: the host destroyed the piece and its copy still stands at the mark (bound=%d, carrying the key=%d)",
+            leg, copy ? 1 : 0, standing);
         return false;
     }
-    Ok("h5", op.mark.step);
+    Ok(leg, op.mark.step);
     return true;
 }
+
+namespace {
 
 // How many live pieces carry `key`; -1 when the world could not be walked.
 int CountPieces(const std::wstring& key) {
@@ -194,17 +202,18 @@ bool JudgeSwapped(const BS::Decoded& op) {
     return JudgeStands(op, "h7");  // a missing wall, or one that differs
 }
 
-// Whether the op the mark follows has still to be applied: a piece waiting in the table, a destroy held for the nail watch,
-// or, on the rejoined client, a replay that has not settled.
+// Whether the op the mark follows has still to be applied: a piece waiting in the table, a mirror a rug step waits for or, on
+// the rejoined client, a replay that has not settled.
 bool Waits(const BS::Decoded& op) {
     if (IsRejoined() && !BA::ReplaySettled()) return true;
-    if (coop::building_apply::IsPending(op.eid)) return true;
-    // The successor's mark follows the destroy of the unfinished wall it replaced.
-    if (op.mark.step == kStepSwapWall && coop::building_apply::DestroyHeld(g_swapEid)) return true;
-    return !op.mark.present && coop::building_apply::DestroyHeld(op.eid);
+    return coop::building_apply::IsPending(op.eid) || (IsRugArm() && rug::ClientWaits(op));
 }
 
 void Judge(const BS::Decoded& op) {
+    if (IsRugArm()) {
+        rug::ClientJudge(op);
+        return;
+    }
     switch (op.mark.step) {
     case kStepUnfinished:
         JudgeStands(op, "h1");
@@ -220,7 +229,10 @@ void Judge(const BS::Decoded& op) {
         if (JudgeStands(op, "h3") && (IsPosterArm() || JudgeOwnDamage())) PS::Mark(Named("bsd-ok4").c_str());
         return;
     case kStepGone:
-        if (JudgeGone(op)) PS::Mark(Named("bsd-ok5").c_str());
+        if (JudgeGone(op, "h5")) PS::Mark(Named("bsd-ok5").c_str());
+        return;
+    case kStepReplacedGone:  // the hit arms' retry: the word carries the eid, so the host reads this wall's and no earlier one's
+        if (JudgeGone(op, "wall_hit_replaced")) PS::Mark(Named("bsd-okrep").c_str(), std::to_string(op.eid));
         return;
     case kStepSwapUnfinished:
         if (JudgeStands(op, "h7")) {
@@ -237,6 +249,9 @@ void Judge(const BS::Decoded& op) {
         return;
     case kStepLife1Done:  // the host heard h8's verdict: the first life is over, and the rejoin may go
         UE_LOGI("building-state: client life 1 done");
+        return;
+    case kStepWallHit:  // the hit arms: the wall the client's swing damaged, as the host's state and the host's mark say it is
+        if (JudgeStands(op, "wall_hit")) PS::Mark(Named("bsd-okhit").c_str());
         return;
     case kStepJoinUnfinished:
     case kStepJoinPoster:
@@ -280,7 +295,9 @@ void ClientOnMark(const BS::Decoded& op) {
     if (op.op != coop::net::kBuildingStateMark || IsNailArm()) return;
     const uint8_t step = op.mark.step;
     // The first life's marks went to the first life; the rejoin's are the join-window wall's and the survivors'.
-    const bool rejoinStep = step == kStepJoinWall || (step >= kStepJoinUnfinished && step != kStepLife1Done);
+    const bool wallStep = step == kStepJoinWall || (step >= kStepJoinUnfinished && step != kStepLife1Done &&
+                                                    step != kStepWallHit && step != kStepReplacedGone);
+    const bool rejoinStep = IsRugArm() ? step >= rug::kStepJoinFirst : wallStep;
     const bool mine = IsRejoined() ? rejoinStep : !rejoinStep;
     if (mine) g_held.push_back(Held{op, coop::net::NowMs()});
 }
@@ -293,12 +310,15 @@ void ClientTick(coop::net::Session&) {
         g_readySaid = true;
         PS::Mark(Named("bsd-ready").c_str());
         UE_LOGI("building-state: client slot %u settled its first replay", static_cast<unsigned>(coop::players::Registry::Get().LocalPeerId()));
+        if (IsRugArm() && !rug::ShowsCustomPictures()) return;
     }
-    if (IsNailArm()) nail::ClientTick();
-    else {
-        H8Tick();
-        DrainHeld();
+    if (IsNailArm()) {
+        nail::ClientTick();
+        return;
     }
+    if (IsHitArm()) hit::ClientTick();
+    else H8Tick();
+    DrainHeld();
 }
 
 }  // namespace coop::dev::building_state_drill::detail

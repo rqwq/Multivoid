@@ -4,7 +4,11 @@
 
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
+#include "coop/creatures/erie_hunt_sync.h"
+#include "coop/creatures/murderfur_sync.h"
+#include "coop/creatures/nisse_sync.h"
 #include "coop/creatures/served_player.h"
+#include "coop/element/registry.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
@@ -12,7 +16,9 @@
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/reflection_props.h"
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_component.h"
 
 #include <windows.h>
 
@@ -34,9 +40,12 @@ namespace SP = coop::served_player;
 struct Hunter {
     const wchar_t* cls;
     uint8_t seams;
+    const wchar_t* holdFlag = nullptr;   // a bool of the hunter's that, while set, keeps the player it has
+    const wchar_t* fromComp = nullptr;   // a component of the hunter's whose place the nearest is measured from, not its own
 };
 constexpr Hunter kHunters[] = {
-    {L"npc_krampus_C", static_cast<uint8_t>(SP::kPlayerPawn | SP::kMainPlayer)},
+    // Krampus's camera read is its morning despawn: gone once GetPlayerCameraManager(0) is 50 m off and it is unseen.
+    {L"npc_krampus_C", static_cast<uint8_t>(SP::kPlayerPawn | SP::kMainPlayer | SP::kPlayerCamera)},
     {L"superHolyShitAngryBunny_C", SP::kPlayerPawn},
     {L"waspSwarm_C", SP::kPlayerCharacter},
     // The Furfur (wendussy_C) is not one: it haunts one player, chosen by coop/creatures/furfur_haunt.
@@ -50,6 +59,42 @@ constexpr Hunter kHunters[] = {
     // A woken wasp nest mints a swarm each few seconds while GetPlayerCharacter(0) stands within 50 m of it: served the host
     // alone, a client by the nest drew no swarm. Served the nearest living player, the one beside it.
     {L"prop_waspnest_C", SP::kPlayerCharacter},
+    // A goose plush's hundred Rufus walk to GetPlayerCameraManager(0), grab a player within 1.5 m in clear view of that
+    // camera, and hold, bleed and hurt lib.getMainPlayer, at GetPlayerCharacter(0), until it reads dead. Served the host
+    // alone, a Rufus by a client walked to the host and its grab held and hurt the host wherever the host stood. Served
+    // the nearest living player, it walks to and grabs the one beside it; its tick's GetPlayerPawn(0), which only shows its
+    // screen overlay by the host's distance, stays the host's.
+    // While its `grabb` is set it keeps the player it holds, dead or not: the grab ends only when that player reads dead,
+    // and its tick pulls getMainPlayer into its arms for as long as `grabb` stays set, so a switch would pull and hurt another.
+    {L"rufus_C", static_cast<uint8_t>(SP::kPlayerCamera | SP::kPlayerCharacter | SP::kMainPlayer), L"grabb"},
+    // An angry Killer Birch steps toward GetPlayerPawn(0) while time runs fast (a sleep) and its step spot is unseen: served
+    // the host alone, it walked to the host while a client slept by it. Served the nearest living player.
+    {L"birch_C", SP::kPlayerPawn},
+    // The dead deer's night stalker walks to GetPlayerCameraManager(0), strikes when GetPlayerCharacter(0) is near, and
+    // hurts and punches lib.getMainPlayer: served the host alone, one by a client walked to the host and struck the host
+    // wherever the host stood. Served the nearest living player, it stalks and strikes the one beside it.
+    {L"deer_ded_C", static_cast<uint8_t>(SP::kPlayerCamera | SP::kPlayerCharacter | SP::kMainPlayer)},
+    // The cave Antibreather wanders about GetPlayerPawn(0) and sets its event by GetPlayerCameraManager(0)'s distance; its
+    // spawner mints it out of that camera's sight and ends it once GetPlayerPawn(0) is 50 m from the spawner and 25 m from
+    // it. Served the host alone, one by a client ended within seconds. Served the nearest player, it stays while one is near.
+    {L"antibreather_C", static_cast<uint8_t>(SP::kPlayerPawn | SP::kPlayerCamera)},
+    {L"antibreatherSPawner_C", static_cast<uint8_t>(SP::kPlayerPawn | SP::kPlayerCamera)},
+    // The Erie zone eats a buried garbage bag while GetPlayerPawn(0) stands within 10 m, its rise facing
+    // GetPlayerCameraManager(0) (coop/creatures/erie_hunt_sync). Served the host alone, a client by the zone woke nothing.
+    {L"erieZone_C", static_cast<uint8_t>(SP::kPlayerPawn | SP::kPlayerCamera)},
+    // The angry flesh's trail grows toward GetPlayerPawn(0) and its kill punches lib.getMainPlayer; its camera read is the
+    // host's own dizziness and stays the host's (coop/creatures/erie_hunt_sync).
+    {L"npc_angryErieFlesh_C", static_cast<uint8_t>(SP::kPlayerPawn | SP::kMainPlayer)},
+    // A Nisse ends itself each 10 s once GetPlayerCameraManager(0) is 10 m off: served the host alone, the Nisse of a client's
+    // tree ended within seconds of their birth. Served the nearest player, they stay while one is near (coop/creatures/nisse_sync).
+    {L"tomtenisse_C", SP::kPlayerCamera},
+    // The trashBase event's Ariral (arirTrasher_C, minted at the world's origin) throws the props in its `box`, the base,
+    // each second while GetPlayerPawn(0) stands 50 m or more from that box: served the host alone, it wrecked the base while
+    // a client stood in it. Served the player nearest its box, it waits while anyone is at the base.
+    {L"arirTrasher_C", SP::kPlayerPawn, nullptr, L"box"},
+    // The murderfur (murderKerfur_C, a prop the dig mints) paths to and leaps at GetPlayerPawn(0), and its tick, detect timer
+    // and spike read GetPlayerCameraManager(0): served the host alone, it hunted the host past a client beside it.
+    {L"murderKerfur_C", static_cast<uint8_t>(SP::kPlayerPawn | SP::kPlayerCamera)},
 };
 // [dev] the hunt probe's red (config_registry_rows_dev.inc): Krampus is served through GetPlayerPawn(0) alone.
 bool StabOff() {
@@ -66,17 +111,53 @@ bool NestOff() {
     static const bool s = coop::config::ResolveFlag(coop::config_registry::rows::hunt_nest_off);
     return s;
 }
+// [dev] the rufusgrab probe's red: the Rufus are not served.
+bool RufusOff() {
+    static const bool s = coop::config::ResolveFlag(coop::config_registry::rows::rufus_hunt_off);
+    return s;
+}
+// [dev] the birchgaze probe's red: the Killer Birch is not served.
+bool BirchOff() {
+    static const bool s = coop::config::ResolveFlag(coop::config_registry::rows::birch_gaze_off);
+    return s;
+}
+// [dev] the deerhunt probe's red: the dead deer's stalker is not served.
+bool DeerOff() {
+    static const bool s = coop::config::ResolveFlag(coop::config_registry::rows::hunt_deer_off);
+    return s;
+}
+// [dev] the hunt5 probe's red: the Antibreather and its spawner are not served, nor Krampus's camera read.
+bool MoreOff() {
+    static const bool s = coop::config::ResolveFlag(coop::config_registry::rows::hunt_more_off);
+    return s;
+}
 // [dev] the rockthrow probe's red: the rock thrower is not served.
+// [dev] the p5 probe's red: the trashBase Ariral is not served.
+bool TrasherOff() {
+    static const bool s = coop::config::ResolveFlag(coop::config_registry::rows::trasher_hunt_off);
+    return s;
+}
 bool RockOff() {
     static const bool s = coop::config::ResolveFlag(coop::config_registry::rows::hunt_rock_off);
     return s;
 }
+// Why a once-a-second choice and not an event: who is nearest moves with every player's step, and nothing in the game
+// announces it. Answering each read with the player nearest the hunter at that read would need served_player (upstream's
+// seam) to measure from the reading robot, not a fixed anchor (its ServeNearest), and the 3 m switch margin is a choice
+// between reads. The hunters come from the object index's own per-class lists, not a walk of the world.
 constexpr uint64_t kPeriodMs = 1000;
 constexpr float kSwitchCm = 300.f;   // a new target must be this much nearer than the one it has
 
 N::Session* g_session = nullptr;
 uint64_t g_nextAt = 0;
 uint32_t g_switches = 0;
+
+// Whether `hunter`'s bool `flag` is set.
+bool Holding(void* hunter, const wchar_t* flag) {
+    int32_t off = -1;
+    uint8_t mask = 0;
+    return R::FindBoolProperty(R::ClassOf(hunter), flag, off, mask) && (static_cast<const uint8_t*>(hunter)[off] & mask) != 0;
+}
 
 bool Distance2(void* body, const ue_wrap::FVector& at, float& out) {
     ue_wrap::FVector p{};
@@ -150,7 +231,20 @@ void ServeAll() {
         if (!SP::SeamsReady(h.seams)) continue;
         if (ArirOff() && std::wcscmp(h.cls, L"npc_arirFollower_C") == 0) continue;
         if (RockOff() && std::wcscmp(h.cls, L"rockThrower_C") == 0) continue;
+        if (TrasherOff() && std::wcscmp(h.cls, L"arirTrasher_C") == 0) continue;
         if (NestOff() && std::wcscmp(h.cls, L"prop_waspnest_C") == 0) continue;
+        if (RufusOff() && std::wcscmp(h.cls, L"rufus_C") == 0) continue;
+        if (BirchOff() && std::wcscmp(h.cls, L"birch_C") == 0) continue;
+        if (DeerOff() && std::wcscmp(h.cls, L"deer_ded_C") == 0) continue;
+        if (MoreOff() && (std::wcscmp(h.cls, L"antibreather_C") == 0 || std::wcscmp(h.cls, L"antibreatherSPawner_C") == 0))
+            continue;
+        if (!coop::murderfur_sync::Active() && std::wcscmp(h.cls, coop::murderfur_sync::kMurderfurClass) == 0) continue;
+        if (!coop::nisse_sync::LookActive() && std::wcscmp(h.cls, coop::nisse_sync::kNisseClass) == 0) continue;
+        if (!coop::erie_hunt_sync::Active() &&
+            (std::wcscmp(h.cls, L"erieZone_C") == 0 || std::wcscmp(h.cls, coop::erie_hunt_sync::kAngerClass) == 0))
+            continue;
+        uint8_t seams = StabOff() ? static_cast<uint8_t>(h.seams & ~SP::kMainPlayer) : h.seams;
+        if (MoreOff() && std::wcscmp(h.cls, L"npc_krampus_C") == 0) seams = static_cast<uint8_t>(seams & ~SP::kPlayerCamera);
         s_found.clear();
         void* const base = ue_wrap::object_index::IsSeeded() ? ue_wrap::object_index::ClassByName(h.cls) : nullptr;
         if (!base) continue;
@@ -161,15 +255,26 @@ void ServeAll() {
             if (!a || !R::IsLive(a) || R::NameStartsWith(R::NameOf(a), L"Default__") ||
                 !ue_wrap::engine::TryGetActorLocation(a, at))
                 continue;
+            if (h.fromComp) {
+                const int32_t off = R::FindPropertyOffset(R::ClassOf(a), h.fromComp);
+                void* const comp = off >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(a) + off) : nullptr;
+                if (!comp || !R::IsLive(comp) || !ue_wrap::engine::TryGetComponentLocation(comp, at)) continue;
+            }
             const uint8_t had = SP::ServedSlot(a);
+            // An Ariral with no element is the host's own (the treehouse's slapper), which no guest sees: it stays the host's.
+            if (had == 0 && std::wcscmp(h.cls, L"npc_arirFollower_C") == 0 &&
+                coop::element::Registry::Get().EidForActor(a) == coop::element::kInvalidId)
+                continue;
+            if (h.holdFlag && had != 0 && Holding(a, h.holdFlag)) continue;
             float d2[N::kMaxPeers];
             for (uint8_t slot = 0; slot < N::kMaxPeers; ++slot)
                 if (!Distance2(BodyOf(slot), at, d2[slot])) d2[slot] = -1.f;
             const uint8_t want = Choose(had, d2);
             if (want == had) continue;
             if (want == 0) SP::Unserve(a);
-            else if (!SP::Serve(a, want, StabOff() ? static_cast<uint8_t>(h.seams & ~SP::kMainPlayer) : h.seams)) continue;
+            else if (!SP::Serve(a, want, seams)) continue;
             ++g_switches;
+            if (std::wcscmp(h.cls, coop::erie_hunt_sync::kAngerClass) == 0) coop::erie_hunt_sync::OnAngerServed(a, want);
             UE_LOGI("hunt_target: HOST %ls hunts %s%u", h.cls, want ? "slot " : "the host ", static_cast<unsigned>(want));
         }
     }

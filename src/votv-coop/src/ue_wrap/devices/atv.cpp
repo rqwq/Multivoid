@@ -207,13 +207,29 @@ bool IsAtv(void* obj) {
     return cls && R::IsDescendantOfAny(cls, &atvCls, 1);
 }
 
+bool IsWitchBroom(void* obj) {
+    constexpr int kMaxHops = 16;
+    void* cls = obj ? R::ClassOf(obj) : nullptr;
+    for (int hop = 0; cls && hop < kMaxHops; ++hop, cls = R::SuperStructOf(cls))
+        if (R::NameEquals(R::NameOf(cls), L"car1_witch_C")) return true;
+    return false;
+}
+
 size_t ForEachAtv(void (*fn)(void* ctx, void* actor, int32_t idx), void* ctx) {
     if (!fn) return 0;
-    // The classes first: the instance walk does not run from inside the class walk.
-    std::vector<void*> classes;
-    object_index::ForEachClass([](void* c, void* cls, void* anyInstance) {
-        if (IsAtv(anyInstance)) static_cast<std::vector<void*>*>(c)->push_back(cls);
-    }, &classes);
+    // The classes first: the instance walk does not run from inside the class walk. The class walk (~1.5 ms) is taken
+    // again only when the class set moves (a class gaining its first instance or losing its last).
+    static std::vector<void*> classes;
+    static uint64_t s_version = ~0ull;
+    if (const uint64_t v = object_index::ClassSetVersion(); v != s_version) {
+        classes.clear();
+        size_t unreadable = 0;
+        object_index::ForEachClass([](void* c, void* cls, void* anyInstance) {
+            if (IsAtv(anyInstance)) static_cast<std::vector<void*>*>(c)->push_back(cls);
+        }, &classes, &unreadable);
+        // Kept only when whole: a class still loading, the ATV's own or another, is met by the next call.
+        s_version = unreadable == 0 && AtvClass() ? v : ~0ull;
+    }
     struct Walk { void (*fn)(void*, void*, int32_t); void* ctx; size_t loading; } walk{fn, ctx, 0};
     for (void* cls : classes) {
         object_index::ForEachInstance(cls, [](void* p, void* obj, int32_t idx) {
@@ -451,28 +467,6 @@ bool ReadTpLocation(void* atv, FVector& out) {
     if (!atv || g_tpOff < 0) return false;
     void* tp = *reinterpret_cast<void* const*>(reinterpret_cast<const char*>(atv) + g_tpOff);
     return tp && engine::TryGetComponentLocation(tp, out);
-}
-
-bool TeleportRig(void* atv, const FVector& loc, const FRotator& rot) {
-    if (!atv || !EnsureResolved()) return false;
-    // The memoised lookup, on the rig's own class: a warp comes at up to 20 Hz and a hit renders no
-    // name, and the answer is held by slot and serial, so a class a world change replaced is asked
-    // again and a miss is held as a miss while its class lives.
-    void* const fn = R::FindDispatchFunctionCached(R::ClassOf(atv), L"teleportVehicle");
-    if (!fn) {
-        static bool sWarned = false;
-        if (!sWarned) {
-            sWarned = true;
-            UE_LOGE("atv: teleportVehicle unresolved -- the rig can never be warped; "
-                    "a mirror that drifts past the threshold will not be re-placed");
-        }
-        return false;
-    }
-    ParamFrame f(fn);
-    if (!f.valid()) return false;
-    f.Set<FVector>(L"NewLocation", loc);
-    f.Set<FRotator>(L"NewRotation", rot);
-    return Call(atv, f);
 }
 
 const char* SpawnFailText(SpawnFail why) {

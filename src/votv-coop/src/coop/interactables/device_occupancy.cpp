@@ -261,7 +261,7 @@ void ForceExitLocal(void* local, const std::wstring& key, uint8_t holder, LoseWh
 // counted, and a refusal is due once one has run since the interface was entered. Other devices exit at once.
 uint32_t g_enterSerial = 0;  // the Enters of the local player's shown interface run so far
 uint32_t g_edgeSerial = 0;   // g_enterSerial when the local player's interface was last entered
-bool g_enterWatched = false;
+bool g_enterTried = false;
 
 // Only an Enter of the interface the local player shows counts: another terminal's (a kept host terminal) is not its entry.
 void OnConsoleEnterPost(const sg::Call& c) {
@@ -270,9 +270,9 @@ void OnConsoleEnterPost(const sg::Call& c) {
 }
 
 void WatchConsoleEnter() {
-    if (g_enterWatched) return;
-    g_enterWatched = sg::WatchName(kRowConsoleEnter, kTagConsoleEnter, nullptr, OnConsoleEnterPost);
-    if (!g_enterWatched)
+    if (g_enterTried) return;
+    g_enterTried = true;
+    if (!sg::WatchName(kRowConsoleEnter, kTagConsoleEnter, nullptr, OnConsoleEnterPost))
         UE_LOGW("device_occupancy: the SAT terminal's Enter watch did not register -- a refused console's exit never comes");
 }
 
@@ -670,7 +670,11 @@ uint16_t DriversOf(const wchar_t* key) {
 
 }  // namespace dev
 
-void OnDisconnect() {
+void OnDisconnect(coop::subsystems::DisconnectEdge edge) {
+    // The host's last client left and the session lives on. Each leaver's rows, its dead and fall bits and its cooldown
+    // markers went with its slot (OnDisconnectForSlot), so every record, row, driver and pending exit still standing is
+    // the host's own.
+    if (edge == coop::subsystems::DisconnectEdge::LastPeerLeft) return;
     desk_fsm_hold::ForgetAllDead();
     claim_table::Clear();
     CloseAll(nullptr, false);

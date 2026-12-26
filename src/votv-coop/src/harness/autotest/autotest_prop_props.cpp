@@ -13,7 +13,7 @@
 #include "harness/autotest/peer_signal.h"
 #include "harness/session_runtime.h"
 
-#include "coop/comms/chat_feed.h"
+#include "coop/notice/hint_feed.h"
 #include "coop/config/config.h"
 #include "coop/dev/drill_hand.h"
 #include "coop/dev/drill_props.h"
@@ -162,12 +162,11 @@ bool CopyLive(uint32_t eid) {
     return live;
 }
 
-// How many lines of this peer's feed carry `text`.
+// How many refusal rows the hint feed raised on this peer that carry `text` (the tool's refusals are the hint feed's). The ring is the
+// game thread's.
 int NoticeCount(const char* text) {
     int n = 0;
-    coop::chat_feed::ForEachRow([&](const coop::chat_feed::RowView& r) {
-        if (r.line.find(text) != std::string_view::npos) ++n;
-    });
+    OnGameThread([&] { n = coop::hint_feed::CountEmitted(text); });
     return n;
 }
 
@@ -432,7 +431,7 @@ void LeaveForRejoin() {
     PS::Await("host_ack", 60);
     OnGameThread([] {
         auto& s = harness::session_runtime::Session();
-        if (s.running()) coop::net_pump::FleeAfterNativeMenuTravel(s, "prop-props: life 1 leaves for the rejoin");
+        if (s.running()) coop::net_pump::FleeAfterGameTravel(s, "prop-props: life 1 leaves for the rejoin");
     });
     PS::WaitFor("this life's session stopped", 15, [] { return !harness::session_runtime::Session().running(); }, false);
 }

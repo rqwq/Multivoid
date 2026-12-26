@@ -17,6 +17,7 @@
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/hot_path_guard.h"
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/engine/engine.h"
@@ -50,10 +51,7 @@ constexpr int kTagMakeAttachments = 0x484B4D41;  // 'HKMA'
 UE_FACT_FN(kRowMakeAttachments, "hook_constraint", L"hook_C", L"makeAttachments", Declared);
 
 std::atomic<coop::net::Session*> g_session{nullptr};
-bool     g_watchRegistered = false;
-bool     g_watchSettled    = false;
-bool     g_saidWatchFail   = false;
-uint64_t g_nextWatchMs     = 0;   // the watch is asked about at most once a second
+bool     g_watchTried = false;
 
 // The reach a bite is allowed from the sender's body: the anchor arbiter's number, generous on
 // purpose -- a thrown hook is a ballistic arc and the flesh variant's cable is a hundred metres
@@ -66,11 +64,6 @@ constexpr float kBiteReachUU = 6000.f;
 constexpr float kMaxBiteLocalUU = 2000.f;
 
 coop::net::Session* Session() { return g_session.load(std::memory_order_acquire); }
-
-uint64_t NowMs() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
 
 bool Finite3(float a, float b, float c) {
     return std::isfinite(a) && std::isfinite(b) && std::isfinite(c);
@@ -106,12 +99,17 @@ void OnMakeAttachmentsPost(const sg::Call& c) {
     const H::Kind kind = H::KindOf(c.object);
     if (kind == H::Kind::Count) return;
     const unsigned k = static_cast<unsigned>(kind);
-    // Unpaced: the hook body that just ran is the proof the class is loaded, and a tie left standing
-    // for want of a resolve is the divergence this watch exists to prevent.
-    if (!H::ResolveNow()) {
-        UE_LOGW("hook_constraint: a tie on %p was built before the hook members resolved -- left "
-                "standing", c.object);
-        return;
+    // The hook body that just ran is the proof the class is loaded, and a tie left standing for want
+    // of a resolve is the divergence this watch exists to prevent. The index trails the engine by a few
+    // drains after a level load, so a class the engine has loaded may not be listed yet: apply what the
+    // engine has announced (this is no drain, so the call may run), and the group's ready runs inside it.
+    if (!H::EnsureResolved()) {
+        ue_wrap::object_index::DrainAll();
+        if (!H::EnsureResolved()) {
+            UE_LOGW("hook_constraint: a tie on %p was built before the hook members resolved -- left "
+                    "standing", c.object);
+            return;
+        }
     }
     if (H::BreakConstraint(c.object)) {
         UE_LOGI("hook_constraint: CLIENT released the tie on hook %p kind=%u -- the constraint "
@@ -122,43 +120,22 @@ void OnMakeAttachmentsPost(const sg::Call& c) {
     }
 }
 
-// Register the watch, then ask the gate to resolve its name until it is live or settled dead. At most
-// once a second: a registration the gate refuses is said once, and asked again at that pace.
+// Register the watch once: a refusal is final for this game build, said once.
 void EnsureWatch() {
-    if (g_watchSettled) return;
-    // The gate arms at boot or never: asked again, a gate that is not installed refuses the same way
-    // for the life of the process.
-    if (!sg::IsInstalled()) {
-        g_watchSettled = true;
-        UE_LOGE("hook_constraint: the script gate is not installed -- no makeAttachments watch this "
-                "process, so a client's hook keeps its own constraint and a prop it hooks diverges");
+    if (g_watchTried) return;
+    g_watchTried = true;
+    // The post judges a hook by its class's name; a refused mint is final, as is a refused watch.
+    if (!H::ResolveNames()) {
+        UE_LOGE("hook_constraint: the hook names did not resolve -- no makeAttachments watch this process, so a "
+                "client's hook keeps its own constraint and a prop it hooks diverges");
         return;
     }
-    const uint64_t now = NowMs();
-    if (now < g_nextWatchMs) return;
-    g_nextWatchMs = now + 1000;
-    // The post judges a hook by its class's name, which is minted before any hook class has loaded.
-    if (!H::ResolveNames()) return;
-    if (!g_watchRegistered)
-        g_watchRegistered = sg::WatchName(kRowMakeAttachments, kTagMakeAttachments, nullptr, &OnMakeAttachmentsPost);
-    if (!g_watchRegistered) {
-        if (!g_saidWatchFail) {
-            g_saidWatchFail = true;
-            UE_LOGW("hook_constraint: the gate did not take the makeAttachments watch -- asked again each second");
-        }
-        return;
-    }
-    sg::ResolvePendingNames();
-    if (sg::NameWatchLive(kRowMakeAttachments, kTagMakeAttachments)) {
-        g_watchSettled = true;
-        UE_LOGI("hook_constraint: installed -- a script-gate watch on hook_C::makeAttachments (a client "
-                "breaks every hook tie in the frame that builds it; the host builds a client's tie on "
-                "its mirror)");
-    } else if (sg::NameWatchSettled(kRowMakeAttachments, kTagMakeAttachments)) {
-        g_watchSettled = true;
-        UE_LOGE("hook_constraint: the makeAttachments watch is dead -- a client's hook keeps its own "
-                "constraint this session, so a prop it hooks is pulled on that client alone and diverges");
-    }
+    if (sg::WatchName(kRowMakeAttachments, kTagMakeAttachments, nullptr, &OnMakeAttachmentsPost))
+        UE_LOGI("hook_constraint: the watch on hook_C::makeAttachments is registered (a client breaks every hook tie in "
+                "the frame that builds it; the host builds a client's tie on its mirror)");
+    else
+        UE_LOGE("hook_constraint: the gate refused the makeAttachments watch -- a client's hook keeps its own "
+                "constraint, so a prop it hooks is pulled on that client alone and diverges");
 }
 
 }  // namespace
@@ -166,11 +143,6 @@ void EnsureWatch() {
 void Install(coop::net::Session* session) {
     if (!GT::IsGameThread()) return;
     g_session.store(session, std::memory_order_release);
-    EnsureWatch();
-}
-
-void Tick() {
-    if (!GT::IsGameThread()) return;
     EnsureWatch();
 }
 

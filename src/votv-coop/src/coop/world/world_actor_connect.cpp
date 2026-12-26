@@ -15,7 +15,7 @@
 #include "coop/items/coingun_sync.h"   // the coin birth value
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
-#include "coop/session/subsystems.h"  // DisconnectEdge
+#include "coop/session/disconnect_edge.h"
 
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
@@ -70,7 +70,6 @@ void OnDisconnect(coop::subsystems::DisconnectEdge edge) {
         UE_LOGI("world-actor: drained %zu WorldActor element(s) (%zu host release-only, %zu client "
                 "mirror(s); K2 on %zu live mirror actor(s))", total, nHost, nMirrors, nK2);
     detail::ClearHostReverseMap();
-    detail::ClearIncomingClass();
 }
 
 void QueueConnectBroadcastForSlot(int peerSlot) {

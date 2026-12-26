@@ -8,12 +8,15 @@
 #include "container_route_drill_detail.h"
 #include "drive_drill_verbs.h"  // Pocket: the host player's own verb (co-located private header)
 
+#include "coop/dev/container_fixture.h"
 #include "coop/dev/drill_chat.h"
+#include "coop/notice/hint_feed.h"
 #include "coop/element/registry.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/puppet_drive.h"
 #include "coop/player/remote_player.h"
+#include "coop/session/rig_verdict.h"
 #include "coop/props/container_act_host.h"
 #include "coop/props/container_act_state.h"
 #include "coop/props/container_contents_io.h"
@@ -33,6 +36,7 @@
 
 #include <windows.h>
 
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -47,6 +51,7 @@ namespace ci = ue_wrap::container_inventory;
 namespace DC = coop::dev::drill_chat;
 namespace CC = coop::props::container_contents_sync;
 namespace RD = coop::dev::container_route_drill::detail;
+namespace CF = coop::dev::container_fixture;
 namespace AH = coop::props::container_act_host;
 namespace AS = coop::props::container_act_state;
 namespace CV = ue_wrap::container_view;
@@ -85,6 +90,7 @@ uint64_t g_hNextMs = 0;      // the host checks four times a second, not every f
 int      g_hSub = 0;         // the interleave's own step
 uint32_t g_hP2Base = 0;      // putowed phase 2: restore_owed when the put was given up
 uint64_t g_hSubMs = 0;       // and the time it was entered (the grant's, for putdeadline and putowed)
+uint64_t g_hHintsFrom = 0;   // putreserved: the hint feed's newest row before the host's press; the busy line is one raised after it
 ue_wrap::CachedObjRef g_hTarget, g_hItem, g_hItem2, g_hItem3;
 int      g_hCount0 = -1;     // the target's record count at the fixture line
 int      g_hClientOk = -1;
@@ -100,6 +106,18 @@ FVector Place(const FVector& at, const FVector& fwd, float ahead, float side) {
 }
 
 bool EidBound(uint32_t eid) { return eid != static_cast<uint32_t>(coop::element::kInvalidId); }
+
+// The arm measured nothing: a time bound passed on an event that did not come. The rig's INVALID line, then the drill's end.
+void Invalid(const char* fmt, ...) {
+    char buf[320];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    UE_LOGW("[CI-DRILL] host %s INVALID: %s", ArmName(), buf);
+    coop::rig_verdict::Say("container-intent", coop::rig_verdict::Outcome::Invalid, "%s", buf);
+    Finish();
+}
 
 // The host's fixture beside the client's puppet: the target 600 cm ahead, then what the arm needs the client to take.
 // False, with the FAIL printed, when a class does not load or an actor does not spawn.
@@ -122,6 +140,8 @@ bool SpawnFixture(const FVector& at, const FVector& fwd) {
     case Arm::PutFood:   itemPath = kFoodPath; itemCls = ue_wrap::asset_load::LoadObjectByPath(itemPath); break;
     case Arm::PutNested:
     case Arm::PutEmpty:  itemPath = kBoxPath; itemCls = ue_wrap::asset_load::LoadObjectByPath(itemPath); break;   // the gembox
+    case Arm::PutList:
+    case Arm::PutZip:    itemPath = kZipPath; itemCls = ue_wrap::asset_load::LoadObjectByPath(itemPath); break;
     default:
         if (!PutHasItem(arm)) return true;   // the hand arms take a drive by the player's own verb
         itemCls = R::FindClass(RD::kDriveClass);
@@ -137,8 +157,10 @@ bool SpawnFixture(const FVector& at, const FVector& fwd) {
         return false;
     }
     g_hItem.Set(item);
-    if (arm == Arm::PutDeadline || arm == Arm::PutJoin) {   // the next put of the lapsed sender, the joiner's put: a second item
-        void* item2 = E::SpawnActor(itemCls, Place(at, fwd, kItemAheadCm, -kItemSideCm));
+    if (arm == Arm::PutDeadline || arm == Arm::PutJoin || arm == Arm::PutShift || arm == Arm::PutList) {   // the next put of the lapsed sender, the joiner's put: a second item
+        // putlist asks for the zip drive above. The game puts a new record first, so this plain drive lies ahead of it.
+        void* const cls2 = arm == Arm::PutList ? R::FindClass(RD::kDriveClass) : itemCls;
+        void* item2 = cls2 ? E::SpawnActor(cls2, Place(at, fwd, kItemAheadCm, -kItemSideCm)) : nullptr;
         if (!item2) {
             Fail("the second item the client takes did not spawn");
             return false;
@@ -166,7 +188,7 @@ bool FillWithDrive(void* pack) {
     float bound = 0.f;   // the volume is the game's Get Volume on the drive's mesh; the room is the pack's own maxVol
     if (drive) ue_wrap::prop_gather::ReadVolumeAndBound(drive, g_hDriveVolume, bound);
     if (void* inv = ci::InventoryOf(pack)) ci::MaxVolume(inv, g_hPackMax);
-    if (!drive || !RD::PutIn(pack, drive)) return false;
+    if (!drive || !CF::AddObject(pack, drive)) return false;
     E::DestroyActor(drive);
     return true;
 }
@@ -195,7 +217,7 @@ int FillToBrim(void* pack) {
         }
         float bound = 0.f;
         if (!g_hBrimN) ue_wrap::prop_gather::ReadVolumeAndBound(drive, g_hDriveVolume, bound);
-        const bool took = RD::PutIn(pack, drive);
+        const bool took = CF::AddObject(pack, drive);
         E::DestroyActor(drive);
         if (took) ++g_hBrimN;
         else refused = true;
@@ -283,7 +305,8 @@ void StepHostBind() {
     void* item = g_hItem.Get();
     void* item2 = g_hItem2.Get();
     void* item3 = g_hItem3.Get();
-    if (!target || (PutHasItem(ArmOf()) && !item) || ((ArmOf() == Arm::PutDeadline || ArmOf() == Arm::PutJoin) && !item2) ||
+    if (!target || (PutHasItem(ArmOf()) && !item) ||
+        ((ArmOf() == Arm::PutDeadline || ArmOf() == Arm::PutJoin || ArmOf() == Arm::PutShift || ArmOf() == Arm::PutList) && !item2) ||
         (ArmOf() == Arm::PutJoin && !item3)) {
         Fail("a fixture actor died before the client took it");
         return;
@@ -301,6 +324,8 @@ void StepHostBind() {
         if (HExpired(kHostBindMs)) Fail("the fixture was never bound and published (target eid %u, item eid %u, count %d)", te, ie, count);
         return;
     }
+    if (ArmOf() == Arm::PutZip && !PutZipNoteBorn(item)) return;
+    if (ArmOf() == Arm::PutList && !PutListNoteAsked(item)) return;
     g_hCount0 = count;
     if (ArmOf() == Arm::PutReserved) AH::dev::HoldReplies(true);   // before the client can ask: its grant is held
     char say[112];
@@ -366,23 +391,49 @@ void HostReserved() {
             return;
         }
         const int own0 = ue_wrap::inventory::LivePersonalStoreCount();
+        g_hHintsFrom = coop::hint_feed::NewestSeq();
+        const uint64_t saidBefore = coop::hint_feed::Read().said;
         if (!CV::RunPut(ui)) {
             Fail("em_take did not dispatch");
             return;
         }
-        const bool busy = DC::ChatHasLive(kBusyLine);
         const int own1 = ue_wrap::inventory::LivePersonalStoreCount();
-        UE_LOGI("[CI-DRILL] host putreserved: the host presses em_take on the reserved target after %llu ms: busy line=%d "
-                "own %d -> %d", static_cast<unsigned long long>(now - g_hSubMs), busy ? 1 : 0, own0, own1);
-        AH::dev::ReleaseReplies();
-        AH::dev::HoldReplies(false);
-        if (own1 != own0 || !busy) {
-            Fail("the host's own put was not refused under the client's reservation: busy line=%d, own %d -> %d",
-                 busy ? 1 : 0, own0, own1);
+        UE_LOGI("[CI-DRILL] host putreserved: the host presses em_take on the reserved target after %llu ms: own %d -> %d",
+                static_cast<unsigned long long>(now - g_hSubMs), own0, own1);
+        if (own1 != own0) {
+            AH::dev::ReleaseReplies();
+            AH::dev::HoldReplies(false);
+            Fail("the host's own put was not refused under the client's reservation: own %d -> %d", own0, own1);
             return;
         }
+        // The refusal's line is said inside the press (Say is synchronous), so a press that said nothing is the defect, decided here.
+        if (coop::hint_feed::Read().said == saidBefore) {
+            AH::dev::ReleaseReplies();
+            AH::dev::HoldReplies(false);
+            Fail("the host's own put was refused without the busy line: nothing was said to the player at the press");
+            return;
+        }
+        g_hSub = 3;
+        return;
+    }
+    case 3: {  // the refusal was said at the press and a Refusal skips the pacing's window, so its row is raised on the next tick; the replies stay held until it is up
+        const bool busy = coop::hint_feed::CountEmitted(kBusyLine, g_hHintsFrom) > 0;
+        if (!busy && now - g_hSubMs < kHostReplyMs) return;
+        AH::dev::ReleaseReplies();
+        AH::dev::HoldReplies(false);
+        if (!busy) {
+            // Said but not up: the feed held it (rows standing, a refusal said again within its dedupe time), which is the
+            // run's state and not the product's defect, so a time bound says INVALID, with the feed's state.
+            const coop::hint_feed::Totals t = coop::hint_feed::Read();
+            Invalid("the busy line was said at the press but its row is not up %llu ms after the grant (the feed: %d standing, %d waiting, "
+                    "%llu deduped, %llu late)",
+                    static_cast<unsigned long long>(now - g_hSubMs), t.standing, t.waiting,
+                    static_cast<unsigned long long>(t.deduped), static_cast<unsigned long long>(t.late));
+            return;
+        }
+        UE_LOGI("[CI-DRILL] host putreserved: the busy line is up %llu ms after the grant", static_cast<unsigned long long>(now - g_hSubMs));
         if (now - g_hSubMs >= kHostReplyMs) {
-            Fail("the held reply went out %llu ms after the grant, past the client's reply wait", static_cast<unsigned long long>(now - g_hSubMs));
+            Invalid("the held reply went out %llu ms after the grant, past the client's reply wait", static_cast<unsigned long long>(now - g_hSubMs));
             return;
         }
         HNext(HStep::WaitClient);
@@ -602,12 +653,17 @@ void StepHostJudge() {
     const Arm arm = ArmOf();
     void* target = g_hTarget.Get();
     if (g_hClientOk == 0) {
-        Fail("the client's arm failed (its FAIL line says why)");
+        if (arm == Arm::PutZip) PutZipRefused();
+        else if (arm == Arm::PutList) PutListRefused();
+        else Fail("the client's arm failed (its FAIL line says why)");
         return;
     }
     const int count = CountOf(RD::EidOf(target));
     const int want = g_hCount0 + PutHostDelta(arm);
-    if (g_hClientOk == 1 && count != want && !HExpired(kHostJudgeMs)) return;   // the commit may still be arriving
+    if (g_hClientOk == 1 && count == g_hCount0 && count != want) {   // the commit may still be arriving; another count is judged now
+        if (HExpired(kHostJudgeMs)) Invalid("no record came in %llu ms after the client's own done", static_cast<unsigned long long>(kHostJudgeMs));
+        return;
+    }
     if (g_hClientOk == 2) {
         UE_LOGI("[CI-DRILL] host %s NOT MEASURED (the client's fixture did not hold what the arm needs)", ArmName());
         Finish();
@@ -653,11 +709,25 @@ void StepHostJudge() {
             return;
         }
     }
+    if (arm == Arm::PutZip) {
+        if (!PutZipJudge(target)) return;
+        PutZipPass();
+    }
+    if (arm == Arm::PutList && !PutListHostJudge(target)) return;
     UE_LOGI("[CI-DRILL] host %s PASS", ArmName());
     Finish();
 }
 
 }  // namespace
+
+void PutInvalid(const char* fmt, ...) {
+    char buf[320];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    Invalid("%s", buf);
+}
 
 void PutHostTick(const coop::net::Session& session) {
     PutArmHostKnobs();
@@ -684,6 +754,8 @@ void PutHostReset() {
     g_hItem2.Reset();
     g_hItem3.Reset();
     PutJoinReset();
+    PutZipReset();
+    PutListReset();
     g_hSub = 0;
     g_hSubMs = 0;
     g_hP2Base = 0;

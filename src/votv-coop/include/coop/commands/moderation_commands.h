@@ -1,5 +1,5 @@
 // coop/commands/moderation_commands.h -- the moderation verbs as commands: /kick, /ban, /banid,
-// /unban, /tphere, /cremate.
+// /unban, /tp, /tphere, /cremate.
 //
 // A domain's command bindings: this file registers the roots into a Registry and the handlers
 // call the domain through the PORTS handed in, captured by value, so no file static holds them.
@@ -28,16 +28,24 @@ namespace coop::commands::moderation {
 namespace mod = coop::moderation;
 
 struct Ports {
-    mod::ModResult (*kick)(const mod::PlayerToken& token, const char* reason) = nullptr;
-    mod::ModResult (*ban)(const mod::PlayerToken& token, const char* reason, bool byAddress) = nullptr;
-    mod::ModResult (*banOffline)(const char* id, const char* reason, bool byAddress) = nullptr;
-    mod::ModResult (*unban)(const char* playerId) = nullptr;
-    mod::ModResult (*teleport)(const mod::PlayerToken& token) = nullptr;
+    mod::ModResult (*kick)(const mod::PlayerToken& token, const char* reason, const char* by) = nullptr;
+    // `by` is the maker the record keeps: "" for the host, else the guest's proved id.
+    mod::ModResult (*ban)(const mod::PlayerToken& token, const char* reason, bool byAddress, const char* by) = nullptr;
+    mod::ModResult (*banOffline)(const char* id, const char* reason, bool byAddress, const char* by) = nullptr;
+    mod::ModResult (*unban)(const char* playerId, const char* by) = nullptr;
+    mod::ModResult (*teleport)(const mod::TeleportEnd& subject, const mod::TeleportEnd& dest) = nullptr;
     // Starts the trip to the crematorium; the later lines of the trip reach the order's seats through the port's own
-    // reply function.
-    mod::cremate::Result (*cremate)(const mod::cremate::Order& order) = nullptr;
+    // reply function. CrematorBusy fills `holder`.
+    mod::cremate::Result (*cremate)(const mod::cremate::Order& order, mod::cremate::Holder& holder) = nullptr;
+    // Whether a trip still stands for its caller and its target: the handler puts it on the order. Null answers
+    // that the caller may not.
+    mod::cremate::TripStands (*stillMay)(const mod::cremate::ReplySeat& caller, std::string_view targetId) = nullptr;
     // A running hosted session: the verbs act only inside one.
     bool (*hosted)() = nullptr;
+    // Unix seconds, which a guest's /tphere is limited by (coop/moderation/bring_limit). Null: no limit.
+    long long (*now)() = nullptr;
+    // net.cheats: /tp asks it before it looks for anyone.
+    bool (*cheatsOn)() = nullptr;
     // The banned ids that start with a prefix of an id.
     std::vector<std::string> (*idsWithPrefix)(std::string_view hexPrefix) = nullptr;
     // The nick a seen-players record holds for an id, to name an offline target in the reply;
@@ -49,7 +57,7 @@ struct Ports {
     void (*log)(const coop::permissions::Action& action) = nullptr;
 };
 
-// Registers /kick, /ban, /banid, /unban, /tphere, /cremate into `reg`, in that order. False (and the
+// Registers /kick, /ban, /banid, /unban, /tp, /tphere, /cremate into `reg`, in that order. False (and the
 // registry as it was after the last root that registered) when a root is refused.
 bool Register(Registry& reg, const Ports& p);
 

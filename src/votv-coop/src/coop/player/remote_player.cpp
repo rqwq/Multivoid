@@ -12,12 +12,14 @@
 #include "coop/player/chair_seat.h"
 #include "coop/player/client_model.h"
 #include "coop/player/local_body.h"
+#include "coop/player/skin_registry.h"
 #include "coop/player/skin_effects.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/puppet_seat.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_hurt_flash.h"
+#include "ue_wrap/engine/engine_mainplayer.h"
 #include "ue_wrap/engine/world_identity.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/actors/puppet.h"
@@ -61,6 +63,10 @@ bool RagdollRestoreOff() {
     static const bool off = coop::dev::atv_riders_arm::Is("ragdoll_restore_off");
     return off;
 }
+
+// How far the game lowers a crouched player's camera under its upright place over the capsule's centre (mainPlayer's
+// crouchRoot, 0 upright and -45 crouched). A player who gets up from a fall is crouched until they press the key.
+constexpr float kCrouchedEyeDropCm = 45.f;
 
 float Dist3(const ue_wrap::FVector& a, const ue_wrap::FVector& b) {
     const float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
@@ -147,10 +153,10 @@ bool RemotePlayer::Spawn(const std::string& skinName, uint8_t peerSlot) {
     }
     void* animClass = Pup::GetMeshPlayerVisibleAnimClass(local);
 
-    // The puppet wears the skin this peer announced (docs/players.md); every converter pak shares
-    // the kerfurOmegaV1 skeleton, so the local AnimClass drives it. A pak missing on this machine
-    // degrades to the kel baseline.
-    if (!coop::client_model::IsNativeSkin(skinName)) {
+    // The puppet wears the name skin_shown decided (docs/players.md): where this machine lacks a pak, that is its
+    // wearer's backup. Every converter pak shares the kerfurOmegaV1 skeleton, so the local AnimClass drives it. The raw
+    // mesh swap here is only for a skin that goes on whole, so a body whose picture did not load is never half dressed.
+    if (!coop::client_model::IsNativeSkin(skinName) && coop::client_model::CanWearSkin(skinName)) {
         if (void* customMesh = coop::client_model::GetSkinMesh(skinName)) {
             skin = customMesh;
             UE_LOGI("RemotePlayer::Spawn: skin '%s' -> mesh %p (anthro AnimClass %p kept)",
@@ -186,10 +192,10 @@ bool RemotePlayer::Spawn(const std::string& skinName, uint8_t peerSlot) {
     // writes, so a later mesh swap cannot reset the override; ApplySkinToBody's mesh writes are
     // idempotent here.
     appliedSkin_.clear();
-    ApplySkin(skinName);
+    if (!ApplySkin(skinName) && !coop::client_model::IsNativeSkin(skinName)) ApplySkin(coop::skins::kNativeSkinName);
 
-    // Eager-resolve the hurt-flash material and functions, so the first flash does no name walks.
-    E::WarmupHurtFlashCache();
+    // Resolve the hurt tint's functions and names now, so the first flash walks no object array.
+    E::ResolveHurtTintCalls();
 
     // A chain diagnostic, not a measurement in use: a settled puppet chain is -halfH, and a
     // world-fresh spawn may log ~0 while the BP composes; a future game version that changes the
@@ -207,7 +213,7 @@ bool RemotePlayer::Spawn(const std::string& skinName, uint8_t peerSlot) {
 
     // The anim drive: the puppet is a mainPlayer_C, so its AnimBP's update reads the puppet's own
     // CharacterMovement velocity; that component's tick is parked at spawn, so nothing else
-    // writes the velocity or the mode, and ApplyToEngine writes both each tick from the streamed
+    // writes the velocity or the mode, and ApplyToEngine writes both each frame from the streamed
     // pose. The locomotion blend then works natively, as on the local player.
 
     // Face the puppet toward the local player (the yaw from puppet to player, in the source actor's
@@ -237,8 +243,8 @@ bool RemotePlayer::Spawn(const std::string& skinName, uint8_t peerSlot) {
         Pup::DumpKerfurHeadGraph(puppetMeshComp);
     }
 
-    UE_LOGI("RemotePlayer::Spawn: puppet=%p at (%.0f,%.0f,%.0f) yaw=%.0f nick='%ls'",
-            actor_, loc.X, loc.Y, loc.Z, yaw, nickname_.c_str());
+    UE_LOGI("RemotePlayer::Spawn: puppet=%p at (%.0f,%.0f,%.0f) yaw=%.0f nick='%s'",
+            actor_, loc.X, loc.Y, loc.Z, yaw, ue_wrap::log::Name(nickname_).c_str());
     slot_ = peerSlot;
     return true;
 }
@@ -272,8 +278,16 @@ void RemotePlayer::SetVitals(float health01, float food01, float sleep01) {
 
 void RemotePlayer::SetTargetPose(const coop::net::PoseSnapshot& snap) {
     if (!valid()) { actor_ = nullptr; return; }
+    lastPoseMs_ = NowMs();
 
-    // The vitals ride the pose packet and snap (the nameplate bar, the hit judge's alive test); before the
+    // The puppet's `dead` follows its player's: a creature that reads the player it holds or hunts (a Rufus's grab, a
+    // served getMainPlayer) reads a revived player alive at once, not at the next write of its own.
+    const bool nowDead = (snap.stateBits & coop::net::kStateBitDead) != 0;
+    if ((!hasPose_ && nowDead) || (hasPose_ && ((curStateBits_ & coop::net::kStateBitDead) != 0) != nowDead)) {
+        if (void* const a = GetActor()) ue_wrap::engine::WriteMainPlayerDead(a, nowDead);
+    }
+
+    // The vitals ride the pose packet and snap (the nameplate, the hit judge's alive test); before the
     // interpolation branches, so they apply on the first packet, a teleport snap and the normal
     // path.
     SetVitals(coop::net::DequantizeUnitFraction(snap.healthFrac),
@@ -284,7 +298,7 @@ void RemotePlayer::SetTargetPose(const coop::net::PoseSnapshot& snap) {
     // an end re-bases the presentation yaw on the wire truth, since its Update was skipped during
     // the flop.
     if (ragdoll_.OnWireBit((snap.stateBits & coop::net::kStateBitRagdoll) != 0,
-                           actor_, internalIdx_)) {
+                           actor_, internalIdx_, slot_)) {
         bodyYaw_.Reset(curYaw_);
         NoteRagdollStopped();
     }
@@ -424,11 +438,12 @@ void RemotePlayer::Tick() {
     const bool wantFlash = (hurtFlashEndMs_ != 0 && NowMs() < hurtFlashEndMs_);
     if (wantFlash != hurtFlashActive_) {
         hurtFlashActive_ = wantFlash;
-        // The nameplate reads IsHurtFlashing() and flashes red; the body swaps to the hurt material
-        // on the rising edge and restores on the falling one. Under a body fall the Mesh is the fallen
-        // body and shows the swap; under the plush the kel meshes are hidden, so only the nameplate flashes.
+        // The nameplate reads IsHurtFlashing() and flashes red; the body's own skin is tinted on the
+        // rising edge and put back on the falling one. Under a body fall the Mesh is the fallen body
+        // and shows the tint; under the plush the kel meshes are hidden, so only the nameplate flashes.
         // PROBE (hurt_flash_gc_probe): slot 0's material class before the flash, a collection forced inside
-        // it, and the class after the restore -- a skin material the collection took shows as a changed class.
+        // it, and the class after the restore -- a material the collection took shows as a changed class; a picture
+        // it took does not (hurt_tint_drill compares the pictures).
         static const bool sHfg = coop::config::ResolveFlag(::coop::config_registry::rows::hurt_flash_gc_probe);
         auto hfgClasses = [this](const char* when) {
             void* a = E::PuppetBodyMaterial(actor_, false, 0);
@@ -438,10 +453,10 @@ void RemotePlayer::Tick() {
         };
         if (wantFlash) {
             if (sHfg) hfgClasses("before flash");
-            E::ApplyHurtFlashMaterial(actor_, hurtSavedMaterials_);
+            E::ApplyHurtTint(actor_, hurtSavedMaterials_, coop::skin_effects::OutfitsOf(actor_));
             if (sHfg) UE_LOGI("[HFG] flash on, collection forced ran=%d", E::ForceGarbageCollection() ? 1 : 0);
         } else {
-            E::RestoreHurtFlashMaterial(actor_, hurtSavedMaterials_);
+            E::RestoreHurtTint(hurtSavedMaterials_);
             if (sHfg) hfgClasses("after restore");
         }
         if (!wantFlash) hurtFlashEndMs_ = 0;
@@ -476,7 +491,7 @@ void RemotePlayer::ShowBurning(bool burning) {
 void RemotePlayer::ReleaseHurtFlash() {
     hurtFlashEndMs_ = 0;
     hurtFlashActive_ = false;
-    hurtSavedMaterials_.clear();  // the destructors release the pins
+    E::DiscardHurtTint(hurtSavedMaterials_);
 }
 
 void RemotePlayer::Destroy() {
@@ -484,6 +499,7 @@ void RemotePlayer::Destroy() {
     // The plush display is a separate actor that would outlive the puppet as an orphan: torn down first, with its latches,
     // and also for a puppet whose body already went (a world change), so a respawn starts un-ragdolled.
     ragdoll_.TeardownForDestroy();
+    lastPoseMs_ = 0;  // this object is used again for the slot's next player
     if (!actor_) return;
     ResetBurning();
     // The AnimInstance dies with the actor, so no field cleanup.
@@ -500,27 +516,30 @@ void RemotePlayer::Destroy() {
     window_.Close();
     dirty_ = false;
     bodyYaw_.Reset(0.f);    // clears the latch + dt clock; re-seeded at the next Spawn
-    appliedSkin_.clear();        // the next Spawn re-applies from SkinForSlot
+    appliedSkin_.clear();        // the next Spawn re-applies from skin_shown
     UE_LOGI("RemotePlayer::Destroy: puppet + nameplate gone");
 }
 
-void RemotePlayer::ApplySkin(const std::string& skinName) {
-    if (!valid()) return;  // per-slot skin state lives in player_handshake; next Spawn reads it
-    if (appliedSkin_ == skinName) return;
-    // End an active hurt flash before the swap: its saved materials belong to the old rig, and
-    // restoring them after the swap would write stale slot pointers (a torn-down face MID among
-    // them) onto the new mesh.
+bool RemotePlayer::ApplySkin(const std::string& skinName) {
+    if (!valid()) return false;  // the shown name lives in skin_shown; the next Spawn reads it
+    if (appliedSkin_ == skinName && !skin_effects::NeedsReapply(actor_)) return true;
+    // End an active hurt flash before the swap: its saved materials belong to the old rig, and a tint
+    // left on an instance a slot keeps would live on as the new skin's, which CreateDynamicMaterialInstance
+    // hands back as it finds it.
     if (hurtFlashActive_) {
-        E::RestoreHurtFlashMaterial(actor_, hurtSavedMaterials_);
+        E::RestoreHurtTint(hurtSavedMaterials_);
         hurtFlashActive_ = false;
         hurtFlashEndMs_ = 0;
     }
     // dr_kel needs the pristine baseline; a custom skin resolves its own mesh.
     void* nativeMesh = coop::local_body::NativeBodyMesh();
-    if (coop::client_model::ApplySkinToBody(actor_, skinName, nativeMesh)) {
-        appliedSkin_ = skinName;
-        ragdoll_.OnSkinChanged(actor_);
+    if (!coop::client_model::ApplySkinToBody(actor_, skinName, nativeMesh)) {
+        appliedSkin_.clear();
+        return false;
     }
+    appliedSkin_ = skinName;
+    ragdoll_.OnSkinChanged(actor_);
+    return true;
 }
 
 void RemotePlayer::NoteRagdollStopped() {
@@ -565,10 +584,10 @@ void RemotePlayer::ApplyToEngine() {
         // The wire carries the source's actor Z (the capsule centre, MTA's vPos shape, unaffected by BP
         // init transients), and the puppet's actor is the wire pose unchanged: both ends are
         // mainPlayer_C, so no actor-level Z or yaw offset exists.
-        E::SetActorLocation(actor_, chair ? coop::chair_seat::SeatedBodyAt(WorldPosForWrite(), shownYaw) : WorldPosForWrite());
-        // bodyYaw_ (the presentation), not curYaw_ (the wire truth): standing, the body holds so the
+        // The yaw is bodyYaw_ (the presentation), not curYaw_ (the wire truth): standing, the body holds so the
         // head can lead.
-        E::SetActorRotation(actor_, ue_wrap::FRotator{0.f, shownYaw, 0.f});
+        E::SetActorLocationAndRotation(actor_, chair ? coop::chair_seat::SeatedBodyAt(WorldPosForWrite(), shownYaw) : WorldPosForWrite(),
+                                       ue_wrap::FRotator{0.f, shownYaw, 0.f});
     }
 
     // The flashlight cone: drive the puppet's lag_fl spring arm pitch so the cone points where the
@@ -656,8 +675,8 @@ void RemotePlayer::ApplyToEngine() {
     }
 
     // The head look shows where the remote player is looking: a world look point rebuilt from the
-    // streamed view (the wire yaw plus the camera lead, and the pitch), anchored at the puppet's
-    // head, through the kerfur AnimBP's native lookAt path. The target is camera truth while the
+    // streamed view (the wire yaw plus the camera lead, and the pitch), laid from the puppet's head
+    // bone, through the kerfur AnimBP's native lookAt path. The target is camera truth while the
     // body shows bodyYaw_'s hold, so the body-relative clamps let the head lead until the body
     // catches up. The lead is synthesised here: the source's first-person body follows the camera
     // at once, so it never emerges from the wire.
@@ -666,9 +685,9 @@ void RemotePlayer::ApplyToEngine() {
         const float yawRad   = (curYaw_ + curHeadYawDelta_) * kDeg2Rad;
         const float pitchRad = curPitch_ * kDeg2Rad;
         const float cp = std::cos(pitchRad);
-        ue_wrap::FVector head{};   // actor X/Y + head-Z
-        if (!TryGetHeadPosition(head)) return;   // no anchor this tick: the head keeps its last look
-        constexpr float kLookDist = 500.f;  // any positive distance; LookAt uses the direction
+        ue_wrap::FVector head{};   // the head bone: the name plate's anchor sits above it
+        if (!TryReadHeadBone(head)) return;   // no bone this tick: the head keeps its last look
+        constexpr float kLookDist = 10000.f;  // LookAt uses the direction; far, so a bone's sway barely turns it
         const ue_wrap::FVector worldLook{
             head.X + cp * std::cos(yawRad) * kLookDist,
             head.Y + cp * std::sin(yawRad) * kLookDist,
@@ -723,6 +742,8 @@ bool RemotePlayer::TryGetEyePosition(ue_wrap::FVector& out) const {
     if (E::ReadMainPlayerCameraLocation(actor_, cam) && !(cam.X == 0.f && cam.Y == 0.f && cam.Z == 0.f) &&
         std::isfinite(cam.X) && std::isfinite(cam.Y) && std::isfinite(cam.Z)) {
         out = cam;
+        // The puppet's own body never crouches, so its camera stands at the upright height over a centre that has sunk.
+        if (Crouched()) out.Z -= kCrouchedEyeDropCm;
         return true;
     }
     // Else the head bone as it is: no nameplate lift, no filter -- a point the sender's eye can be measured against.
@@ -732,7 +753,7 @@ bool RemotePlayer::TryGetEyePosition(ue_wrap::FVector& out) const {
     return true;
 }
 
-bool RemotePlayer::TryGetHeadPosition(ue_wrap::FVector& out) const {
+bool RemotePlayer::TryGetPlateAnchor(ue_wrap::FVector& out) const {
     out = {};
     if (!valid()) return false;
     // The anchor is the head bone (TryReadHeadBone; a bone-less mesh anchors at the component transform), lifted above

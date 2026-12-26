@@ -3,6 +3,9 @@
 #include "coop/props/prop_act_host.h"
 #include "prop_act_host_detail.h"  // co-located private header: the slots, the tallies and the release the commit path shares
 
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
+#include "coop/element/registry.h"
 #include "coop/net/intent_queue.h"
 #include "coop/net/net_clock.h"
 #include "coop/net/protocol.h"
@@ -10,6 +13,7 @@
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/roster_ledger.h"
+#include "coop/props/prop_drive_host.h"
 #include "coop/props/prop_act_destroyed.h"
 #include "coop/props/prop_act_families.h"
 #include "coop/props/prop_act_judge.h"
@@ -54,8 +58,10 @@ using coop::net::ReliableKind;
 // the request is only counted: nothing is sent to a link that cannot take it.
 constexpr size_t kCap = 2;
 // The pace heads are taken off a slot's queue at: one bucket for the prop verbs and every family that names no pace, and one for each
-// family that does (Family::serveBudget).
-constexpr coop::net::IntentBudget kBudget{4.0f, 2.0f};
+// family that does (Family::serveBudget). A player taking props one after another clicks several items a second, and
+// the old 4 at once and 2 a second slowed every act past the first second to one per 500 ms (Ghezra/Multivoid issue 45); the queue's
+// cap, one held act per player and this bucket bound what a sender costs.
+constexpr coop::net::IntentBudget kBudget{16.0f, 8.0f};
 // A HostRun verb's hints and sounds reach its asker through requester_feedback's seams, which settle in the session's first
 // ticks: a request waits at its queue head for them this long, and past it is refused.
 constexpr uint64_t kHostRunReadyMs = 5000;
@@ -91,7 +97,7 @@ void* ResolveClass(ue_wrap::CachedObjRef& ref, const wchar_t* name) {
     return ref.Raw();
 }
 
-// The use family's classes: the ones whose eat the player is offered and whose use this lane carries (a snack's is
+// The use family's classes: the ones whose eat or use the player is offered and whose use this lane carries (a snack's is
 // applied by coop/props/snack_act, the others destroyed).
 // `foodBody` marks prop_food_C's own row, the one whose `notEdible` the game tests before it eats.
 struct UseClass {
@@ -101,7 +107,7 @@ struct UseClass {
 };
 UseClass g_useClasses[] = {{L"prop_food_C", true, {}}, {L"prop_food_mre_C", false, {}},
                            {L"prop_sleeppills_C", false, {}}, {L"prop_snack_C", false, {}},
-                           {L"prop_medkit_pack_C", false, {}}};
+                           {L"prop_medkit_pack_C", false, {}}, {L"prop_batts_C", false, {}}};
 
 // An MRE's open and a first aid kit's unpack roll their contents with the game's own `spawn`, which reads nothing of the
 // player. The host runs it on its copy before the destroy, so the contents are host-born and reach every peer; the
@@ -137,18 +143,23 @@ ue_wrap::script_gate::Verdict OnUnpackAchievementPre(const ue_wrap::script_gate:
 // client's granted use the host runs that conversion on its copy, so what it makes is host-born and reaches every peer,
 // and the client only removes its copy (prop_act_request's kConvert).
 // The lantern prank's notepad converts the same way, whatever the action: a plain notebook and the door-bashing Ariral
-// (arirSlapper_C, a follower the npc lane mirrors through its spawn source) are the host's. So does the Arirals' bomb box on
-// action 4: its explosion is the host's, which the explosion lane sends to every peer (Ghezra/Multivoid issue 64).
+// (arirSlapper_C, a follower the npc lane enrols as any creature) are the host's. So does the Arirals' bomb box on
+// action 4: its explosion is the host's, which the explosion lane sends to every peer (Ghezra/Multivoid issue 64). A cookie
+// tray and a bread mold bread convert on action 4 as well, into what they hold; neither body reads a player.
 constexpr const wchar_t* kConverts[] = {L"prop_cookingFood_rawPatty_C", L"prop_cookingFood_rawSausage_C",
                                         L"prop_cookingFood_doughBurger_C", L"prop_cookingFood_doughHotdog_C",
-                                        L"prop_bombbox_C", L"prop_snowballRoll_C", L"prop_notebook_busterSpawner_C"};
+                                        L"prop_bombbox_C", L"prop_snowballRoll_C", L"prop_cookietray_C",
+                                        L"prop_breadmold_bread_C",
+                                        L"prop_notebook_busterSpawner_C"};
 static_assert(std::size(kConverts) == coop::prop_act_request::kConvertCount, "one watch row per convertible class");
-// The order is the one of prop_act_request's PreConvert<I> rows (patty, sausage, burger dough, hotdog dough, bomb box, snowball, notepad), and the
-// notepad, whose row converts on any action, is the last: a reorder of either table fails the build here.
+// The order is the one of prop_act_request's PreConvert<I> rows (patty, sausage, burger dough, hotdog dough, bomb box,
+// snowball, cookie tray, bread mold bread, notepad), and the notepad, whose row converts on any action, is the last: a reorder of
+// either table fails the build here.
 constexpr bool ConvertIs(size_t i, std::wstring_view name) { return std::wstring_view(kConverts[i]) == name; }
 static_assert(ConvertIs(0, L"prop_cookingFood_rawPatty_C") && ConvertIs(1, L"prop_cookingFood_rawSausage_C") &&
                   ConvertIs(2, L"prop_cookingFood_doughBurger_C") && ConvertIs(3, L"prop_cookingFood_doughHotdog_C") &&
                   ConvertIs(4, L"prop_bombbox_C") && ConvertIs(5, L"prop_snowballRoll_C") &&
+                  ConvertIs(6, L"prop_cookietray_C") && ConvertIs(7, L"prop_breadmold_bread_C") &&
                   ConvertIs(coop::prop_act_request::kBusterNoteIndex, L"prop_notebook_busterSpawner_C"),
               "kConverts is in the order of prop_act_request's conversion rows");
 ue_wrap::CachedObjRef g_convertCls[std::size(kConverts)];
@@ -185,8 +196,7 @@ namespace {
 
 // Food-body classes that are not offered the use: the plush offers no option (its getActionOptions is empty), and
 // the others own their action 4, whose destroy is carried by another request.
-constexpr const wchar_t* kUseDenied[] = {L"prop_eriePlush_C", L"prop_food_shrimp_C", L"prop_dingus_C",
-                                         L"prop_cookietray_C", L"prop_breadmold_bread_C"};
+constexpr const wchar_t* kUseDenied[] = {L"prop_eriePlush_C", L"prop_food_shrimp_C", L"prop_dingus_C"};
 ue_wrap::CachedObjRef g_useDenied[std::size(kUseDenied)];
 
 // Classes whose act facts could not be read, said once each per session.
@@ -285,7 +295,14 @@ bool FitCensus(void* actor, uint8_t family, std::optional<Tally>& why) {
             why = Tally::FitNotProp;
             return false;
         }
-        t.driven = coop::remote_prop::IsActorDrivenByOtherThan(actor, -1);
+        // A client's row on the prop (a push, a pickup, a vacuum's pull) parks the host's copy, physics off, while that
+        // client drives it: driven too, or the driver's own take of it would be refused as fit_physics.
+        const coop::element::ElementId eid = coop::element::Registry::Get().EidForActor(actor);
+        // [dev] the vacuum drill's red leaves the term out.
+        static const bool s_parkedOff = coop::config::ResolveFlag(::coop::config_registry::rows::prop_act_parked_off);
+        t.driven = coop::remote_prop::IsActorDrivenByOtherThan(actor, -1) ||
+                   (!s_parkedOff && eid != coop::element::kInvalidId &&
+                    coop::prop_drive_host::ClientSyncerOf(static_cast<uint32_t>(eid)) != 0);
         if (family == static_cast<uint8_t>(PropActFamily::Pocket)) PocketTraits(actor, t);
         else HoldTraits(actor, t);
     }
@@ -300,9 +317,14 @@ bool FitCensus(void* actor, uint8_t family, std::optional<Tally>& why) {
 
 // The request's verdict on its act: the first term that refuses is tallied; the reply stays WrongFamily. A verb byte
 // that names no verb is refused here as a second defence and not tallied: OnRequest tallied it on arrival.
+// The term that refused the request last judged, for its verdict line.
+std::optional<Tally> g_lastFitWhy;
+
 bool FamilyFits(void* actor, uint8_t family) {
     std::optional<Tally> why;
+    g_lastFitWhy.reset();
     if (FitCensus(actor, family, why)) return true;
+    g_lastFitWhy = why;
     if (why && *why != Tally::FitBadFamily) ++g_tally[static_cast<int>(*why)];
     return false;
 }
@@ -442,9 +464,11 @@ coop::net::Served ServeHead(uint8_t slot, const Queued& q) {
         v = internal::ActVerdict::WrongFamily;
     }
     const bool budget = v == internal::ActVerdict::WrongFamily && g_fitBudget;
-    const coop::net::PropActReplyPayload reply =
+    coop::net::PropActReplyPayload reply =
         budget ? coop::net::PropActReplyPayload{q.req.id, 0, static_cast<uint8_t>(PropActReason::QueueFull)}
                : *internal::ReplyFor(v, q.req.id);
+    // A HostRun family's own two bytes ride its grant (the tape's outcome and the uses it has left).
+    if (v == internal::ActVerdict::Grant && hostRun && fam->replyBytes) fam->replyBytes(slot, reply.detail, reply.count);
     if (!reply.granted) {
         coop::prop_act_lines::HostRefuse(*g_session, slot, q.req.id, reply.reason);   // the hint and cue, ahead of the reply
         // A refused ask is answered with the state the host holds of its target, whichever family was asked and wherever the refusal
@@ -465,10 +489,11 @@ coop::net::Served ServeHead(uint8_t slot, const Queued& q) {
     } else {
         g_refusals.Note(slot, budget ? "over the family's budget" : internal::VerdictName(v), Now());
     }
-    UE_LOGI("prop_act: slot %u family %u eid %u -> %s (dist %.0f of %.0f uu)", static_cast<unsigned>(slot),
+    UE_LOGI("prop_act: slot %u family %u eid %u -> %s%s%s (dist %.0f of %.0f uu)", static_cast<unsigned>(slot),
             static_cast<unsigned>(q.req.family), static_cast<unsigned>(q.req.eid),
-            v == internal::ActVerdict::Grant && !sent ? "grant-unsent" : internal::VerdictName(v), dist,
-            allowed);
+            v == internal::ActVerdict::Grant && !sent ? "grant-unsent" : internal::VerdictName(v),
+            v == internal::ActVerdict::WrongFamily && g_lastFitWhy ? ": " : "",
+            v == internal::ActVerdict::WrongFamily && g_lastFitWhy ? TallyName(*g_lastFitWhy) : "", dist, allowed);
     return coop::net::Served::Done;
 }
 
@@ -488,12 +513,14 @@ void Tick() {
         Slot& sl = g_slots[slot];
         const Queued* const head = sl.queue.Front();
         if (!head) continue;
-        // A family that paces itself serves from its own bucket of this slot, at its own budget; every other head, the prop verbs
-        // and the families that name none, shares the slot's one (the last).
+        // A family that names a pace, or that its judge charges a budget, serves from its own bucket of this slot at that pace: a
+        // press faster than the judge allows waits here instead of being refused there. Every other head shares the slot's one (the last).
         const coop::prop_act_families::Family* const fam = coop::prop_act_families::Find(head->req.family);
-        const bool paced = fam && (fam->serveBudget.burst > 0.0f || fam->serveBudget.perSecond > 0.0f);
+        const auto named = [](const coop::net::IntentBudget& b) { return b.burst > 0.0f || b.perSecond > 0.0f; };
+        const coop::net::IntentBudget pace = !fam ? coop::net::IntentBudget{} : named(fam->serveBudget) ? fam->serveBudget : fam->budget;
+        const bool paced = named(pace);
         sl.queue.Serve(sl.serve[paced ? coop::prop_act_families::IndexOf(head->req.family) : coop::prop_act_families::kMaxFamilies],
-                       paced ? fam->serveBudget : kBudget, coop::net::NowMs,
+                       paced ? pace : kBudget, coop::net::NowMs,
                        [&](const Queued& q) { return ServeHead(slot, q); });
     }
     g_refusals.Flush(Now());
@@ -546,6 +573,7 @@ void OnPeerGone(uint8_t slot) {
     coop::prop_act_destroyed::Clear(slot);
     coop::prop_act_families::OnPeerGone(slot);
     coop::prop_act_judge::ResetBudgetsOf(slot);
+    coop::prop_act_state::OnPeerGone(slot);
     if (!coop::prop_hold::ReservationCount(slot)) return;
     const uint32_t eid = coop::prop_hold::ReservedEid(slot);
     ++g_tally[static_cast<int>(Tally::HeldAtDisconnect)];

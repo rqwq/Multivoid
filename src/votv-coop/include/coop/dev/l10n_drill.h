@@ -1,15 +1,15 @@
 // coop/dev/l10n_drill.h -- drill: the interface's language, judged on each peer (ini l10n_drill=
-// off|translated|english|atlas / env VOTVCOOP_L10N_DRILL).
+// off|translated|english / env VOTVCOOP_L10N_DRILL).
 //
-// Once this peer's world is up (the host: the client's), it opens the F1 menu on World > Rules and then
-// Network > Stats, each time waiting until the render thread DREW that pane, closes the menu, and waits
-// until the chat feed holds the join line naming the other peer. It judges the two subs' names by
-// whether their lookups found a translation (l10n::WasFound) and the join line by which of its forms the
-// feed holds: `translated` passes when all three are translated, `english` when the interface is
-// English and none is (the per-peer arm has a pass on both peers; `translated` under English is the
-// red). `atlas` measures instead: under the Chinese pack it pushes the CJK block into the chat a line
-// at a time, with an atlas census after each, until a codepoint fails to pack or the block ends. Each
-// prints a DONE or FAIL line tagged [L10N-DRILL]. Readiness throughout, never a clock.
+// `translated` first asks the loaded pack (l10n::HasTranslation, marking nothing) whether it holds a
+// translation of the Myself tab's name and this peer's join line; a pack that lacks one (a fuzzy draft or an
+// empty entry shows English) cannot judge, so it prints an INVALID line tagged [L10N-DRILL] naming them
+// and stops, no window and no wait. An English interface is not asked: it is the arm's red.
+// Once the world is up (the host: the client's) it opens the Tools window, waits until its strip holds the Myself tab
+// (whose name the strip looks up), and waits for the join line naming the other peer. `translated`
+// passes when the tab's name (l10n::WasFound) and the join line (the form the feed holds) are both translated,
+// `english` when the interface is English and none is. Each prints a DONE or FAIL line tagged
+// [L10N-DRILL]. Readiness throughout, never a clock.
 
 #pragma once
 
@@ -20,7 +20,7 @@ namespace coop::dev::l10n_drill {
 // Advance this peer's steps. Every pump tick in a world; a latched read when off. Game thread.
 void Tick(coop::net::Session* session);
 
-// The session ended: the drill starts over and closes a menu it opened.
+// The session ended: the drill starts over and closes a window it opened.
 void OnDisconnect();
 
 }  // namespace coop::dev::l10n_drill

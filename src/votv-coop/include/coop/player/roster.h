@@ -1,6 +1,6 @@
-// coop/player/roster.h -- thread-safe player-roster snapshot for the player-list scoreboard.
+// coop/player/roster.h -- thread-safe player-roster snapshot for the Players page.
 //
-// Gameplay/network layer (principle 7). The scoreboard renders on the RENDER
+// Gameplay/network layer (principle 7). The page renders on the RENDER
 // thread but the roster facts live in game-thread-owned state (Session connection
 // slots + player_handshake's std::wstring nicknames). Reading those directly off
 // the render thread would race the game thread, so this module snapshots them on
@@ -15,6 +15,7 @@
 
 #include "coop/net/link_kind.h"
 #include "coop/player/players_registry.h"  // kMaxPeers
+#include "coop/player/roster_ledger.h"     // BuildMark
 #include "coop/text/utf8_codec.h"          // kNickBufBytes -- the nick buffer's ONE owner
 
 namespace coop::net { class Session; }
@@ -45,9 +46,8 @@ struct Row {
     bool isLocal = false;    // this row is YOU
     bool isHost  = false;    // this row's peer is the host (slot 0)
     bool connected = false;
-    // Host only: this player was admitted under net.allow_other_builds with another build. False on a
-    // client and for the host's own row.
-    bool otherBuild = false;
+    // The host's mark on this player's build (roster_ledger's buildMark, on both roles).
+    coop::roster_ledger::BuildMark buildMark = coop::roster_ledger::BuildMark::Unknown;
     // BOTH connection facts are the HOST's measurement, republished on RosterRow.
     // They answer ONE question -- "how is THIS PLAYER connected to the session" --
     // rather than "how do I reach them", so no row is special-cased by what the
@@ -56,6 +56,12 @@ struct Row {
     // roster_ledger::DisplayLink owns that, in one place.
     int  ping = -1;   // RTT ms to the SESSION (-1 = not sampled / not applicable, 0 = sub-ms)
     coop::net::LinkKind linkKind = coop::net::LinkKind::Unknown;
+    // HOST only: the occupant's world is up, so world-mutating sends reach it
+    // (Session::IsSlotWorldReady; the host's own row reads true). A client leaves it false: it
+    // cannot know another player's state, and a row shows "joining" only where it is known.
+    bool worldReady = false;
+    // The host muted this player on this server (roster_ledger's mutedOnServer, on both roles).
+    bool muted = false;
 };
 
 struct Snapshot {
@@ -76,12 +82,20 @@ void Refresh();
 // Copy the latest snapshot. Safe from ANY thread (the render thread reads it).
 void GetSnapshot(Snapshot& out);
 
+// One observer of row changes, for the open Players page; nullptr clears. Game thread, a function
+// pointer, no allocation. Setting it samples the current snapshot as the baseline; while set,
+// each Refresh on a running session compares every row with the previous sample (nick, playerNo,
+// isHost, isLocal, linkKind, ping, worldReady, muted, buildMark and the slot's nick colour) and calls the observer
+// once per slot that differs, a row that appeared or went included. The call is made after the
+// snapshot is published, so the observer may call GetSnapshot. The comparison is a stated poll:
+// an RTT announces nothing, and Refresh runs at 160 ms.
+void SetRowObserver(void (*fn)(int slot));
+
 // Lock-free read of "am I the HOST OF A LIVE SESSION?" -- the ROLE question, which every caller
 // asks to decide whether a host-only surface or a host-only key binding is theirs. Deliberately
 // NOT the snapshot's `localIsHost`, which is true out of session as well (the board shows the row
-// you would occupy once you started one): a solo player is not a host. The overlay checks this on
-// a hot path (the SetCursorPos detour) to decide capture, so it must not copy the whole snapshot
-// under the mutex. Updated by Refresh. Any thread.
+// you would occupy once you started one): a solo player is not a host. Ticks ask it, so it must not
+// copy the whole snapshot under the mutex. Updated by Refresh. Any thread.
 bool LocalIsHost();
 
 }  // namespace coop::roster

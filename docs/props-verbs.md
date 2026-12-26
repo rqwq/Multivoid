@@ -87,8 +87,10 @@ it), the reply's count for the drill, and the six-byte state.
 - **HostAction** (`prop_act_hostact`, family 27, HostRun): a client's action 4 on a bandage bag (opened, a bandage made), a scuba
   mask with a tank (the tank taken off), a toilet roll (a sheet torn off) or a brick stack (a brick taken). The host runs the
   prop's own action 4 with the asker's body, so what it makes is the host's and reaches every player, and the count moves on
-  the host alone (the stock carries it). A brick stack's brick is spawned at its socket for the asker to pick up: the host
-  cannot put an item in a client's hands. Its op is the kind (1..4).
+  the host alone (the stock carries it). A brick stack's brick is spawned at its socket and given to the asker's hand
+  (`coop/props/hand_give`) `[?]`. Its op is the kind (1..4).
+- **TrashPile** (`prop_act_trash`, family 39, state kind 21, HostRun): a take from a dispenser pile by hand or by the
+  vacuum; the pile's two counts are its state. See [piles.md](piles.md) `[?]`.
 - **Gadget** (`prop_act_gadget`, family 29, state kind 14, HostRun, a wanted state): a camcorder tripod's angles (each turn asked as the angles
   it leaves) and a table clock's alarm (its menu's setting and its switch; a want may stop a ringing, never start one); and a
   Lambert's heal, kept to each machine's own player while that player's (scaled) capsule is in the Lambert's 250 cm sphere, its beam hidden otherwise as the game's own body hides
@@ -118,17 +120,31 @@ it), the reply's count for the drill, and the six-byte state.
 - **Critter** (`prop_act_critter`, family 34, state kind 17, HostRun): a duck's hops and quacks (counted on the host, quacked on every copy), a
   llama's scare, a dream plush's evil and its sphere (each machine's own player), a motion light, an argm's take, a radiant
   argem's and an unwise arir's feeds and slaps, a fillable pot's dirt, an Arg2's size.
-- **PictureName** (`coop/object_content/kinds/custom_picture_names`, family 35, state kind 18, HostRun, wanted): the custom picture a frame, a held poster, a
+- **PictureName** (`coop/custom_picture/custom_picture_names`, family 35, state kind 18, HostRun, wanted): the custom picture a frame, a held poster, a
   held rug or a flag shows. A client's pick (the picker's apply) is cancelled and asked as op 1 and the first 8 bytes of the picture's id (or op 2, the clear);
   the host judges it against the rows it announced for the piece's list, writes and paints its piece, and the paint's POST tells every peer. The state is the piece's
   `filename` (0 to 60 printable ASCII bytes); a joiner takes it in the snapshot, a born copy at the birth drain, an unbound copy holds it. The record field is claimed
   on every peer, and the record the host awaits from a client is judged by the family. [?]
+
+## A level building's own props
+
+A bunkhouse door is a child actor: its parent builds it on every machine, so it has no element and no shared key. Its break is
+the host's (`coop/props/child_prop_break`). The host watches `broken` and `comp_physicsImpact`'s `fireDamage`, and names the
+door by class and portable key in `ChildPropBreak`; each client destroys its copy, and the loose door arrives as any birth
+does. A client's swing goes as `ChildPropHitAsk`, judged as every swing is and run through the door's own `addDamage`.
+The host replays the swing's line (`hit_judge::OnPiece`): the door must be the first thing it meets, within 25 cm of the
+point, so a swing at a door that stands elsewhere on the host than on the swinger's machine is refused `[?]`. Only a swing
+asks: a client's shot at such a door is lost, as before this lane. A joiner
+builds the door again from the level, so at its world-ready it is told of every one broken in this world. Drill
+`child_prop_drill` (arms `run`, `fire`, `alone`), reds `child_prop_break_off`, `child_prop_swing_ask_off` and
+`child_prop_alone_wipe`. A client hears no break `[?]`.
 
 ## Who owns what
 
 | State | Owner |
 |---|---|
 | a chest's `hasKey`, `opened`, `hasGold` and a hive's `hasBees`, `full`, `honey` | the host; the state kind is their only writer on every peer |
+| a level building's own prop, whole or broken | the host |
 | a hive reserved for a grant | the host, until its holder commits, aborts or leaves |
 | a Ghezra/Multivoid family's state (a flag, a count) | the host; the family's state kind is its writer on every client |
 | the item a grant takes (the bees, the jar) | its holder's hand, spent on the host at the commit |
@@ -140,8 +156,10 @@ it), the reply's count for the drill, and the six-byte state.
 | Kind | Direction | Carries |
 |---|---|---|
 | `PropActRequest` | a client to the host | family 12 or 13, the prop's element id, the op in the first byte of the verb word (1 open, 2 gold, 3 bees, 4 honey); a kit family's byte (23 to 28), its op and its argument |
-| `PropActReply`, `PropActCommit` | the host to the asker, the asker to the host | prop_act's own: granted or a reason (one is `Dead`), and the hive's commit |
-| `PropActState` | the host to all, or to one asker | the prop's element id, its family's kind, its own bytes of state (at most 200: the chest's one byte of flags, the hive's flags and honey), and whether it is a joiner's snapshot |
+| `ChildPropBreak` | the host to all, and to a joiner | the class and portable key of a building's prop that broke |
+| `ChildPropHitAsk` | a client to the host | the same name, the damage claimed and the struck point |
+| `PropActReply`, `PropActCommit` | the host to the asker, the asker to the host | prop_act's own: granted or a reason (one is `Dead`), and the hive's commit; the answer of a host-run family may carry two bytes of its own (the office tape's outcome and the uses it has left, family 37) |
+| `PropActState` | the host to all, or to one asker; a client to the host for kind 19 only (the health of a prop it authors, which the host judges and relays to the other clients) | the prop's element id, its family's kind, its own bytes of state (at most 200: the chest's one byte of flags, the hive's flags and honey), and whether it is a joiner's snapshot |
 
 ## Late join
 
@@ -169,6 +187,7 @@ change then reaches it live.
 | the chest family | `coop/props/prop_act_chest.cpp` |
 | the hive family | `coop/props/prop_act_hive.cpp` |
 | the arir crate family (its alarm is the host's, its user leg the presser's) | `coop/props/prop_act_crate.cpp` |
+| a building's own props, and their drill | `coop/props/child_prop_break`, `coop/dev/child_prop_drill` |
 | the drill | `coop/dev/prop_act_verb_drill*.cpp` and its reds |
 | Ghezra/Multivoid's families and what they share | `coop/props/prop_act_kit`, `prop_act_stock`, `prop_act_kitchen`, `prop_act_consume`, `prop_act_usedon`, `prop_act_torch`, `prop_act_hostact`, `prop_act_gadget`, `prop_act_touch`, `prop_act_self`, `prop_act_curio`, `prop_act_critter` |
 | their drill (each family's arms in `prop_act_port_drill_<family>.cpp`) | `coop/dev/prop_act_port_drill*.cpp` and its reds (`config_registry_rows_dev_prop_act_port.inc`) |

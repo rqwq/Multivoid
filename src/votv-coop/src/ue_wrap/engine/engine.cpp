@@ -5,6 +5,7 @@
 #include "ue_wrap/core/hot_path_guard.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/reflection_props.h"
 #include "ue_wrap/world/world_singleton.h"
 #include "ue_wrap/core/sdk_profile.h"
 
@@ -89,6 +90,7 @@ void* g_pauseGsCdo   = nullptr;
 void* g_isPausedFn   = nullptr;  // UGameplayStatics::IsGamePaused(WorldContextObject)
 void* g_setPausedFn  = nullptr;  // UGameplayStatics::SetGamePaused(WorldContextObject, bPaused)
 void* g_getTimeFn    = nullptr;  // UGameplayStatics::GetTimeSeconds(WorldContextObject)
+void* g_getDeltaFn   = nullptr;  // UGameplayStatics::GetWorldDeltaSeconds(WorldContextObject)
 
 bool ResolvePauseFns() {
     if (g_pauseGsCdo && g_isPausedFn && g_setPausedFn) return true;
@@ -144,12 +146,27 @@ bool TryGetWorldTimeSeconds(float& seconds) {
     return true;
 }
 
+bool TryGetWorldDeltaSeconds(float& seconds) {
+    seconds = 0.f;
+    void* const ctx = GetWorldContext();
+    if (!ctx) return false;
+    if (!g_pauseGsCdo) g_pauseGsCdo = R::FindClassDefaultObject(P::name::GameplayStaticsClass);
+    if (!g_pauseGsCdo) return false;
+    if (!g_getDeltaFn) {
+        if (void* cls = R::ClassOf(g_pauseGsCdo)) g_getDeltaFn = R::FindFunction(cls, L"GetWorldDeltaSeconds");
+    }
+    if (!g_getDeltaFn) return false;
+    ParamFrame f(g_getDeltaFn);
+    if (!f.valid()) return false;
+    f.Set<void*>(L"WorldContextObject", ctx);
+    if (!Call(g_pauseGsCdo, f)) return false;
+    seconds = f.Get<float>(L"ReturnValue");
+    return true;
+}
+
 // Actor spawning and transform.
 namespace {
 
-void* g_gsCdo = nullptr;       // Default__GameplayStatics
-void* g_beginSpawnFn = nullptr;
-void* g_finishSpawnFn = nullptr;
 void* g_actorClass = nullptr;  // the Actor UClass (owns K2_Get/SetActorLocation)
 void* g_getLocFn = nullptr;
 void* g_setLocFn = nullptr;
@@ -165,19 +182,6 @@ void* g_setScaleFn = nullptr;
 void* g_setLifeFn = nullptr;
 void* g_setHiddenFn = nullptr;     // SetActorHiddenInGame (visual-only; instant-world deferred-hide)
 void* g_setCollisionFn = nullptr;  // SetActorEnableCollision (the Off mode of a mirror hide)
-
-// Always spawn, whatever the collision: the orphan must exist even if it overlaps geometry.
-constexpr uint8_t kAlwaysSpawn = 1;
-
-bool ResolveSpawn() {
-    if (!g_gsCdo) g_gsCdo = R::FindClassDefaultObject(P::name::GameplayStaticsClass);
-    if (g_gsCdo) {
-        void* cls = R::ClassOf(g_gsCdo);
-        if (cls && !g_beginSpawnFn) g_beginSpawnFn = R::FindFunction(cls, P::name::BeginDeferredSpawnFn);
-        if (cls && !g_finishSpawnFn) g_finishSpawnFn = R::FindFunction(cls, P::name::FinishSpawningActorFn);
-    }
-    return g_gsCdo && g_beginSpawnFn && g_finishSpawnFn;
-}
 
 bool ResolveActorFns() {
     if (!g_actorClass) g_actorClass = R::FindClass(P::name::ActorClassName);
@@ -201,127 +205,6 @@ bool ResolveActorFns() {
 }
 
 }  // namespace
-
-void* SpawnActor(void* actorClass, const FVector& location, bool inertPawn, BeforeFinishFn beforeFinish,
-                 void* ctx) {
-    if (!actorClass) return nullptr;
-    if (!ResolveSpawn()) {
-        UE_LOGE("engine: SpawnActor unresolved (cdo=%p begin=%p finish=%p)",
-                g_gsCdo, g_beginSpawnFn, g_finishSpawnFn);
-        return nullptr;
-    }
-    const FTransform xform = MakeTransform(location);
-
-    // Step one: the deferred spawn returns an uninitialised actor.
-    ParamFrame begin(g_beginSpawnFn);
-    begin.Set<void*>(L"WorldContextObject", GetWorldContext());
-    begin.Set<void*>(L"ActorClass", actorClass);
-    begin.SetRaw(L"SpawnTransform", &xform, sizeof(xform));
-    begin.Set<uint8_t>(L"CollisionHandlingOverride", kAlwaysSpawn);
-    begin.Set<void*>(L"Owner", nullptr);
-    if (!Call(g_gsCdo, begin)) {
-        UE_LOGE("engine: BeginDeferredActorSpawnFromClass call failed");
-        return nullptr;
-    }
-    void* actor = begin.Get<void*>(L"ReturnValue");
-    if (!actor) {
-        UE_LOGE("engine: BeginDeferredActorSpawnFromClass returned null");
-        return nullptr;
-    }
-    // Read while the actor is known live, so the failed-finish branch below can tell it from a recycled address.
-    const int32_t actorIdx = R::InternalIndexOf(actor);
-
-    // Before FinishSpawningActor runs BeginPlay the pawn is made inert: BeginPlay's native auto-possess reads the
-    // fields MakePawnInert clears.
-    if (inertPawn) {
-        const PawnInertResult inert = MakePawnInert(actor);
-        if (inert != PawnInertResult::Made)
-            UE_LOGE("engine: SpawnActor inertPawn requested for '%ls', which %s -- it is left as spawned",
-                    R::ClassNameOf(actor).c_str(),
-                    inert == PawnInertResult::Unresolved ? "could not be judged (the Pawn class did not resolve)"
-                                                         : "is not a pawn");
-    }
-    // The caller's last word on the deferred actor: what must hold from its BeginPlay on is set here.
-    if (beforeFinish) beforeFinish(ctx, actor);
-
-    // Step two: FinishSpawningActor runs the actor's construction and BeginPlay and returns the
-    // same actor.
-    ParamFrame finish(g_finishSpawnFn);
-    finish.Set<void*>(L"Actor", actor);
-    finish.SetRaw(L"SpawnTransform", &xform, sizeof(xform));
-    if (!Call(g_gsCdo, finish)) {
-        UE_LOGE("engine: FinishSpawningActor call failed");
-        // The begun actor is not left in the world, half made: no caller holds it (the result is null), and the
-        // engine would keep it. A failed finish call may have faulted past begin-play; if it began play, its
-        // destroy is an ordinary end of play to every observer, and if it did not there is none.
-        if (R::IsLiveByIndex(actor, actorIdx)) {
-            UE_LOGW("engine: SpawnActor: the finish of a '%ls' failed -- the begun actor is destroyed",
-                    R::ClassNameOf(actor).c_str());
-            DestroyActor(actor);
-        }
-        return nullptr;
-    }
-    void* finished = finish.Get<void*>(L"ReturnValue");
-    UE_LOGI("engine: SpawnActor -> %p (finished %p) at (%.0f,%.0f,%.0f)",
-            actor, finished, location.X, location.Y, location.Z);
-    return finished ? finished : actor;
-}
-
-namespace {
-// Build a transform with rotation from an FRotator (degrees to quaternion). UE4 uses Pitch=Y,
-// Yaw=Z, Roll=X for the rotator-to-quaternion order.
-FTransform MakeTransform(const FVector& location, const FRotator& rotation) {
-    FTransform t = MakeTransform(location);
-    const float pitch = rotation.Pitch * 0.00872664625f;  // deg -> rad / 2
-    const float yaw   = rotation.Yaw   * 0.00872664625f;
-    const float roll  = rotation.Roll  * 0.00872664625f;
-    const float sp = std::sin(pitch), cp = std::cos(pitch);
-    const float sy = std::sin(yaw),   cy = std::cos(yaw);
-    const float sr = std::sin(roll),  cr = std::cos(roll);
-    t.RotX =  cr * sp * sy - sr * cp * cy;
-    t.RotY = -cr * sp * cy - sr * cp * sy;
-    t.RotZ =  cr * cp * sy - sr * sp * cy;
-    t.RotW =  cr * cp * cy + sr * sp * sy;
-    return t;
-}
-}  // namespace
-
-void* BeginDeferredSpawn(void* actorClass, const FVector& location, const FRotator& rotation, uint8_t collision,
-                         const FVector* scale) {
-    if (!actorClass) return nullptr;
-    if (!ResolveSpawn()) {
-        UE_LOGE("engine: BeginDeferredSpawn unresolved (cdo=%p begin=%p)",
-                g_gsCdo, g_beginSpawnFn);
-        return nullptr;
-    }
-    FTransform xform = MakeTransform(location, rotation);
-    if (scale) { xform.SX = scale->X; xform.SY = scale->Y; xform.SZ = scale->Z; }
-    ParamFrame begin(g_beginSpawnFn);
-    begin.Set<void*>(L"WorldContextObject", GetWorldContext());
-    begin.Set<void*>(L"ActorClass", actorClass);
-    begin.SetRaw(L"SpawnTransform", &xform, sizeof(xform));
-    begin.Set<uint8_t>(L"CollisionHandlingOverride", collision);
-    begin.Set<void*>(L"Owner", nullptr);
-    if (!Call(g_gsCdo, begin)) {
-        UE_LOGE("engine: BeginDeferredSpawn call failed");
-        return nullptr;
-    }
-    return begin.Get<void*>(L"ReturnValue");
-}
-
-bool FinishDeferredSpawn(void* actor, const FVector& location, const FRotator& rotation, const FVector* scale) {
-    if (!actor || !ResolveSpawn()) return false;
-    FTransform xform = MakeTransform(location, rotation);
-    if (scale) { xform.SX = scale->X; xform.SY = scale->Y; xform.SZ = scale->Z; }
-    ParamFrame finish(g_finishSpawnFn);
-    finish.Set<void*>(L"Actor", actor);
-    finish.SetRaw(L"SpawnTransform", &xform, sizeof(xform));
-    if (!Call(g_gsCdo, finish)) {
-        UE_LOGE("engine: FinishDeferredSpawn call failed");
-        return false;
-    }
-    return true;
-}
 
 bool TryGetActorLocation(void* actor, FVector& out) {
     // A default vector is the world origin, an ordinary position: a read that could not report its
@@ -510,6 +393,70 @@ bool SetActorRotation(void* actor, const FRotator& rotation) {
     return f.Get<bool>(L"ReturnValue");
 }
 
+bool SetActorLocationAndRotation(void* actor, const FVector& location, const FRotator& rotation, bool teleport) {
+    if (!actor || !ResolveActorFns()) return false;
+    struct Frame {
+        void* fn = nullptr;
+        int32_t loc = -1, rot = -1, teleport = -1, ret = -1;
+        bool tried = false;
+    };
+    static Frame s;
+    constexpr int32_t kBytes = 256;
+    if (!s.tried) {
+        s.tried = true;
+        void* const fn = R::FindFunction(g_actorClass, L"K2_SetActorLocationAndRotation");
+        const int32_t bytes = fn ? R::FunctionFrameSize(fn) : -1;
+        const auto field = [fn, bytes](const wchar_t* key, int32_t size) {
+            const int32_t off = R::FindParamOffset(fn, key);
+            return off >= 0 && off <= bytes - size && R::FindParamSize(fn, key) == size ? off : -1;
+        };
+        if (fn && bytes > 0 && bytes <= kBytes) {
+            s.loc = field(L"NewLocation", sizeof(FVector));
+            s.rot = field(L"NewRotation", sizeof(FRotator));
+            s.teleport = field(L"bTeleport", sizeof(bool));
+            s.ret = field(L"ReturnValue", sizeof(bool));
+            if (s.loc >= 0 && s.rot >= 0 && s.teleport >= 0 && s.ret >= 0 && field(L"bSweep", sizeof(bool)) >= 0) s.fn = fn;
+        }
+        if (!s.fn) UE_LOGW("engine: K2_SetActorLocationAndRotation unread -- location and rotation are set apart");
+    }
+    if (!s.fn) return SetActorLocation(actor, location) && SetActorRotation(actor, rotation);
+    alignas(16) uint8_t frame[kBytes]{};
+    std::memcpy(frame + s.loc, &location, sizeof(location));
+    std::memcpy(frame + s.rot, &rotation, sizeof(rotation));
+    frame[s.teleport] = teleport ? 1 : 0;
+    if (!R::CallFunction(actor, s.fn, frame)) return false;
+    return frame[s.ret] != 0;
+}
+
+bool WasRecentlyRendered(void* actor, float tolerance, bool& rendered) {
+    rendered = false;
+    if (!actor || !ResolveActorFns()) return false;
+    struct Frame {
+        void* fn = nullptr;
+        int32_t tol = -1, ret = -1;
+        bool tried = false;
+    };
+    static Frame s;
+    constexpr int32_t kBytes = 64;
+    if (!s.tried) {
+        s.tried = true;
+        void* const fn = R::FindFunction(g_actorClass, L"WasRecentlyRendered");
+        const int32_t bytes = fn ? R::FunctionFrameSize(fn) : -1;
+        if (fn && bytes > 0 && bytes <= kBytes) {
+            s.tol = R::FindParamOffset(fn, L"Tolerance");
+            s.ret = R::FindParamOffset(fn, L"ReturnValue");
+            if (s.tol >= 0 && s.ret >= 0 && s.tol + 4 <= bytes && s.ret < bytes) s.fn = fn;
+        }
+        if (!s.fn) UE_LOGW("engine: AActor::WasRecentlyRendered unread -- no render test");
+    }
+    if (!s.fn) return false;
+    alignas(16) uint8_t frame[kBytes]{};
+    std::memcpy(frame + s.tol, &tolerance, sizeof(tolerance));
+    if (!R::CallFunction(actor, s.fn, frame)) return false;
+    rendered = frame[s.ret] != 0;
+    return true;
+}
+
 bool SetActorScale3D(void* actor, const FVector& scale) {
     if (!actor || !ResolveActorFns() || !g_setScaleFn) {
         UE_LOGE("engine: SetActorScale3D unresolved (fn=%p)", g_setScaleFn);
@@ -558,22 +505,6 @@ bool SetComponentWorldRotation(void* component, const FRotator& rotation) {
     f.SetRaw(L"NewRotation", &rotation, sizeof(rotation));
     f.Set<bool>(L"bSweep", false);
     f.Set<bool>(L"bTeleport", true);  // K2_SetWorldRotation's FHitResult& out-param frame space is allocated by ParamFrame
-    return Call(component, f);
-}
-
-bool SetComponentWorldLocationAndRotation(void* component, const FVector& location, const FRotator& rotation) {
-    if (!component || !R::IsLive(component)) return false;
-    static void* fn = nullptr;
-    if (!fn) {
-        if (void* sc = R::FindClass(P::name::SceneComponentClass))
-            fn = R::FindFunction(sc, P::name::SetWorldLocationAndRotationFn);
-    }
-    if (!fn) return false;
-    ParamFrame f(fn);
-    if (!f.SetRaw(L"NewLocation", &location, sizeof(location)) || !f.SetRaw(L"NewRotation", &rotation, sizeof(rotation)))
-        return false;
-    f.Set<bool>(L"bSweep", false);
-    f.Set<bool>(L"bTeleport", true);
     return Call(component, f);
 }
 
@@ -763,39 +694,68 @@ void* GetWorldContext() {
 // SpawnSoundAttenuation and PlaySoundAtLocation live in ue_wrap/engine/engine_audio.cpp; the
 // declarations remain in engine.h.
 
+namespace {
+
+constexpr float kDegToRad = 3.14159265358979323846f / 180.f;
+
+// The turn made by `second` and then by `first`, each {x, y, z, w}.
+void ComposeTurns(const float first[4], const float second[4], float out[4]) {
+    const FVector u{first[0], first[1], first[2]}, v{second[0], second[1], second[2]};
+    const float s = first[3], t = second[3];
+    out[0] = s * v.X + t * u.X + (u.Y * v.Z - u.Z * v.Y);
+    out[1] = s * v.Y + t * u.Y + (u.Z * v.X - u.X * v.Z);
+    out[2] = s * v.Z + t * u.Z + (u.X * v.Y - u.Y * v.X);
+    out[3] = s * t - (u.X * v.X + u.Y * v.Y + u.Z * v.Z);
+}
+
+float Dot(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+}  // namespace
+
 void RotatorToQuat(float pitchDeg, float yawDeg, float rollDeg,
                    float& qx, float& qy, float& qz, float& qw) {
-    constexpr float kHalfDegToRad = 0.0087266462599716478846184538424431f;  // (pi/180)/2
-    const float sp = std::sin(pitchDeg * kHalfDegToRad);
-    const float cp = std::cos(pitchDeg * kHalfDegToRad);
-    const float sy = std::sin(yawDeg   * kHalfDegToRad);
-    const float cy = std::cos(yawDeg   * kHalfDegToRad);
-    const float sr = std::sin(rollDeg  * kHalfDegToRad);
-    const float cr = std::cos(rollDeg  * kHalfDegToRad);
-    qx =  cr * sp * sy - sr * cp * cy;
-    qy = -cr * sp * cy - sr * cp * sy;
-    qz =  cr * cp * sy - sr * sp * cy;
-    qw =  cr * cp * cy + sr * sp * sy;
+    const float yaw = yawDeg * kDegToRad / 2.f, pitch = pitchDeg * kDegToRad / 2.f, roll = rollDeg * kDegToRad / 2.f;
+    const float aboutUp[4]      = {0.f, 0.f, std::sin(yaw), std::cos(yaw)};
+    const float aboutRight[4]   = {0.f, -std::sin(pitch), 0.f, std::cos(pitch)};
+    const float aboutForward[4] = {-std::sin(roll), 0.f, 0.f, std::cos(roll)};
+    float headed[4], q[4];
+    ComposeTurns(aboutUp, aboutRight, headed);
+    ComposeTurns(headed, aboutForward, q);
+    qx = q[0]; qy = q[1]; qz = q[2]; qw = q[3];
 }
 
 FRotator QuatToRotator(float x, float y, float z, float w) {
-    constexpr float kRadToDeg  = 57.295779513082320876798154814105f;
-    constexpr float kThreshold = 0.4999995f;   // the pitch singularity, as the engine tests it
-    const float test = z * x - w * y;
-    const float yaw  = std::atan2(2.f * (w * z + x * y), 1.f - 2.f * (y * y + z * z)) * kRadToDeg;
+    // Where the turn takes the forward and the right axis.
+    const float forward[3] = {1.f - 2.f * (y * y + z * z), 2.f * (x * y + w * z), 2.f * (x * z - w * y)};
+    const float right[3]   = {2.f * (x * y - w * z), 1.f - 2.f * (x * x + z * z), 2.f * (y * z + w * x)};
+    const float pitch = std::atan2(forward[2], std::sqrt(forward[0] * forward[0] + forward[1] * forward[1]));
+    const float yaw   = std::atan2(forward[1], forward[0]);
+    // The roll is read against the right axis of the same heading with no roll, so straight up and down, where the
+    // heading is any, the two still make up the one orientation.
+    const float level[3] = {-std::sin(yaw), std::cos(yaw), 0.f};
+    const float above[3] = {-forward[2] * level[1], forward[2] * level[0],
+                            forward[0] * level[1] - forward[1] * level[0]};
     FRotator r;
-    if (test < -kThreshold) {
-        r.Pitch = -90.f; r.Yaw = yaw;
-        r.Roll  = NormalizeAxis(-yaw - 2.f * std::atan2(x, w) * kRadToDeg);
-    } else if (test > kThreshold) {
-        r.Pitch = 90.f; r.Yaw = yaw;
-        r.Roll  = NormalizeAxis(yaw - 2.f * std::atan2(x, w) * kRadToDeg);
-    } else {
-        r.Pitch = std::asin(2.f * test) * kRadToDeg;
-        r.Yaw   = yaw;
-        r.Roll  = std::atan2(-2.f * (w * x + y * z), 1.f - 2.f * (x * x + y * y)) * kRadToDeg;
-    }
+    r.Pitch = pitch / kDegToRad;
+    r.Yaw   = yaw / kDegToRad;
+    r.Roll  = std::atan2(-Dot(right, above), Dot(right, level)) / kDegToRad;
     return r;
+}
+
+void QuatBlend(const float a[4], const float b[4], float t, float out[4]) {
+    float apart = 0.f, together = 0.f;  // b and -b are one orientation: the nearer of the two is mixed in
+    for (int i = 0; i < 4; ++i) {
+        apart    += (a[i] - b[i]) * (a[i] - b[i]);
+        together += (a[i] + b[i]) * (a[i] + b[i]);
+    }
+    const float toB = apart <= together ? t : -t;
+    float lengthSq = 0.f;
+    for (int i = 0; i < 4; ++i) {
+        out[i] = a[i] * (1.f - t) + b[i] * toB;
+        lengthSq += out[i] * out[i];
+    }
+    const float length = std::sqrt(lengthSq);  // never 0: the nearer of b and -b is at most a right angle away in 4D
+    for (int i = 0; i < 4; ++i) out[i] /= length;
 }
 
 float RotatorAngleDeg(const FRotator& a, const FRotator& b) {

@@ -53,7 +53,6 @@ constexpr int kTagMidas = 0x55464F01;  // 'UFO' 1
 
 coop::net::Session* g_session = nullptr;
 bool g_watched = false;
-bool g_settled = false;
 
 bool IsHost() { return g_session && g_session->role() == N::Role::Host; }
 bool IsClient() { return g_session && g_session->role() == N::Role::Client; }
@@ -193,7 +192,7 @@ void VisitUfo(void* ctx, void* obj, int32_t) {
     if (!obj || !R::IsLive(obj) || R::NameStartsWith(R::NameOf(obj), L"Default__")) return;
     const EL::ElementId eid = EL::Registry::Get().EidForActor(obj);
     if (eid == EL::kInvalidId) {
-        const unsigned enrolled = coop::world_actor_sync::HostEnrollExSpawn(obj);
+        const unsigned enrolled = coop::world_actor_sync::HostEnroll(obj);
         UE_LOGI("ufo_sync: HOST a %ls flying without an element is enrolled for the joiner (eid %u)", R::ClassNameOf(obj).c_str(),
                 enrolled);
         return;
@@ -329,18 +328,14 @@ void Install(coop::net::Session* session) {
     g_session = session;
     if (g_watched) return;
     g_watched = true;
-    if (!sg::WatchName(kRowMidasRunTrigger, kTagMidas, &OnMidasPre, nullptr))
+    if (sg::WatchName(kRowMidasRunTrigger, kTagMidas, &OnMidasPre, nullptr))
+        UE_LOGI("ufo_sync: the watch on midasufotest_C::runTrigger is registered");
+    else
         UE_LOGE("ufo_sync: the watch on midasufotest_C::runTrigger was refused -- the Midas run stays the host's alone");
 }
 
 void Tick() {
     if (IsClient()) TickClient();
-    if (!g_watched || g_settled) return;
-    sg::ResolvePendingNames();
-    if (!sg::NameWatchSettled(kRowMidasRunTrigger, kTagMidas)) return;
-    g_settled = true;
-    if (sg::NameWatchLive(kRowMidasRunTrigger, kTagMidas)) UE_LOGI("ufo_sync: the watch on midasufotest_C::runTrigger is live");
-    else UE_LOGE("ufo_sync: the watch on midasufotest_C::runTrigger is dead -- the Midas run stays the host's alone");
 }
 
 void SendJoinSnapshotForSlot(int slot) {

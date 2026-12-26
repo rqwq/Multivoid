@@ -8,9 +8,10 @@
 #include "coop/config/config.h"       // the seams drill's red arm
 #include "coop/config/config_registry.h"
 #include "coop/comms/chat_feed.h"    // Reset() on the leave-world flee (session UI dies with the session)
+#include "coop/notice/hint_feed.h"   // Reset(): the rows still held for the game's hint feed die with the session too
 #include "coop/comms/chat_bubbles.h" // ResetSlots() on flee -- overhead bubbles are session UI too
 #include "coop/comms/chat_sync.h"   // Reset() -- the lobby's chat record dies with the session too
-#include "coop/player/nameplate.h"   // ResetSlots() on flee -- HasAny() keeps hud::IsActive() alive in the menu
+#include "coop/player/nameplate.h"   // ResetSlots() on flee -- the peers' hidden-plate prefs are the session's
 #include "coop/session/session_ended.h"  // the session's surfaces close here: an OPEN chat box must not survive into the menu
 #include "coop/dev/dev_lanes.h"
 #include "coop/dev/wa_keep_drill.h"  // NoteHostAlone: the keep drill's host edge
@@ -21,26 +22,34 @@
 #include "coop/dev/perf_probe.h"
 #include "coop/element/element_deleter.h"
 #include "coop/dispatch/event_feed.h"
+#include "coop/session/frame_step.h"  // NoteTick: whether the frames after this tick may move what is shown
 #include "coop/session/join_beacon.h"
+#include "coop/session/join_curtain_state.h"
+#include "coop/session/join_placement.h"
 #include "coop/session/join_progress.h"
 #include "coop/player/local_streams.h"
+#include "coop/player/away_state.h"
 #include "ue_wrap/engine/ui_menu.h"  // TickFn(): the death-flee bypass release condition
 #include "coop/net/fake_link_steps.h"  // Tick, and the joiner's `wr` origin
 #include "coop/net/session.h"
 #include "coop/player/puppet_drive.h"      // the puppet array and its drive
+#include "coop/props/hand_give.h"
 #include "coop/props/prop_key_index.h"     // Tick before the inbox
 #include "coop/props/registry_reaper.h"    // the reaper and the re-seed engine
 #include "coop/props/remote_prop_spawn.h"  // OnClientWorldReadyResetSweep (deferred prop sweep per-world reset)
 #include "coop/props/join_membership_sweep.h"  // the join claim and the divergence sweep
 #include "coop/session/player_handshake.h"
 #include "coop/player/players_registry.h"
-#include "coop/player/shelter_spot.h"     // the start point a join appears at
 #include "coop/player/roster_ledger.h"
 #include "coop/props/prop_snapshot.h"
 #include "coop/player/remote_player.h"
 #include "coop/props/remote_prop.h"
 #include "coop/props/save_identity_bind.h"  // BindUnboundReCreates: re-bind on re-seed
 #include "coop/save/save_transfer.h"
+#include "coop/content_fetch/content_fetch.h"
+#include "coop/content_policy/host_list.h"
+#include "coop/custom_picture/custom_picture.h"
+#include "coop/printer_model/printer_model.h"
 #include "coop/object_content/content.h"  // the object-content lane
 #include "coop/session/subsystems.h"
 
@@ -56,10 +65,8 @@
 #include "coop/player/run_end_travel.h"
 #include "coop/items/broom_stroke.h"
 #include "coop/props/trash_morph_gate.h"
-#include "coop/items/player_inventory_sync.h"  // TakeJoinPlacement: where the join's appearance goes
-#include "coop/session/teleport_client.h"  // the checkpoint join spawn (the client pawn-Set edge)
 #include "ue_wrap/core/types.h"
-#include "ue_wrap/world/daynightcycle.h"  // ReadSavedTime: the day that picks the start point
+#include "ue_wrap/engine/world_identity.h"
 
 #include <array>
 #include <atomic>
@@ -74,14 +81,11 @@ namespace coop::net_pump {
 namespace {
 
 namespace R = ue_wrap::reflection;
-namespace P = ue_wrap::profile;
 
 // The cached local mainPlayer_C, on top of Registry::Local() so the hot pump path skips its atomic
 // load. A CachedObjRef: probed at ~60 Hz through teardown windows, where a bare IsLive dereference
 // is unsafe.
 ue_wrap::CachedObjRef g_netLocal;
-// The cached controller for the same pawn (two dispatches saved per tick); reset with g_netLocal.
-ue_wrap::CachedObjRef g_netLocalController;
 
 // Connected-state edge detectors, file-scope so a session restart resets them explicitly. The
 // aggregate flag gates the global OnDisconnect calls (session-wide state); the per-slot flags let
@@ -136,24 +140,9 @@ uint64_t g_tickSerial = 0;
 // OnSessionStart resets it.
 bool g_localDeathHandled = false;
 
-// The last day number a world still counts as a fresh game, whose joiner appears at the KPP gate where a
-// new game's host starts; from the next day on the joiner appears beside the base's bed.
-constexpr int32_t kFreshGameLastDay = 2;
-
-// The start-point placement a client's body is owed (JoinPlacement::StartPoint). The spot is the KPP gate
-// in a fresh game (day <= kFreshGameLastDay) and beside the base's bed after, and the bed is one of the
-// save's props: at a join's first appearance the load has not
-// spawned it yet (measured on the rig: shelter_spot logs "no bed in the world" there). So the appearance only
-// owes the placement, and it is paid on the first tick the body stands in the world this connection
-// announced ready (IsInAnnouncedWorld: the gate that waits for the load to quiesce, false while a world
-// change's re-announce is owed, so a swapped world's body waits for that world's own announce), in the
-// same tick, before the pose stream opens: no peer sees the KPP pose the save left the body at. A later
-// body in a ready world (a respawn) is paid on its next tick. Game thread; cleared with the session and when the connection goes.
-bool g_startPointOwed = false;
-
 // The ceiling on the transparent bypass after a flee. The bypass covers the world teardown (the
 // detour otherwise stalls the 50k-actor untitled_1 teardown) and releases the moment
-// ui_menu_C::Tick first dispatches, since the MULTIPLAYER button is injected by an observer on it;
+// ui_menu_C::Tick first dispatches, since the Join a game button is injected by an observer on it;
 // this timer only bounds the case where that tick never resolves, and is generous on purpose.
 constexpr int kDeathMenuBypassMs = 30 * 1000;
 
@@ -174,9 +163,11 @@ bool g_fleeing = false;
 std::atomic<uint64_t> g_tornDownBegun{0};
 std::atomic<uint64_t> g_tornDownFinished{0};
 
-// `travel` is false when the game's own quit-to-menu transition is already in flight (a second
-// transition would load the menu twice); the rest of the tail is identical.
-void FleeToMainMenu(coop::net::Session& session, const char* why, bool travel = true) {
+// Who runs the travel, and to where. The game's own transition is already in flight in the last two: a second
+// one would load the menu twice, or replace the map the game is opening.
+enum class FleeTravel : uint8_t { Ours, GamesToMenu, GamesToMap };
+
+void FleeToMainMenu(coop::net::Session& session, const char* why, FleeTravel travel = FleeTravel::Ours) {
     if (g_fleeing) return;  // already travelling to the menu for this session
     g_fleeing = true;
     // The session ends first, then the travel: the network stops, then every coop state goes (MTA,
@@ -185,15 +176,21 @@ void FleeToMainMenu(coop::net::Session& session, const char* why, bool travel = 
     // queued runs against the dying world. Both are no-ops for a session already ended.
     session.Stop();
     TearDownSession(session, why);
+    if (travel == FleeTravel::GamesToMap) {
+        // No hold: only a ui_menu_C's tick lifts one, and the next map shows none until the player opens his
+        // pause menu, so the mod would sleep there up to the ceiling.
+        UE_LOGI("net: %s -- the game's own travel to another map is under way; session stopped", why);
+        return;
+    }
     // Hold the detour dormant over the teardown, resuming on the menu's first ui_menu_C::Tick;
     // kDeathMenuBypassMs is the ceiling (and the whole hold when ui_menu::TickFn() is null). At a
     // pause-menu decision the pause menu is a ui_menu_C too, so this lifts within a frame;
     // harmless, the session is already stopped.
     ue_wrap::game_thread::SetTransparentBypassUntil(ue_wrap::ui_menu::TickFn(),
                                                     kDeathMenuBypassMs);
-    if (!travel) {
-        UE_LOGI("net: %s -- native menu travel already in flight; session stopped + "
-                "held dormant (no second transition)", why);
+    if (travel == FleeTravel::GamesToMenu) {
+        UE_LOGI("net: %s -- the game's own travel is under way; session stopped + "
+                "held dormant (no transition of ours)", why);
         return;
     }
     if (ue_wrap::engine::ReturnToMainMenu()) {
@@ -204,6 +201,7 @@ void FleeToMainMenu(coop::net::Session& session, const char* why, bool travel = 
         // stands -- the reason the session ended (a kick, a ban, the host's own close) comes first.
         UE_LOGE("net: %s -- ReturnToMainMenu FAILED to dispatch; still in the gameplay "
                 "world. Relaunch.", why);
+        coop::join_curtain_state::EndLeaving();   // no menu is coming: the player is not left under a cover
         if (!coop::join_progress::NoticePending())
             coop::join_progress::NoteDisconnect(coop::net::EndReason::WorldNotLeft,
                                                 "the session has ended; restart the game",
@@ -248,7 +246,7 @@ void OnSessionStart() {
     g_wasConnected = false;
     g_wasConnectedBySlot.fill(false);
     g_localDeathHandled = false;
-    g_startPointOwed = false;
+    coop::join_placement::Forget();
     g_fleeing = false;  // re-arm the one-shot flee for this new session
     coop::death_revive::OnSessionStart();          // the arm + per-death latches
     coop::player::run_end_travel::OnSessionStart();  // the run-ending seam's counters + one-shots
@@ -262,13 +260,12 @@ bool IsFleeing() {
     return g_fleeing;
 }
 
-void FleeAfterNativeMenuTravel(coop::net::Session& session, const char* why) {
-    FleeToMainMenu(session, why, /*travel=*/false);
+void FleeAfterGameTravel(coop::net::Session& session, const char* why, bool toMenu) {
+    FleeToMainMenu(session, why, toMenu ? FleeTravel::GamesToMenu : FleeTravel::GamesToMap);
 }
 
-void FleeToMainMenuOnDeath(coop::net::Session& session, const char* why) {
-    // The public entry for a death the revive gave up on; FleeToMainMenu ends the session before it
-    // travels. Idempotent through g_fleeing. Game thread.
+void LeaveToMainMenu(coop::net::Session& session, const char* why) {
+    // The public entry; FleeToMainMenu ends the session before it travels. Idempotent through g_fleeing. Game thread.
     FleeToMainMenu(session, why);
 }
 
@@ -294,8 +291,11 @@ void TearDownSession(coop::net::Session& session, const char* why) {
     session.TickBulk();
     g_wasConnected = false;
     g_wasConnectedBySlot.fill(false);
+    // The aggregate-disconnect edge that drops the cover does not run for a session ended here. A cover up while the
+    // host was sending its world again would stand over the menu; a way out keeps its own.
+    coop::join_curtain_state::Reset();
     ForgetWorldReadyAnnounce();
-    g_startPointOwed = false;  // owed against the announce just forgotten
+    coop::join_placement::Forget();  // owed against the announce just forgotten
     for (int slot = 0; slot < coop::players::kMaxPeers; ++slot) {
         // DestroySlot is the puppet's Destroy plus UnregisterPuppet; its interleave with DisconnectSlot
         // is composed here only.
@@ -309,10 +309,11 @@ void TearDownSession(coop::net::Session& session, const char* why) {
     // DisconnectAll, which also runs when a host's last client leaves and the session lives on.
     coop::host_world_settle::OnSessionEnd();
     // Every session-scoped overlay dies here: the last lines would otherwise ride their 11 s TTL into
-    // the menu, and one stale nameplate re-activates the whole HUD there through hud::IsActive(). Not
-    // in DisconnectAll, which also runs on a host whose client left, and the host keeps its UI.
+    // the menu. Not in DisconnectAll, which also runs on a host whose client left, and the host keeps
+    // its UI.
     coop::chat_feed::Reset();
-    coop::chat_sync::Reset();  // the record + the applied range die with the session
+    coop::hint_feed::Reset();  // the hint rows waiting or delayed would otherwise be raised in the menu
+    coop::chat_sync::Reset();  // the record + the applied line numbers die with the session
     coop::chat_bubbles::ResetSlots();
     coop::nameplate::ResetSlots();
     coop::session_ended::surfaces.Call();
@@ -341,8 +342,9 @@ void Tick(coop::net::Session& session) {
     // Game thread only: the puppet array and ElementDeleter::Flush are game-thread side tables; one
     // guard at the top covers everything below.
     UE_ASSERT_GAME_THREAD("net_pump::Tick (puppet drive + ElementDeleter::Flush)");
+    coop::frame_step::NoteTick(false);  // the frames after stay still unless this tick reaches its end
     // A session's tick: a stopped session has none. Its end is TearDownSession's, run by whoever stopped
-    // it, so a composite posted before a stop and run after it finds nothing to do here.
+    // it, so a frame run between a stop and that teardown finds nothing to do here.
     if (!session.running()) return;
     ++g_tickSerial;
     // Scope the Session for the ledger's teardown subscriber (g_tickSession); RAII, so an early
@@ -357,7 +359,6 @@ void Tick(coop::net::Session& session) {
     coop::subsystems::HoldSessionGate();
     coop::prop_key_index::Tick();  // a seed still owed, the births that finished loading: before any inbox read
     coop::subsystems::InstallLoadWatchers(session);
-    coop::trash_morph_gate::Tick();  // drives the gate's name resolve until its three watches are live
 
     // ---- Hitch and source probe (diagnostic, always on, near free) ----
     // [HITCH] times the gap between consecutive game-thread Ticks (the whole frame); [HITCH-SRC],
@@ -415,6 +416,10 @@ void Tick(coop::net::Session& session) {
     if (session.role() == coop::net::Role::Host) coop::save_transfer::TickHost();
     session.TickBulk();  // the bulk transfer: closed connections, the receiver's streams, the sender's pump
     coop::object_content::Tick();  // the picture lane: strikes, armed writes, the host's fan-out and send sets, a client's held copies
+    coop::custom_picture::Tick();  // the custom pictures: the gate's repaints, the host's encodes
+    coop::printer_model::Tick(session);  // the printer's models: the worker's results, the rows still to send
+    coop::content_fetch::Tick();  // the files asked for by hash: the asks, the host's streams, one product landing
+    coop::content_policy::host_list::Tick(session);  // host: a joiner owed the word that every file is announced
     coop::net::fake_link_steps::Tick();  // the fake-link steps that came due
 
 
@@ -480,7 +485,7 @@ void Tick(coop::net::Session& session) {
 
     if (!isConnected) {
         ForgetWorldReadyAnnounce();  // re-announce next connection
-        g_startPointOwed = false;
+        coop::join_placement::Forget();
     }
 
     if (g_wasConnected && !isConnected) {
@@ -492,22 +497,38 @@ void Tick(coop::net::Session& session) {
         const bool joinInFlight = !isHost && phase != coop::join_progress::Phase::Idle;
         // Still at the menu, no world of the host's yet: the join fails the way a refused dial
         // does. Fail wins the abort, the harness's drain stops the session, drops the cover and
-        // reopens the browser, under COULD NOT CONNECT with the first notice of the attempt
+        // reopens the browser, under "Could not connect" with the first notice of the attempt
         // standing; the flee below would stop the session and travel the menu to the menu on
         // top of that drain.
         const bool noWorldYet = joinInFlight &&
                                 (phase == coop::join_progress::Phase::Connecting ||
                                  phase == coop::join_progress::Phase::Downloading);
+        // The close is taken once: by the mid-join failure, by the link end told below before the Reset, or by the eject.
+        coop::net::HostClose close;
+        bool closeTaken = false;
         if (noWorldYet) {
-            const coop::net::HostClose close = session.TakeHostCloseReason();
+            close = session.TakeHostCloseReason();
+            closeTaken = true;
             const coop::net::EndReason code = close.code == coop::net::EndReason::None
                                                   ? coop::net::EndReason::LinkLost : close.code;
             const coop::net::EndReasonInfo& why = coop::net::Describe(code);
             UE_LOGW("net: HOST CLOSED OUR CONNECTION mid-join [%s] %s (%s) -- the join fails",
                     why.id, why.text,
-                    close.text.empty() ? "connection lost" : close.text.c_str());
+                    close.text.empty() ? "connection lost" : ue_wrap::log::Text(close.text).c_str());
             coop::join_progress::Fail(code, close.text);
         } else {
+            if (joinInFlight && !g_localDeathHandled) {
+                // A join whose world had begun lost its link: told as that BEFORE the Reset, which tells every cover taken
+                // down with no ending as a cancel, and an ending is told once.
+                close = session.TakeHostCloseReason();
+                closeTaken = true;
+                if (close.code != coop::net::EndReason::None)
+                    coop::join_progress::NoteDisconnect(close.code, close.text, /*afterJoin*/false);
+            }
+            // The flee takes this world to the menu, covered: a join in flight, or a cover up with no join behind it.
+            if (joinInFlight ||
+                (!isHost && coop::join_curtain_state::Get() != coop::join_curtain_state::Request::Hidden))
+                coop::join_curtain_state::Leave();
             coop::join_progress::Reset();
         }
         if (isHost) {
@@ -543,7 +564,7 @@ void Tick(coop::net::Session& session) {
         // ends the session (the stop, then the teardown) before it travels.
         if (!isHost && !noWorldYet && !g_localDeathHandled) {
             g_localDeathHandled = true;
-            const coop::net::HostClose close = session.TakeHostCloseReason();
+            if (!closeTaken) close = session.TakeHostCloseReason();
             if (close.code == coop::net::EndReason::None) {
                 // A stop this machine initiated captures no close, so there is nothing to show.
                 UE_LOGW("net: HOST CLOSED OUR CONNECTION (no close captured) -- fleeing to the "
@@ -552,12 +573,12 @@ void Tick(coop::net::Session& session) {
                 const coop::net::EndReasonInfo& why = coop::net::Describe(close.code);
                 UE_LOGW("net: HOST CLOSED OUR CONNECTION [%s] %s (%s) -- fleeing to the main menu",
                         why.id, why.text,
-                        close.text.empty() ? "connection lost" : close.text.c_str());
+                        close.text.empty() ? "connection lost" : ue_wrap::log::Text(close.text).c_str());
                 // The player is about to land at the menu with no session: say why there, with
-                // the code, as a failed join while one was still in flight and as a disconnect
-                // after it.
-                coop::join_progress::NoteDisconnect(close.code, close.text,
-                                                    /*afterJoin*/!joinInFlight);
+                // the code, as a failed join while one was still in flight (told above, before the
+                // Reset) and as a disconnect after it.
+                if (!joinInFlight)
+                    coop::join_progress::NoteDisconnect(close.code, close.text, /*afterJoin*/true);
             }
             FleeToMainMenu(session, "host closed connection");
             return;
@@ -586,7 +607,7 @@ void Tick(coop::net::Session& session) {
     }
     // The client connect-failure edge: a browser join that never reached Connected (a dead address,
     // the host not up). The aggregate edge above needs g_wasConnected to have latched, so without
-    // this the loading screen would hang on "Connecting..." with no phase token moving. Precise:
+    // this the join's cover would hang on "Connecting..." with no phase token moving. Precise:
     // client role, a join Active, never connected, the state back at Disconnected. Fail() is
     // idempotent.
     if (!isHost && !g_wasConnected && coop::join_progress::Active() &&
@@ -617,61 +638,17 @@ void Tick(coop::net::Session& session) {
     // NPC streams, dev probes), world-up-gated whole: every one acts on gameplay-world state, and a
     // queued connect broadcast describes in-world state, so waiting costs nothing.
     if (worldUp) {
-        coop::subsystems::TickGameplay(session, isConnected, isHost, g_fleeing);
+        coop::subsystems::TickGameplay(session, isConnected, isHost);
     }
 
-    if (g_netLocal.Raw() && !g_netLocal.Alive()) { g_netLocal.Reset(); g_netLocalController.Reset(); }
+    if (g_netLocal.Raw() && !g_netLocal.Alive()) g_netLocal.Reset();
     if (!g_netLocal.Raw()) {
         g_netLocal.Set(localNow);  // resolved once at the top of this tick
-        // The join spawn: a client appearance is placed by us, not left at the transferred save's
-        // playerTransform (the host's own position). This pawn-Set edge is exactly "a new local
-        // body exists": once per world appearance, while the load screen still covers the swap. A
-        // returning player appears once at the spot their profile says they were standing on (a
-        // drill's join_at_host leaves that one appearance at the host's); every other body of the
-        // session, a respawn included, at the start point: the KPP gate in a fresh game (day 0 to
-        // kFreshGameLastDay), after that the floor beside the base's bed (shelter_spot, the spot a
-        // revive wakes on; the KPP gate when no bed is found). The gate is a 770 m walk from the base.
-        // The start point is owed here and paid once the world is ready (g_startPointOwed).
-        if (localNow && isConnected && !isHost) {
-            namespace PIS = coop::player_inventory_sync;
-            float x = 0, y = 0, z = 0, yaw = 0;
-            switch (PIS::TakeJoinPlacement(x, y, z, yaw)) {
-            case PIS::JoinPlacement::ProfilePose:
-                coop::teleport_client::ApplyLocally({x, y, z, 0.f, yaw, 0.f});
-                UE_LOGI("net_pump: CLIENT spawn -> the profile's pose (%.0f, %.0f, %.0f) yaw=%.0f",
-                        x, y, z, yaw);
-                break;
-            case PIS::JoinPlacement::AtHost:
-                UE_LOGI("net_pump: CLIENT spawn -> left where the transferred save put it, the host's "
-                        "position (join_at_host)");
-                break;
-            case PIS::JoinPlacement::StartPoint:
-                g_startPointOwed = true;
-                UE_LOGI("net_pump: CLIENT spawn -> the start point, placed once the world is ready");
-                break;
-            }
-        }
+        // A client's appearance is placed by us, not left at the transferred save's playerTransform. This pawn-Set edge
+        // is exactly "a new local body exists": once per world appearance, while the load screen still covers the swap.
+        if (localNow && isConnected && !isHost) coop::join_placement::Owe();
     }
-    if (g_startPointOwed && g_netLocal.Raw() && IsInAnnouncedWorld(g_netLocal.Raw())) {
-        g_startPointOwed = false;
-        int32_t hour = 0, minute = 0, day = 0;
-        const bool dayRead = ue_wrap::daynightcycle::ReadSavedTime(hour, minute, day);
-        const bool freshGame = dayRead && day <= kFreshGameLastDay;
-        coop::shelter_spot::Target t;
-        if (freshGame) {
-            t = {coop::shelter_spot::Kind::KppFallback, P::name::kKPPSpawnX, P::name::kKPPSpawnY,
-                 P::name::kKPPSpawnZ};
-        } else {
-            t = coop::shelter_spot::Choose(g_netLocal.Raw());
-        }
-        coop::teleport_client::ApplyLocally({t.x, t.y, t.z, 0.f, 0.f, 0.f});
-        char rule[48];
-        if (freshGame)     std::snprintf(rule, sizeof rule, "the KPP gate (day %d, a fresh game)", day);
-        else if (dayRead)  std::snprintf(rule, sizeof rule, "the base bed (day %d)", day);
-        else               std::snprintf(rule, sizeof rule, "the base bed (the day unread)");
-        UE_LOGI("net_pump: CLIENT placed at the start point, %s: %s (%.0f, %.0f, %.0f)",
-                rule, coop::shelter_spot::KindName(t.kind), t.x, t.y, t.z);
-    }
+    coop::join_placement::PayWhenReady(g_netLocal.Raw());
     // The !g_localDeathHandled gate: once the death is handled every local send stops, or the
     // ragdoll sender would keep reading the dead player's pelvis ~100 times a second on the way to
     // the menu. Raw() is validated by the block just above, this tick.
@@ -713,11 +690,6 @@ void Tick(coop::net::Session& session) {
                 }
             }
         }
-        // Re-resolve the controller only when missing or invalidated (it is stable between possess
-        // events); ~120 dispatches a second saved at the ~60 Hz pump.
-        if (g_netLocalController.Raw() && !g_netLocalController.Alive()) g_netLocalController.Reset();
-        if (!g_netLocalController.Raw())
-            g_netLocalController.Set(ue_wrap::engine::GetController(g_netLocal.Raw()));
         // The one-shot install of the per-subsystem observers (idempotent).
         { PP::Scope _s{PP::Bucket::InstallObs}; coop::subsystems::Install(session); }
         // The outbound local streams (coop/local_streams). A joining client's pawn is parked and
@@ -730,8 +702,12 @@ void Tick(coop::net::Session& session) {
             isHost ? worldUp
                    : (IsWorldSettled() &&
                       coop::join_membership_sweep::HasLoadTailQuiesced());
-        if (poseAuthoritative)
-            coop::local_streams::Tick(session, g_netLocal.Raw(), g_netLocalController.Raw());
+        if (poseAuthoritative) {
+            // Before the streams read the hand: the drive yields to the hand they cache, and parks a later grip again.
+            coop::hand_give::TakeReady(g_netLocal.Raw());
+            coop::away_state::Tick(coop::away_state::NowMs());  // before the pose is read: it carries the answer
+            coop::local_streams::Tick(session, g_netLocal.Raw(), ue_wrap::world_identity::LocalController());
+        }
     }
 
     // The per-slot puppet drive (coop/player/puppet_drive); the worldReadyAnnounced load is
@@ -749,6 +725,8 @@ void Tick(coop::net::Session& session) {
     // Session events (joins, disconnects) to the feed, and our Join; g_netLocal goes along so
     // remote_prop::OnRelease can dispatch Aprop_C.thrown(player).
     { PP::Scope _s{PP::Bucket::EventFeed}; coop::event_feed::Update(session, g_netLocal.Raw()); }
+
+    coop::frame_step::NoteTick(worldUp && !g_fleeing);
 }
 
 }  // namespace coop::net_pump

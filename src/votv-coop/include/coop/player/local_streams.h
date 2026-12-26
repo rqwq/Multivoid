@@ -15,6 +15,10 @@ namespace coop::net { class Session; }
 
 namespace coop::local_streams {
 
+// [dev] The away drill's seam: the pose leaves without its away bit while coop::away_state::Away() stays as it is. Off
+// outside the drill. Game thread.
+void DevNoAwayBit(bool on);
+
 // Reset the per-session edge detectors (held-prop edge, ragdoll edge, emit counters). Called
 // from net_pump::OnSessionStart BEFORE session.Start, so a stop and restart cannot carry a
 // stale "was holding prop" or "was ragdolling" state into the new session -- a stale held-prop
@@ -38,7 +42,7 @@ void* LastHeldActor();
 uint16_t CurrentHoldGen();
 
 // Per-tick outbound publish. `local` is the live local mainPlayer_C,
-// `controller` its cached controller (may be null -- pose pitch falls back to
+// `controller` this machine's controller, the ATV's during a ride (may be null -- pose pitch falls back to
 // actor rotation). Publishes the pose snapshot, streams the held prop's world
 // transform (PropSpawn broadcast on the new-held edge, PropRelease + velocity
 // on the release edge), and streams the local ragdoll pelvis physics while

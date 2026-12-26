@@ -111,7 +111,6 @@ constexpr auto kTakenTtl = std::chrono::seconds(10);
 
 enum class Reg : uint8_t { Pending, Registered, Refused };
 Reg  g_reg = Reg::Pending;
-bool g_settled = false;
 
 // The lane's own write is not a writer: a client does not put it back, the host sends it itself. Restored on every
 // exit, an absorbed fault's unwind included, so a fault inside a write cannot leave every later deviation standing.
@@ -232,7 +231,7 @@ void SendOwn(coop::net::Session* s, uint32_t eid, void* actor) {
     }
     Keep(g_held, eid, actor, h, &row);
     ++g_counts.ownSent;
-    UE_LOGI("drive_payload_sync: CLIENT own drive eid=%u ('%ls', size %.0f) -- row to the host", eid, row.name.c_str(),
+    UE_LOGI("drive_payload_sync: CLIENT own drive eid=%u ('%s', size %.0f) -- row to the host", eid, ue_wrap::log::Text(row.name).c_str(),
             row.size);
 }
 
@@ -260,8 +259,8 @@ void OnUpdPost(const sg::Call& call) {
         if (DC::WriteDriveRow(actor, keep)) DC::CallDriveUpd(actor);
     }
     ++g_counts.putBack;
-    UE_LOGI("drive_payload_sync: CLIENT drive eid=%u put back to the held row ('%ls', size %.0f; it read '%ls', %.0f)",
-            eid, keep.name.c_str(), keep.size, row.name.c_str(), row.size);
+    UE_LOGI("drive_payload_sync: CLIENT drive eid=%u put back to the held row ('%s', size %.0f; it read '%s', %.0f)",
+            eid, ue_wrap::log::Text(keep.name).c_str(), keep.size, ue_wrap::log::Text(row.name).c_str(), row.size);
 }
 
 // A client's row a host could write: finite and non-negative where the download reads it as an amount,
@@ -336,8 +335,8 @@ bool HostTakeClientRow(coop::net::Session* s, uint32_t eid, void* actor, const S
     // CGame.cpp:2761-2768).
     HostSendIfChanged(s, eid, actor, /*exceptSlot*/ senderSlot);
     ++g_counts.accepted;
-    UE_LOGI("drive_payload_sync: HOST took slot %u's row for the drive it brought, eid=%u ('%ls', size %.0f)", senderSlot,
-            eid, row.name.c_str(), row.size);
+    UE_LOGI("drive_payload_sync: HOST took slot %u's row for the drive it brought, eid=%u ('%s', size %.0f)", senderSlot,
+            eid, ue_wrap::log::Text(row.name).c_str(), row.size);
     return true;
 }
 
@@ -390,7 +389,7 @@ void ApplyBlob(const std::vector<uint8_t>& blob, uint8_t senderSlot) {
     SD::Row applied;
     if (DC::ReadDriveRow(actor, applied)) Keep(g_held, eid, actor, Hash(applied), &applied);
     ++g_counts.applied;
-    UE_LOGI("drive_payload_sync: row applied eid=%u ('%ls', size %.0f) from the host", eid, row.name.c_str(), row.size);
+    UE_LOGI("drive_payload_sync: row applied eid=%u ('%s', size %.0f) from the host", eid, ue_wrap::log::Text(row.name).c_str(), row.size);
 }
 
 // HOST: a drop intent's drive enrolled; its author's row is the one the host takes for it.
@@ -446,20 +445,14 @@ void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
     if (g_reg != Reg::Pending) return;
     g_reg = sg::WatchName(kRowUpd, kTagUpd, nullptr, &OnUpdPost) ? Reg::Registered : Reg::Refused;
+    if (g_reg == Reg::Registered && sg::NameWatchLive(kRowUpd, kTagUpd))
+        UE_LOGI("drive_payload_sync: the watch on prop_drive_C::upd is registered");
+    else
+        UE_LOGE("drive_payload_sync: the watch on prop_drive_C::upd is dead -- a drive's row changes cross no peer");
 }
 
 void Tick() {
     auto* s = g_session.load(std::memory_order_acquire);
-    if (!g_settled && g_reg != Reg::Pending) {
-        sg::ResolvePendingNames();
-        if (g_reg == Reg::Registered && sg::NameWatchLive(kRowUpd, kTagUpd)) {
-            g_settled = true;
-            UE_LOGI("drive_payload_sync: the watch on prop_drive_C::upd is live");
-        } else if (g_reg == Reg::Refused || sg::NameWatchSettled(kRowUpd, kTagUpd)) {
-            g_settled = true;
-            UE_LOGE("drive_payload_sync: the watch on prop_drive_C::upd is dead -- a drive's row changes cross no peer");
-        }
-    }
     if (!s || !s->connected()) {
         // Outside a session nothing is held by a client; a joiner's seed carries what differs.
         std::lock_guard<std::mutex> lk(g_enrolledMu);

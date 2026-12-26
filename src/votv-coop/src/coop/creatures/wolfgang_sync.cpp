@@ -56,24 +56,26 @@ sg::Verdict OnCencipedePre(const sg::Call& call) {
 
 }  // namespace
 
-void Install(N::Session* session) { g_session.store(session, std::memory_order_release); }
+void Install(N::Session* session) {
+    g_session.store(session, std::memory_order_release);
+    if (!g_watched && (g_watched = sg::WatchName(kRowCencipede, kTag, &OnCencipedePre, nullptr)))
+        UE_LOGI("wolfgang: the cave spawner's cencipede is watched");
+    else if (!g_watched) UE_LOGE("wolfgang: the gate took no watch on the cave spawner's cencipede");
+}
 
 void Tick() {
     N::Session* const s = g_session.load(std::memory_order_acquire);
     if (!s || !s->running()) return;
-    if (!g_watched && (g_watched = sg::WatchName(kRowCencipede, kTag, &OnCencipedePre, nullptr)))
-        UE_LOGI("wolfgang: the cave spawner's cencipede is watched");
     // Every part's birth (the save's at the hub's seed): the host enrols it, a client ends its own at once.
     const bool host = s->role() == N::Role::Host;
-    if (!host && WA::IsMaterializingMirror()) return;
     g_births.clear();
     coop::ambient_births::Drain(coop::ambient_births::kWolfgang, g_births);
     for (const auto& e : g_births) {
         void* const a = e.obj;
         if (e.kind != coop::ambient_births::Kind::Birth || !R::IsLiveByIndex(a, e.index)) continue;
         if (host) {
-            WA::HostEnrollExSpawn(a);   // the save's and any the catch missed; the enrolled answer at once
-        } else if (!WA::IsMirroredActor(a) && E::DestroyActor(a) && (++g_ended == 1 || (g_ended & (g_ended - 1)) == 0)) {
+            WA::HostEnroll(a);   // the save's and any the catch missed; the enrolled answer at once
+        } else if (a != WA::MaterializingActor() && !WA::IsMirroredActor(a) && E::DestroyActor(a) && (++g_ended == 1 || (g_ended & (g_ended - 1)) == 0)) {
             UE_LOGI("wolfgang: this client's own %ls ended at its birth -- the host's crosses (%d so far)",
                     R::ClassNameOf(a).c_str(), g_ended);
         }

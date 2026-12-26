@@ -127,6 +127,10 @@ constexpr const wchar_t* kClasses[] = {
 constexpr size_t kCount = sizeof(kClasses) / sizeof(kClasses[0]);
 constexpr const wchar_t* kParts[] = {L"comp_emf_C", L"comp_photographic_C", L"comp_paranormal_C"};
 bool Armed();
+// The arm running now is `name`: VOTVCOOP_ENTITY_PROBE itself, or the current arm of a list (`soap,flame`).
+bool ArmIs(const char* name);
+// An arm's end: alone, the `[ENTITY] done` line; in a list, the host's word that the next arm starts (entity_probe.cpp).
+void ArmDone();
 bool Anom();
 const wchar_t* const* List();
 size_t ListCount();
@@ -430,6 +434,45 @@ void HillRollStep(coop::net::Session& session, bool host, uint64_t t);
 bool ZSwingMode();
 void ZSwingStep(coop::net::Session& session, bool host, uint64_t t);
 bool RufusMode();
+bool KrampusFireMode();
+void KrampusFireStep(coop::net::Session& session, bool host, uint64_t t);
+bool WispZapMode();
+bool FakeLmaosMode();
+void FakeLmaosStep(coop::net::Session& session, bool host, uint64_t t);
+bool SnowmanMode();
+void SnowmanStep(coop::net::Session& session, bool host, uint64_t t);
+bool ArirShipMode();
+void ArirShipStep(coop::net::Session& session, bool host, uint64_t t);
+bool DeerHuntMode();
+void DeerHuntStep(coop::net::Session& session, bool host, uint64_t t);
+bool FleshRainMode();
+void FleshRainStep(coop::net::Session& session, bool host, uint64_t t);
+bool XmasGiftsMode();
+bool MadnessMode();
+void MadnessStep(coop::net::Session& session, bool host, uint64_t t);
+bool Hunt5Mode();   // entity_probe_33.cpp
+void Hunt5Step(coop::net::Session& session, bool host, uint64_t t);
+bool NisseMode();   // entity_probe_34.cpp
+void NisseStep(coop::net::Session& session, bool host, uint64_t t);
+bool P5Mode();      // entity_probe_35.cpp
+void P5Step(coop::net::Session& session, bool host, uint64_t t);
+bool GapsMode();    // entity_probe_36.cpp
+bool OpenMode();    // entity_probe_37.cpp
+bool PartialsMode();    // entity_probe_38.cpp
+bool AuditLeftMode();   // entity_probe_39.cpp
+void AuditLeftStep(coop::net::Session& session, bool host, uint64_t t);
+bool SharedMode();      // entity_probe_40.cpp
+void SharedStep(coop::net::Session& session, bool host, uint64_t t);
+void PartialsStep(coop::net::Session& session, bool host, uint64_t t);
+void OpenStep(coop::net::Session& session, bool host, uint64_t t);
+void GapsStep(coop::net::Session& session, bool host, uint64_t t);
+void XmasGiftsStep(coop::net::Session& session, bool host, uint64_t t);
+void WispZapStep(coop::net::Session& session, bool host, uint64_t t);
+bool BirchGazeMode();
+bool BirchKillMode();
+void BirchGazeStep(coop::net::Session& session, bool host, uint64_t t);
+bool RufusGrabMode();
+void RufusGrabStep(coop::net::Session& session, bool host, uint64_t t);
 void RufusStep(coop::net::Session& session, bool host, uint64_t t);
 bool LakeGlowMode();
 void LakeGlowStep(coop::net::Session& session, bool host, uint64_t t);
@@ -439,8 +482,11 @@ bool BedFireMode();
 void BedFireStep(coop::net::Session& session, bool host, uint64_t t);
 bool SleepEvMode();
 void SleepEvStep(coop::net::Session& session, bool host, uint64_t t);
+void SleepEvLate(coop::net::Session& session, bool host, bool slot1, uint64_t t, const ue_wrap::FVector& at);
 bool FurfurMode();
 void FurfurStep(coop::net::Session& session, bool host, uint64_t t);
+bool SnowRollMode();
+void SnowRollStep(coop::net::Session& session, bool host, uint64_t t);
 bool NestFeedMode();
 void NestFeedStep(coop::net::Session& session, bool host, uint64_t t);
 bool SkullzoneMode();
@@ -467,6 +513,8 @@ bool DeadTargetMode();
 bool BadSunDeathMode();
 bool BagRealMode();
 void BagRealStep(coop::net::Session& session, bool host, uint64_t t);
+bool SuperPhysMode();
+void SuperPhysStep(coop::net::Session& session, bool host, uint64_t t);
 bool RockThrowMode();
 void RockThrowStep(coop::net::Session& session, bool host, uint64_t t);
 bool DetectMode();
@@ -489,6 +537,32 @@ void ContendStep(coop::net::Session& session, bool host, uint64_t t);
 void WalkPushStep(coop::net::Session& session, bool host, uint64_t t);
 bool StackGrabMode();
 void StackGrabStep(coop::net::Session& session, bool host, uint64_t t);
+bool CrateShakeMode();
+bool CamTurnMode();
+bool ActSoundMode();
+void ActSoundStep(coop::net::Session& session, bool host, uint64_t t);
+bool AtvLookMode();
+void AtvLookStep(bool host, uint64_t t);
+void CamTurnStep(coop::net::Session& session, bool host, uint64_t t);
+// HOST: the light breaker on from 20 s, which powers the base PC. CLIENT: from 40 s the walk to the PC and its enter on page
+// `tab`: 0 under way, 1 in, -1 refused. In entity_probe_breaker.cpp.
+void PowerThePc(void* me, uint64_t t);
+int EnterPcOn(coop::net::Session& session, void* me, uint64_t t, int tab);
+bool ParkedMode();
+void ParkedStep(coop::net::Session& session, bool host, uint64_t t);
+bool WispHuntMode();
+void WispHuntStep(coop::net::Session& session, bool host, uint64_t t);
+bool BreakerMode();
+void BreakerStep(coop::net::Session& session, bool host, uint64_t t);
+bool NailHammerMode();
+void NailHammerStep(coop::net::Session& session, bool host, uint64_t t);
+bool CamNameMode();
+void CamNameStep(coop::net::Session& session, bool host, uint64_t t);
+bool CreepMode();
+void CreepStep(coop::net::Session& session, bool host, uint64_t t);
+bool NailGroundMode();
+void NailGroundStep(coop::net::Session& session, bool host, uint64_t t);
+void CrateShakeStep(coop::net::Session& session, bool host, uint64_t t);
 void PileWatchStep(coop::net::Session& session, bool host, uint64_t t);
 void PileFallStep(coop::net::Session& session, bool host, uint64_t t);
 void ParkRestStep(coop::net::Session& session, bool host, uint64_t t);

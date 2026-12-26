@@ -121,9 +121,12 @@ DWORD WINAPI ClassDumpThread(LPVOID /*arg*/) {
     }
     // Classes by name, loaded through the class resolver, before the every-loaded pass below so it sees them:
     // VOTVCOOP_CLASS_SCRIPT_NAMES names a file, one class name with its _C a line, and each lands as
-    // <VOTVCOOP_CLASS_SCRIPT_DIR>/<class>.txt under a "parent <name>" line.
+    // <VOTVCOOP_CLASS_SCRIPT_DIR>/<class>.txt under a "parent <name>" line. With VOTVCOOP_CLASS_SCRIPT_OFFSETS set the
+    // statements are written in memory order at their real byte offsets, an ubergraph's entries first: what a family's
+    // entry list (coop/creatures/npc_mirror_families) is written from.
     const std::string namesFile = coop::config::ReadEnv("VOTVCOOP_CLASS_SCRIPT_NAMES");
     const std::string namesDir = coop::config::ReadEnv("VOTVCOOP_CLASS_SCRIPT_DIR");
+    const bool offsets = !coop::config::ReadEnv("VOTVCOOP_CLASS_SCRIPT_OFFSETS").empty();
     if (!namesFile.empty() && !namesDir.empty()) {
         std::ifstream in(namesFile);
         std::string name;
@@ -143,8 +146,10 @@ DWORD WINAPI ClassDumpThread(LPVOID /*arg*/) {
                     out << "parent " << std::string(pn.begin(), pn.end()) << '\n';
                     for (const R::ObjectRef& o : R::ChildObjectsOf(cls)) {
                         if (o.className != L"Function") continue;
-                        const ue_wrap::script_fingerprint::Result f = ue_wrap::script_fingerprint::Of(o.object);
-                        out << "=== " << std::string(o.name.begin(), o.name.end()) << '\n' << f.text << '\n';
+                        out << "=== " << std::string(o.name.begin(), o.name.end()) << '\n'
+                            << (offsets ? ue_wrap::script_fingerprint::ListingOf(o.object)
+                                        : ue_wrap::script_fingerprint::Of(o.object).text)
+                            << '\n';
                     }
                     ++written;
                 } else {
@@ -161,7 +166,9 @@ DWORD WINAPI ClassDumpThread(LPVOID /*arg*/) {
     const std::string allDir = coop::config::ReadEnv("VOTVCOOP_CLASS_SCRIPT_ALL");
     if (!allDir.empty()) {
         size_t n = 0;
-        for (void* cls : R::FindObjectsByClass(L"BlueprintGeneratedClass")) {
+        std::vector<void*> classes = R::FindObjectsByClass(L"BlueprintGeneratedClass");
+        for (void* w : R::FindObjectsByClass(L"WidgetBlueprintGeneratedClass")) classes.push_back(w);   // the UI's too
+        for (void* cls : classes) {
             ue_wrap::game_thread::RunAndWait([&](std::atomic<int>& d) {
                 const std::wstring name = R::ToString(R::NameOf(cls));
                 std::ofstream out(allDir + "/" + std::string(name.begin(), name.end()) + ".txt",

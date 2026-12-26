@@ -4,6 +4,7 @@
 
 #include "cremator_dev_support.h"  // co-located private header (src tree, not include/)
 #include "cremator_drill_g2.h"     // the G2 arms' file, and what it shares with this one
+#include "cremator_drill_rights.h"  // the cremate-rights arms' file
 
 #include "harness/autotest.h"  // IsClientRole
 #include "harness/autotest/peer_signal.h"
@@ -285,7 +286,7 @@ void RunClient() {
     // player's quit does (network first), so the host sees slot 1 empty at once.
     OnGameThread([] {
         auto& s = harness::session_runtime::Session();
-        if (s.running()) coop::net_pump::FleeAfterNativeMenuTravel(s, "cremator drill: life 1 leaves for the rejoin");
+        if (s.running()) coop::net_pump::FleeAfterGameTravel(s, "cremator drill: life 1 leaves for the rejoin");
     });
     PS::WaitFor("this life's session stopped", 15, [] { return !harness::session_runtime::Session().running(); }, false);
     UE_LOGI("cremator-drill: DONE on client");
@@ -545,6 +546,14 @@ void ObserveLine(std::string_view line) {
     g_lines.emplace_back(line);
 }
 
+// Holds ObserveLine on the reply list from the arm's first add to the arm's end, however it ends: the drill thread adds
+// it once and the destructor takes it off on the game thread.
+struct LineWatch {
+    bool on = false;
+    void Add() { CMD::AddReplyObserver(&ObserveLine); on = true; }
+    ~LineWatch() { if (on) OnGameThread([] { CMD::RemoveReplyObserver(&ObserveLine); }); }
+};
+
 size_t LineCount() {
     std::lock_guard<std::mutex> lk(g_lineMu);
     return g_lines.size();
@@ -601,12 +610,13 @@ void RunHostCremate(const std::string& arm) {
     // receipt does not move, but its landing is not judged here).
     const int wantLanded = kick || arm == "cremate-survive" ? 1 : arm == "cremate-dropped" ? 0 : -1;
     if (!Await("client_ready", kJoinSec) || !ClientSettled()) return;
+    LineWatch watch;
     C::FireboxMove move;
     bool watching = false;
     std::wstring key;
     std::string no;
     OnGameThread([&] {
-        CMD::SetReplyObserver(&ObserveLine);
+        watch.Add();
         watching = WatchLanding(move);
         if (watching) key = coop::interactable_sync::CrematorKey(move.actor);
         no = PlayerNo(kClientSlot);
@@ -667,9 +677,7 @@ void RunClientCremate(const std::string& arm) {
 // Removes the nodes the host granted, on every way out of the arm. Game thread posts through Submit.
 struct Revoke {
     std::vector<std::string> lines;
-    ~Revoke() {
-        for (const std::string& l : lines) CMD::Submit(l);
-    }
+    ~Revoke() { for (const std::string& l : lines) CMD::Submit(l); }
 };
 
 constexpr int kStillCm = 150;  // an observer nobody ordered stands where it did, give or take its own shuffling
@@ -678,9 +686,10 @@ constexpr int kStillCm = 150;  // an observer nobody ordered stands where it did
 void RunHostRefusal(const std::string& arm) {
     const bool exempt = arm == "cremate-exempt";
     if (!Await("a_ready", kJoinSec) || (exempt && !Await("b_ready", kJoinSec))) return;
+    LineWatch watch;
     std::string a, b;
     OnGameThread([&] {
-        CMD::SetReplyObserver(&ObserveLine);
+        watch.Add();
         a = PlayerNo(1);
         b = PlayerNo(2);
     });
@@ -725,9 +734,10 @@ void RunClientRefusal(const std::string& arm) {
     if (coop::players::Registry::Get().LocalPeerId() == 1) {
         Mark("a_ready");
         if (!Await("perm_ready", kSignalSec)) return;
+        LineWatch watch;
         std::string no;
         OnGameThread([&] {
-            CMD::SetReplyObserver(&ObserveLine);
+            watch.Add();
             no = PlayerNo(arm == "cremate-host" ? 0 : arm == "cremate-self" ? 1 : 2);
         });
         CMD::Submit("cremate " + no);
@@ -756,6 +766,7 @@ DWORD WINAPI Thread(LPVOID /*arg*/) {
     if (!PS::Begin("cremator-drill")) return 0;
     // `g3`, `g3low` and `g5` run the burn arms alone; `g2*` a client's handle press; `1` runs the lever arms.
     const std::string arm = coop::config::ResolveEnum(coop::config_registry::rows::cremator_drill);
+    if (arm.rfind("cremate-rights", 0) == 0) { RunRights(arm == "cremate-rights-burn"); return 0; }
     if (arm.rfind("cremate", 0) == 0) {
         const bool refusal = arm == "cremate-exempt" || arm == "cremate-self" || arm == "cremate-host";
         const bool client = harness::autotest::IsClientRole();

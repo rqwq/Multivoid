@@ -15,6 +15,10 @@ namespace ue_wrap::engine {
 // live Character or its movement does not read.
 void* GetCharacterMovementComponent(void* characterPawn);
 
+// The movement component's GravityScale. False for anything but a live Character or when the field does not resolve.
+bool SetCharacterGravityScale(void* characterPawn, float scale);
+bool ReadCharacterGravityScale(void* characterPawn, float& out);
+
 // The UStaticMeshComponent subobject of `actor` (a reflection child walk); nullptr if none. Game
 // thread.
 void* GetStaticMeshComponent(void* actor);
@@ -22,6 +26,10 @@ void* GetStaticMeshComponent(void* actor);
 // UActorComponent::SetComponentTickEnabled; the puppet's CMC is parked at spawn so it does not
 // fight the pose drive. Game thread.
 bool SetComponentTickEnabled(void* component, bool enabled);
+
+// UActorComponent::SetTickableWhenPaused: a component that does not tick in a paused game (a skeletal mesh by default) takes
+// no new pose there. Game thread.
+bool SetTickableWhenPaused(void* component, bool tickable);
 
 // UActorComponent::IsComponentTickEnabled; false when it does not read. Game thread.
 bool IsComponentTickEnabled(void* component);
@@ -79,13 +87,25 @@ bool ReadComponentHiddenInGame(void* component, bool& out);
 // render state dirty, which a bit write does not). False when the function does not resolve. Game thread.
 bool SetComponentCastShadow(void* component, bool castShadow);
 
+// A UPrimitiveComponent's three shadow flags: CastShadow, bCastDynamicShadow and bCastHiddenShadow, each read as
+// ReadComponentVisible reads its bit. False, the outputs untouched, on a null or dead component or a flag that does
+// not resolve. Game thread.
+bool ReadComponentShadowFlags(void* component, bool& cast, bool& dynamic, bool& hidden);
+
 // Force VisibilityBasedAnimTickOption = AlwaysTickPoseAndRefreshBones (a byte write; no setter
 // exists): an unrendered remote body otherwise stops posing. Game thread.
 bool SetAnimTickAlways(void* skeletalMeshComponent);
 
+// The same byte read back (0 is AlwaysTickPoseAndRefreshBones). False, `out` untouched, on a null or dead component.
+bool ReadAnimTickOption(void* skeletalMeshComponent, uint8_t& out);
+
 // USkinnedMeshComponent::SetSkeletalMesh(NewMesh, bReinitPose=true), resolved on the owning class.
 // Game thread.
 bool SetSkeletalMesh(void* skeletalMeshComponent, void* skeletalMeshAsset);
+
+// A dynamic material's `color` parameter, written and read. Game thread.
+bool SetMaterialColor(void* mid, const FLinearColor& value);
+bool ReadMaterialColor(void* mid, FLinearColor& out);
 
 // USkeletalMeshComponent::SetAnimClass: assign and instantiate an AnimBP class. Game thread.
 bool SetAnimClass(void* skeletalMeshComponent, void* animBlueprintClass);
@@ -99,6 +119,11 @@ void* CreateDynamicMaterialInstance(void* component, int32_t elementIndex, void*
 // UMaterialInstanceDynamic::SetTextureParameterValue; the kel body materials expose their diffuse
 // as 'tex'. Game thread.
 bool SetTextureParameterValue(void* materialInstanceDynamic, const wchar_t* paramName, void* texture);
+void* GetTextureParameterValue(void* materialInstanceDynamic, const wchar_t* paramName);
+
+// UMaterialInstanceDynamic::K2_GetTextureParameterValue: the texture the material holds under this name; null when it
+// has no parameter of that name, or the call does not dispatch. Game thread.
+void* GetTextureParameterValue(void* materialInstanceDynamic, const reflection::FName& param);
 
 // UMaterialInstanceDynamic::SetScalarParameterValue. The name overload takes the parameter that
 // is already an FName on the actor holding the material (grime's cleanParameter, which differs
@@ -146,6 +171,8 @@ bool DestroyComponent(void* component, void* contextObject);
 // UAudioComponent::Play(StartTime = 0): the component's sound from its start. False when `audio` is not
 // live or the call does not dispatch. Game thread.
 bool PlayAudioComponent(void* audio);
+// The same from `startTime` seconds into its sound (UAudioComponent::Play's StartTime). Game thread.
+bool PlayAudioComponentAt(void* audio, float startTime);
 
 // UAudioComponent::IsPlaying: whether the component's sound is playing now. False when `audio` is not
 // live, the call does not dispatch, or nothing plays. Game thread.
@@ -154,5 +181,9 @@ bool IsAudioComponentPlaying(void* audio);
 // UPrimitiveComponent::IsOverlappingActor: whether `component` overlaps `actor` now. False when either is null or not
 // live, the call does not dispatch, or nothing overlaps. Game thread.
 bool IsOverlappingActor(void* component, void* actor);
+
+// KismetSystemLibrary::GetComponentBounds: the world box of ONE component (a skeletal mesh's own, never the actor's capsule
+// among its components). False when `component` is not live or the call does not dispatch. Game thread.
+bool TryGetComponentBounds(void* component, FVector& outOrigin, FVector& outBoxExtent);
 
 }  // namespace ue_wrap::engine

@@ -3,13 +3,17 @@
 #include "ue_wrap/core/gc_pin.h"
 #include "coop/session/shutdown.h"
 
+#include "coop/content_store/content_store.h"
 #include "coop/element/registry.h"  // ReportBandPeaksAtSessionEnd
 #include "coop/input/game_window_proc.h"
 #include "coop/net/session.h"
+#include "coop/printer_model/model_worker.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/hook.h"
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/ufunction_hook.h"
 #include "ue_wrap/core/uobject_listeners.h"
+#include "ue_wrap/facts/function_row.h"
 
 #include <windows.h>
 
@@ -18,11 +22,11 @@
 
 namespace coop::shutdown {
 
-subscription::SubscriberList<> restoreBeforeHooksGo{"shutdown restore"};
+UE_FACT_FN(kRowQuitGame, "shutdown", L"KismetSystemLibrary", L"QuitGame", Declared);
 
 // Global atomic shutdown flag -- file-private (internal linkage). Read through the public
-// IsShuttingDown(); the only writers are in this file, DoShutdown()'s compare_exchange and
-// the process-exit persist. Once tripped it NEVER clears, the process being on its way
+// IsShuttingDown(); the only writers are in this file, DoShutdown()'s compare_exchange,
+// OnGameQuit() and the process-exit persist. Once tripped it NEVER clears, the process being on its way
 // down, and it needs no public setter because no external writer exists.
 static std::atomic<bool> g_shuttingDown{false};
 
@@ -37,12 +41,37 @@ bool g_didShutdown = false;
 HWND g_titledHwnd = nullptr;   // the window whose title is already set
 coop::net::Session* g_session = nullptr;
 
+// After the engine took the game's QuitGame; a call that a pre hook refused never comes here. The process ends at the
+// end of this frame, so the session says goodbye now. The flag is tripped first: from here the timeline posts no
+// teardown of the stopped session into a world the engine is ending. The hooks stay, as this runs under one, and a
+// DoShutdown that follows returns at once. Stop is asked for a start still in progress too: it waits for it.
+void OnGameQuit(void* /*context*/, void* /*caller*/, void* /*result*/) {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) return;
+    coop::net::Session* session = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_slowMu);
+        session = g_session;
+    }
+    const ULONGLONG start = ::GetTickCount64();
+    const bool ran = session && session->running();
+    if (session) session->Stop();
+    UE_LOGI("shutdown: the game is quitting -- %s, %llu ms", ran ? "the session stopped first" : "no session ran",
+            ::GetTickCount64() - start);
+}
+
 }  // namespace
 
 void SetSession(coop::net::Session* session) {
     if (!session) return;
     std::lock_guard<std::mutex> lk(g_slowMu);
     if (!g_session) g_session = session;
+}
+
+void WatchGameQuit() {
+    static bool s_watched = false;
+    if (s_watched) return;
+    const ue_wrap::facts::Resolved quit = ue_wrap::facts::Resolve(kRowQuitGame);
+    s_watched = quit && ue_wrap::ufunction_hook::InstallPostHook(quit, &OnGameQuit);
 }
 
 void OnWindowMessage(void* hwnd, unsigned msg, uintptr_t wp) {
@@ -109,11 +138,12 @@ void DoShutdown() {
             g_session, coop::input::game_window_proc::Hwnd());
 
     if (g_session) g_session->Stop();
+    coop::content_store::Stop();  // its thread is detached: told to end, never joined
+    coop::printer_model::worker::Stop();  // likewise
     coop::element::Registry::Get().ReportBandPeaksAtSessionEnd();  // quitting skips the teardown, so DisconnectAll never says it
     ::Sleep(100);  // let detached pollers observe g_shuttingDown
     ue_wrap::game_thread::Uninstall();
     ue_wrap::uobject_listeners::Uninstall();
-    restoreBeforeHooksGo.Call();  // the Vulkan overlay's two loader slots, with the hooks lifted
     ue_wrap::hook::Shutdown();
     // From here on a GC pin releases WITHOUT touching the engine. Pins can live inside
     // statics (the proxy map, the permanent audio pins), so their destructors run at DLL
@@ -127,7 +157,9 @@ void DoShutdown() {
 void FlushLogAtProcessExit() {
     // See the header for the census of what this deliberately does NOT do and why. Everything
     // here must be safe under the loader lock with every other thread already terminated: no
-    // mutex, no join, no socket, no hook teardown, no sleep.
+    // join, no socket, no hook teardown, no sleep, and no wait on a mutex: the log's own lock is
+    // taken only when free (ue_wrap::log::BeginProcessExit, set by DllMain first), since its
+    // flusher thread may have been killed holding it.
     //
     // The flag first, and via the same atomic DoShutdown uses -- it costs nothing and it means
     // any thread that somehow survived stops on its next check.

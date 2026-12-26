@@ -9,6 +9,7 @@
 #include "ue_wrap/actors/floppy_disc.h"
 #include "ue_wrap/actors/prop.h"      // GetKeyString (the settled-disc line)
 #include "ue_wrap/core/cached_obj_ref.h"
+#include "ue_wrap/core/class_ready.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
@@ -54,19 +55,10 @@ std::atomic<coop::net::Session*> g_session{nullptr};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_spawnSeam{false};
 
-// The install runs off the pump, about 60 times a second, and a class that is absent costs a
-// whole-array walk per try (FindClass caches only a hit), so an unresolved name is not a slow start
-// but a walk a tick on the game thread for the rest of the session. The pointer is therefore
-// resolved once and kept, the retry is throttled, and a resolve that never lands gives up loudly
-// instead of quietly costing the frame.
-constexpr uint64_t kResolveRetryMs  = 1000;
-constexpr int      kMaxResolveTries = 30;
+// The spawn seam is installed by a class_ready group on GameplayStatics, from a posted task of its ready: the install step
+// below waits on the seam, one step a tick, and a seam that cannot be installed is said once and never retried.
 UE_FACT_FN(kRowBeginDeferredSpawn, "floppy_slot_entry", L"GameplayStatics", L"BeginDeferredActorSpawnFromClass",
            Declared);
-ue_wrap::facts::Resolved g_deferredFn;
-uint64_t g_nextResolveMs = 0;
-int      g_resolveTries  = 0;
-bool     g_resolveGaveUp = false;
 
 // The interceptor registrations, kept so the session teardown can hand them back: the overlap
 // UFunctions are dropped with the rest of the device cache when the world goes, and an entry left
@@ -219,13 +211,10 @@ void OnBeginDeferredSpawn(void* /*context*/, void* /*sourceObject*/, void* spawn
 
 // The overlap entry, one interceptor for every device kind and both roles.
 //
-// On the thread rule: an interceptor CAN fire off the game thread, and this one reads a table the
-// spawn seams write, so it would not be safe if it did. It does not -- a component reports its
-// overlaps from UpdateOverlaps and both spawn seams are actor spawns, all three game-thread only,
-// so the table has one writer and one reader on one thread. The transit verdict calls no engine
-// function and touches no actor memory; the settled-disc verdict reads the disc the delegate has
-// just handed over, which is live for the length of the dispatch, and the drive table, which is
-// game-thread only as well.
+// The interceptor runs on the game thread, as do the spawn seams that write the table it reads. The
+// transit verdict calls no engine function and touches no actor memory; the settled-disc verdict reads
+// the disc the delegate has just handed over, which is live for the length of the dispatch, and the
+// drive table, which is game-thread only as well.
 bool OnSlotOverlapPre(void* self, void* params) {
     if (!params) return false;
     // The delegate signature is (UPrimitiveComponent* Overlapped, AActor* OtherActor, ...): the
@@ -252,34 +241,52 @@ bool OnSlotOverlapPre(void* self, void* params) {
     return true;                                      // replace the dispatch: no insert, no destroy
 }
 
+// A device kind's class was unlisted: its overlap UFunctions are gone, so the interceptors on them go back and the install step
+// runs again once the wrapper has the entries of the new listing.
+void OnOverlapGone() {
+    for (size_t i = 0; i < g_registeredCount; ++i)
+        GT::UnregisterInterceptor(g_registered[i], &OnSlotOverlapPre);
+    g_registeredCount = 0;
+    g_registerWarned = false;
+    g_installed.store(false, std::memory_order_release);
+}
+
+// A posted task of the group's ready: GameplayStatics is listed, so the row resolves or never will.
+void InstallSpawnSeam() {
+    if (g_spawnSeam.load(std::memory_order_acquire)) return;
+    const ue_wrap::facts::Resolved fn = ue_wrap::facts::Resolve(kRowBeginDeferredSpawn);
+    if (fn && ue_wrap::ufunction_hook::InstallPostHook(fn, &OnBeginDeferredSpawn)) {
+        g_spawnSeam.store(true, std::memory_order_release);
+        UE_LOGI("floppy_slot_entry: spawn seam installed on %ls -- a disc that materialises is "
+                "marked in transit for %llu ms", P::name::BeginDeferredSpawnFn,
+                static_cast<unsigned long long>(kTransitMs));
+    } else {
+        UE_LOGE("floppy_slot_entry: %ls did not resolve or would not take a post hook. Nothing is "
+                "marked in transit, so a device on the peer that did not eject will swallow a disc and its destroy "
+                "will be relayed.", P::name::BeginDeferredSpawnFn);
+    }
+}
+
+// The class is listed (in the index's drain, where nothing is created): the install is posted. A native class is never
+// unlisted and a Func patch has no unpatch, so the group has no gone.
+bool OnClassReady(void* /*ctx*/, void* const* /*classes*/) {
+    GT::Post([] { InstallSpawnSeam(); });
+    return true;
+}
+
 }  // namespace
 
 void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
+    FS::SetOverlapGoneFn(&OnOverlapGone);
+
+    static ue_wrap::class_ready::Group* s_group = nullptr;
+    static const wchar_t* const kNames[] = {L"GameplayStatics"};
+    if (!s_group) s_group = ue_wrap::class_ready::Watch(kNames, 1, &OnClassReady, nullptr, nullptr);
 
     // The spawn seam first: without it every mark is missing and the interceptors below would
     // register and refuse nothing.
-    if (!g_spawnSeam.load(std::memory_order_acquire)) {
-        if (g_resolveGaveUp) return;
-        const uint64_t now = NowMs();
-        if (now < g_nextResolveMs) return;
-        g_nextResolveMs = now + kResolveRetryMs;
-        if (!g_deferredFn) g_deferredFn = ue_wrap::facts::Resolve(kRowBeginDeferredSpawn);
-        if (g_deferredFn && ue_wrap::ufunction_hook::InstallPostHook(g_deferredFn,
-                                                                    &OnBeginDeferredSpawn)) {
-            g_spawnSeam.store(true, std::memory_order_release);
-            UE_LOGI("floppy_slot_entry: spawn seam installed on %ls -- a disc that materialises is "
-                    "marked in transit for %llu ms", P::name::BeginDeferredSpawnFn,
-                    static_cast<unsigned long long>(kTransitMs));
-        } else if (++g_resolveTries >= kMaxResolveTries) {
-            g_resolveGaveUp = true;
-            UE_LOGE("floppy_slot_entry: %ls did not resolve or would not take a post hook in %d "
-                    "tries -- GIVING UP. Nothing is marked in transit, so a device on the peer that "
-                    "did not eject will swallow a disc and its destroy will be relayed.",
-                    P::name::BeginDeferredSpawnFn, kMaxResolveTries);
-        }
-        return;   // one step a tick; the interceptors go on once the marks exist
-    }
+    if (!g_spawnSeam.load(std::memory_order_acquire)) return;   // one step a tick; the interceptors go on once the marks exist
 
     if (g_installed.load(std::memory_order_acquire)) { ReportPeriodic(); return; }
 
@@ -333,11 +340,7 @@ void OnDisconnect() {
     // device wrapper drops its overlap UFunctions with the rest of its cache, so a registration
     // left against one would have the table judging whatever takes that address next. The spawn
     // seam stays -- a Func patch has no unpatch, and its callback is world-agnostic.
-    for (size_t i = 0; i < g_registeredCount; ++i)
-        GT::UnregisterInterceptor(g_registered[i], &OnSlotOverlapPre);
-    g_registeredCount = 0;
-    g_registerWarned = false;
-    g_installed.store(false, std::memory_order_release);
+    OnOverlapGone();
     for (auto& t : g_transit) { t.disc.Reset(); t.bornMs = 0; t.logged = 0; }
     g_session.store(nullptr, std::memory_order_release);
 }

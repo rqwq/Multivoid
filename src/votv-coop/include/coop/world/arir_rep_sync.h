@@ -5,10 +5,12 @@
 // fire tank's, a gray boar's and theEvil's deaths, the follower's pickups, the ship and float photos, the player's wake.
 // Every peer ran them against its own copy, so each machine drifted to its own value, and what a client read from it
 // (a brownie trail's note, the shrimp eaters' tier) was its own. HOST: the value is sent (EventCue 105, x = the value)
-// when an addAriralRep returns that moved it, once a second when it moved by any other route, and to a joiner. CLIENT:
+// when an addAriralRep returns that moved it, and to a joiner (a load writes it from the save, which a joiner gets). CLIENT:
 // its own addAriralRep is refused, and the host's value is written in; what its own player did (its wake, its swing at
 // the follower, its photo of the visit ship) is asked of the host (ArirRepIntent), which makes it as its own, a photo
-// once. Game thread.
+// once. The host reads each cause itself: a wake it saw from the slot's rest reports, of the amount its own
+// ariralRepHandler.calcRep gives; a follower within the swing's reach; the visit ship within the photo's. A per-slot
+// IntentBucket bounds the asks, and each refusal is counted by its cause (RefusalTally). Game thread.
 
 #pragma once
 
@@ -26,9 +28,6 @@ namespace coop::arir_rep_sync {
 inline constexpr uint32_t kCueArirRep = 105;
 
 void Install(coop::net::Session* session);
-
-// The watch, retried until registered, and the host's once-a-second read. Game thread, once per pump tick.
-void Tick();
 
 // HOST: the value to a joiner at its ready edge.
 void SendJoin(int slot);

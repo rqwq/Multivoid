@@ -4,6 +4,8 @@
 
 #include "coop/creatures/npc_mirror.h"
 
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/element/mirror_manager.h"
 #include "coop/element/bind_wait.h"       // GiveUp: a spawn cancelled while its class loads
 #include "coop/element/class_load_wait.h"  // ParkSpawn / Cancel: a spawn waiting on its class load
@@ -14,30 +16,37 @@
 #include "coop/element/mirror_defer.h"  // a fresh mirror stays hidden until the reveal
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
+#include "coop/player/players_registry.h"
+#include "coop/creatures/creature_class.h"
+#include "coop/creatures/creature_show_copy.h"  // OnMirrorBound / OnMirrorEnded
+#include "coop/creatures/creature_show_wire.h"  // SpawnHiddenByteOk
+#include "coop/dev/show_red.h"                  // [dev] the drill's red arm
 #include "coop/creatures/npc_adoption.h"
 #include "coop/creatures/kerfur_dress_sync.h"  // OnMirrorBound / OnMirrorEnded: an Omega's outfit the host said before the bind
 #include "coop/creatures/npc_ride.h"  // a stored ride is applied to the new mirror
 #include "coop/creatures/kerfur_prop_adoption.h"  // the deferred prop-form kerfur adoption
 #include "coop/creatures/kerfur_reconcile.h"  // ArmPendingRetireByEid
 #include "coop/creatures/npc_mirror_brain.h"  // PrepareBirth / SetUpPresentation: a parked family's mirror has its brain off
+#include "npc_mirror_families.h"  // src-local: what the install parks and arms, by the spawned class's row
 #include "coop/props/join_membership_sweep.h"  // TickClientReconcile
+#include "coop/props/prop_echo_suppress.h"  // ScopedMirrorSpawn around the mirror's spawn
 #include "coop/dev/kerfur_census.h"  // the one-shot kerfur census
 #include "coop/creatures/npc_sync.h"
 #include "coop/world/creature_event_relay.h"  // OnMirrorBound: the host's event count for a new mirror
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/class_resolve.h"
-#include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/engine/engine.h"
-#include "ue_wrap/actors/kerfur.h"  // NeutralizeAiTimers
 #include "ue_wrap/actors/spawner_stamp.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
-#include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/walk_timer.h"  // [WALK-TIME] attribution of the tick's steps
-#include "ue_wrap/core/sdk_profile.h"  // NpcClass_Wisp, NpcClass_GeomOcta, NpcClass_Deer (the mirrors that keep their actor tick)
 #include "ue_wrap/core/types.h"
 
+#include <cstdlib>
+#include <iterator>
+#include <unordered_map>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -65,90 +74,6 @@ void*    g_stampDropClass   = nullptr;
 uint64_t g_stampDropListing = 0;
 
 using coop::element::NpcMirrors;   // canonical accessor (coop/element/mirror_managers.h)
-
-// The wisp's landing replay: its landing gate reads a floor the parked movement never updates, so the pose drive
-// replays that edge (the landing drive on the grounded edge) once the mirror is marked. A local shy despawn makes
-// the host's later EntityDestroy a no-op.
-void ArmWispLanding(coop::element::ElementId eid) {
-    if (coop::element::Npc* el = NpcMirrors().Get(eid)) {
-        el->MarkWispMirror();
-    } else {
-        // Unreachable after a successful install; a silent miss would be a mirror that never
-        // fades in.
-        UE_LOGW("npc-sync[client OnSpawn]: wisp mirror eid=%u not retrievable post-install -- "
-                "landing drive NOT armed (mirror would stay faded-out)", eid);
-    }
-}
-
-// The deer's floor: its ReceiveTick turns the mesh's SpringArm by the floor under it (CharacterMovement's CurrentFloor),
-// which a parked movement tick never refreshes, so the pose drive asks the engine for it as the mirror moves.
-void ArmDeerFloor(coop::element::ElementId eid) {
-    if (coop::element::Npc* el = NpcMirrors().Get(eid)) {
-        el->MarkFloorMirror();
-    } else {
-        // Unreachable after a successful install; a silent miss would be a mirror whose body keeps the lean of the
-        // floor it spawned on.
-        UE_LOGW("npc-sync[client OnSpawn]: deer mirror eid=%u not retrievable post-install -- floor refresh NOT armed", eid);
-    }
-}
-
-// What the mirror install parks, by the spawned class's name. A class with a row may keep its actor tick (the
-// movement tick is always parked: an ACharacter mirror whose movement ticks falls under gravity between pose packets)
-// and may arm something on its mirror; every other class takes both ticks off. The wisp keeps its actor tick: its
-// ReceiveTick is per-viewer cosmetics (fade-in, bob, the shy despawn), not AI. The Octa keeps it for its turn toward
-// the target and its charge rings (its decisions are parked by npc_mirror_brain); it needs no landing replay, since
-// the mirror spawns at the host's current pose and the pose stream carries it down. The deer keeps it for its dissolve
-// (the camera's nearness, each viewer's own) and for the lean of its body on the floor; the floor the tick reads is
-// the pose drive's to refresh.
-struct MirrorTickRow {
-    const wchar_t* cls;
-    bool           keepActorTick;
-    void         (*onMirror)(coop::element::ElementId eid);   // null: nothing to arm
-};
-constexpr MirrorTickRow kMirrorTicks[] = {
-    {ue_wrap::profile::name::NpcClass_Wisp,     true, &ArmWispLanding},
-    {ue_wrap::profile::name::NpcClass_GeomOcta, true, nullptr},
-    {ue_wrap::profile::name::NpcClass_Deer,     true, &ArmDeerFloor},
-};
-
-constexpr size_t kMirrorTickCount = sizeof(kMirrorTicks) / sizeof(kMirrorTicks[0]);
-
-// The rows' class names as engine FNames, resolved once (as npc_mirror_brain_table resolves its tables'), so a class is
-// told from a row by two integers and no spawn renders a name. Null until every name has resolved.
-const R::FName* MirrorTickNames() {
-    static bool resolved = false;
-    static R::FName held[kMirrorTickCount];
-    if (!resolved) {
-        if (!ue_wrap::fname_utils::Resolved()) return nullptr;
-        for (size_t i = 0; i < kMirrorTickCount; ++i) {
-            held[i] = ue_wrap::fname_utils::StringToFName(kMirrorTicks[i].cls);
-            if (held[i].ComparisonIndex == 0 && held[i].Number == 0) return nullptr;
-        }
-        resolved = true;
-    }
-    return held;
-}
-
-// The row of the spawned actor's class, or null for a class with none. While the names cannot yet be resolved the class
-// is told by its rendered name instead (said once), so a class that has a row gets it either way.
-const MirrorTickRow* MirrorTickRowOf(void* actor) {
-    const R::FName& name = R::NameOf(R::ClassOf(actor));
-    const R::FName* names = MirrorTickNames();
-    if (!names) {
-        static bool said = false;
-        if (!said) {
-            said = true;
-            UE_LOGW("npc-sync[client OnSpawn]: the tick table's class names are not resolved -- a mirror is told by "
-                    "its rendered name");
-        }
-        for (const MirrorTickRow& row : kMirrorTicks)
-            if (R::NameEquals(name, row.cls)) return &row;
-        return nullptr;
-    }
-    for (size_t i = 0; i < kMirrorTickCount; ++i)
-        if (name.ComparisonIndex == names[i].ComparisonIndex && name.Number == names[i].Number) return &kMirrorTicks[i];
-    return nullptr;
-}
 
 // A save-persisted NPC the joining client also loaded from the transferred save is adopted by
 // class match through npc_adoption's deferred poll: the local twin spawns on an invisible path
@@ -186,6 +111,11 @@ void OnEntitySpawn(const coop::net::EntitySpawnPayload& payload) {
     if (payload.className.len == 0 || payload.className.len > 63) {
         UE_LOGW("npc-sync[client OnSpawn]: bad className.len=%u -- dropping",
                 payload.className.len);
+        return;
+    }
+    if (!coop::creature_show_wire::SpawnHiddenByteOk(payload.hostHidden)) {
+        UE_LOGW("npc-sync[client OnSpawn]: bad hostHidden=%u -- dropping (eid=%u)", payload.hostHidden,
+                payload.elementId);
         return;
     }
     std::wstring classW;
@@ -241,7 +171,7 @@ void OnEntitySpawn(const coop::net::EntitySpawnPayload& payload) {
     }
     // The allowlist gate: a peer could send any className, so only subclasses of the NPC bases
     // materialise. A class already loaded here is judged by it as well.
-    if (!coop::npc_sync::IsAllowlistedClass(actorClass)) {
+    if (!coop::creature_class::IsCreature(actorClass)) {
         UE_LOGW("npc-sync[client OnSpawn]: class '%ls' is NOT on NPC allowlist -- "
                 "rejecting (eid=%u; peer is broadcasting non-NPC EntitySpawn?)",
                 classW.c_str(), payload.elementId);
@@ -262,12 +192,12 @@ void OnEntitySpawn(const coop::net::EntitySpawnPayload& payload) {
     if (payload.savePersisted) {
         coop::npc_adoption::ArmAdoption(payload.elementId, classW, actorClass,
                                         payload.locX, payload.locY, payload.locZ,
-                                        payload.rotPitch, payload.rotYaw, payload.rotRoll);
+                                        payload.rotPitch, payload.rotYaw, payload.rotRoll, payload.hostHidden != 0);
         return;
     }
     SpawnFreshNpcMirror(classW, actorClass, payload.elementId,
                         payload.locX, payload.locY, payload.locZ,
-                        payload.rotPitch, payload.rotYaw, payload.rotRoll,
+                        payload.rotPitch, payload.rotYaw, payload.rotRoll, payload.hostHidden != 0,
                         coop::net::SanitizeWireScaleAxis(payload.scaleX),
                         coop::net::SanitizeWireScaleAxis(payload.scaleY),
                         coop::net::SanitizeWireScaleAxis(payload.scaleZ));
@@ -275,7 +205,7 @@ void OnEntitySpawn(const coop::net::EntitySpawnPayload& payload) {
 
 bool SpawnFreshNpcMirror(const std::wstring& classW, void* actorClass, uint32_t elementId,
                          float locX, float locY, float locZ,
-                         float rotPitch, float rotYaw, float rotRoll,
+                         float rotPitch, float rotYaw, float rotRoll, bool hostHidden,
                          float scaleX, float scaleY, float scaleZ) {
     using ue_wrap::ParamFrame;
     using ue_wrap::Call;
@@ -306,10 +236,6 @@ bool SpawnFreshNpcMirror(const std::wstring& classW, void* actorClass, uint32_t 
     xform.SY = scaleY;
     xform.SZ = scaleZ;
 
-    // The bypass slot is marked before the spawn so our own client-side interceptor lets it
-    // through; consumed by the next interceptor fire for this class.
-    coop::npc_sync::MarkIncomingNpcSpawn(actorClass);
-
     constexpr uint8_t kAlwaysSpawn = 1;
     void* spawned = nullptr;
     {
@@ -317,8 +243,6 @@ bool SpawnFreshNpcMirror(const std::wstring& classW, void* actorClass, uint32_t 
         if (!begin.valid()) {
             UE_LOGE("npc-sync[client OnSpawn]: ParamFrame(BeginDeferred) invalid -- dropping eid=%u",
                     elementId);
-            // The slot is cleared: the spawn it was marked for will not happen.
-            coop::npc_sync::ClearIncomingNpcSpawn();
             return false;
         }
         begin.Set<void*>(L"WorldContextObject", worldCtx);
@@ -326,20 +250,18 @@ bool SpawnFreshNpcMirror(const std::wstring& classW, void* actorClass, uint32_t 
         begin.SetRaw(L"SpawnTransform", &xform, sizeof(xform));
         begin.Set<uint8_t>(L"CollisionHandlingOverride", kAlwaysSpawn);
         begin.Set<void*>(L"Owner", nullptr);
+        // Our own mirror: the guest's birth rule (coop/world/shared_births) lets this spawn through.
+        const coop::prop_echo_suppress::ScopedMirrorSpawn mirror;
         if (!Call(g_gsCdo, begin)) {
             UE_LOGE("npc-sync[client OnSpawn]: BeginDeferredActorSpawnFromClass call failed for "
                     "'%ls' eid=%u", classW.c_str(), elementId);
-            coop::npc_sync::ClearIncomingNpcSpawn();
             return false;
         }
         spawned = begin.Get<void*>(L"ReturnValue");
     }
     if (!spawned) {
-        UE_LOGE("npc-sync[client OnSpawn]: BeginDeferred returned null for '%ls' eid=%u "
-                "(suppressor swallowed it? bypass slot not consumed?)",
+        UE_LOGE("npc-sync[client OnSpawn]: BeginDeferred returned null for '%ls' eid=%u",
                 classW.c_str(), elementId);
-        // Cleared so a later local spawn of the same class does not pass through.
-        coop::npc_sync::ClearIncomingNpcSpawn();
         return false;
     }
     // Spawned as the game's own spawner spawns the class: what that spawner writes between the two halves is
@@ -441,25 +363,19 @@ bool SpawnFreshNpcMirror(const std::wstring& classW, void* actorClass, uint32_t 
         }
         return false;
     }
+    // The host's word that its copy is hidden, before this one is ever drawn; the reveal below keeps it.
+    if (hostHidden && !coop::dev::show_red::BornShown())  // [dev] red bornshown
+        coop::mirror_defer::SetHostHidden(elementId, spawned, true);
     // A creature of a family that is not parked ran its BeginPlay in the finish, so its own setEvent(true) is
     // registered: the relay retracts it and applies the host's count. A parked family's BeginPlay was refused: the
-    // zombie never calls setEvent, and the hound's true comes from the presentation set-up below, after this call.
+    // zombie never calls setEvent, the Krampus's true is not taken (its false is refused with it), and the hound's and
+    // the antibreather's true come from the presentation set-up below, after this call.
     coop::creature_event_relay::OnMirrorBound(eid, spawned);
     // The presentation its refused BeginPlay would have set up.
     coop::npc_mirror_brain::SetUpPresentation(spawned, coop::npc_mirror_brain::Origin::Spawned);
-    // Parked so the streamed pose drive is authoritative: the movement tick is always off, the actor
-    // tick off unless the class's row (kMirrorTicks) keeps it (the AnimBP still ticks and reads the
-    // velocity the drive writes).
-    const MirrorTickRow* tickRow = MirrorTickRowOf(spawned);
-    if (tickRow && tickRow->keepActorTick) {
-        ue_wrap::puppet::DisableMovementTick(spawned);
-    } else {
-        ue_wrap::puppet::DisableCharacterTicks(spawned);
-    }
-    if (tickRow && tickRow->onMirror) tickRow->onMirror(eid);
-    // Disabling the ticks does not stop timers: a kerfur arms three looping ones that keep running
-    // local AI on a parked mirror. A no-op on other classes.
-    ue_wrap::kerfur::NeutralizeAiTimers(spawned);
+    // Parked so the streamed pose drive is authoritative (the AnimBP still ticks and reads the velocity
+    // the drive writes).
+    coop::npc_mirror_brain::ParkMirror(spawned, eid);
 
     // Hidden until the reveal, after the install so it is enumerable. A fresh-spawn NPC has no
     // local twin, so it is confirmed and revealed at the curtain lift; collision Off, not PhysicsOnly:
@@ -470,6 +386,7 @@ bool SpawnFreshNpcMirror(const std::wstring& classW, void* actorClass, uint32_t 
     // After the hide, so a ride applied to a hidden mirror waits for the reveal instead of being undone by it.
     coop::npc_ride::OnMirrorBound(elementId);
     coop::kerfur_dress_sync::OnMirrorBound(elementId);   // an Omega's outfit the host said before this bind
+    coop::creature_show_copy::OnMirrorBound(elementId);  // what the host showed of it before this bind
 
     UE_LOGI("npc-sync[client OnSpawn]: materialized mirror eid=%u class='%ls' actor=%p loc=(%.0f, %.0f, %.0f)",
             elementId, classW.c_str(), spawned, locX, locY, locZ);
@@ -488,6 +405,7 @@ void OnEntityDestroy(const coop::net::EntityDestroyPayload& payload) {
     const coop::element::ElementId eid =
         static_cast<coop::element::ElementId>(payload.elementId);
     coop::kerfur_dress_sync::OnMirrorEnded(payload.elementId);   // an outfit word held for this Omega's copy is dropped
+    coop::creature_show_copy::OnMirrorEnded(payload.elementId);
     // A spawn still waiting on its class's load for this eid ends here: it is never spawned.
     if (coop::element::class_load_wait::Cancel("EntitySpawn", payload.elementId)) {
         UE_LOGI("npc-sync[client OnDestroy]: eid=%u -- its spawn was waiting on a class load and is cancelled; it "
@@ -628,36 +546,90 @@ int DestroyUntrackedClientNpcs() {
             tracked.insert(m->GetActor());
     }
 
-    const int32_t n = R::NumObjects();
+    // The creatures alone, from the object index; a copy, so a destroy below changes nothing under the loop.
+    const std::vector<void*> npcs = ue_wrap::object_index::InstancesWhere(
+        [](void* cls, void*) { return coop::creature_class::IsCreature(cls); });
     int destroyed = 0, found = 0;
-    for (int32_t i = 0; i < n; ++i) {
-        void* obj = R::ObjectAt(i);
-        if (!obj) continue;
-        // The class filter first: a few pointer compares, and almost nothing in GUObjectArray is an
-        // NPC.
-        void* cls = R::ClassOf(obj);
-        if (!cls || !coop::npc_sync::IsAllowlistedClass(cls)) continue;
+    for (void* obj : npcs) {
         if (tracked.count(obj) > 0) continue;  // a legitimate host mirror -- KEEP
-        // The liveness guard before any deref.
+        // The liveness guard before any deref: a destroy below may take another with it.
         if (!R::IsLive(obj)) continue;
-        // CDOs skipped.
-        if (R::NameStartsWith(R::NameOf(obj), L"Default__")) continue;
+        void* const cls = R::ClassOf(obj);
         // The one caller is npc_adoption::Tick, once per world, after the snapshot is delivered and
         // every adoption has bound the client's own save kerfur as a mirror (so it is tracked and
-        // kept). Anything still untracked is a ghost: an enemy that escaped the suppressor, or a
+        // kept). Anything still untracked is a ghost: an enemy born outside the birth rule, or a
         // save NPC the host's world no longer has (a kerfur turned off after the save, for which no
         // spawn arrives).
         ++found;
         R::CallFunction(obj, g_k2DestroyFn, nullptr);  // K2_DestroyActor (game thread)
         ++destroyed;
         UE_LOGI("npc-mirror[reconcile]: destroyed untracked ghost NPC actor=%p class='%ls'",
-                obj, R::ToString(R::NameOf(cls)).c_str());
+                obj, R::ClassNameOf(obj).c_str());
     }
     if (found > 0)
-        UE_LOGI("npc-mirror[reconcile]: swept %d untracked ghost NPC(s) (scanned %d "
-                "GUObjectArray slots, %zu tracked mirror(s))",
-                destroyed, n, mirrors.size());
+        UE_LOGI("npc-mirror[reconcile]: swept %d untracked ghost NPC(s) (of %zu NPC(s) in the "
+                "world, %zu tracked mirror(s))",
+                destroyed, npcs.size(), mirrors.size());
     return destroyed;
+}
+
+void StepMirrors() {
+    auto* s = coop::npc_sync::GetSession();
+    if (!s || s->role() == coop::net::Role::Host) return;  // client-only
+    // The scratch vector is reused, so nothing is allocated.
+    static std::vector<coop::element::Npc*> elems;
+    NpcMirrors().Snapshot(elems);
+    ue_wrap::ScopedWalkTimer _w{"npc_client:mirrors"};
+    // [dev] VOTVCOOP_WALK_SUM=1: each copy's drive, summed per class (`mirror:<class>` in [WALK-SUM]).
+    static std::unordered_map<std::wstring, std::string> s_names;
+    const bool sum = ue_wrap::walk_sum::On();
+    // A copy is moved in the engine every frame within kNearCm (50 m) of this machine's player, every 2nd frame out to
+    // kFarCm and every 4th past it, staggered by its id: moving a creature costs the engine ~100-150 us however it
+    // is called, and a horde far off is not worth a frame. A copy this machine has not drawn in kSeenSec (behind
+    // the player, behind a wall) is moved every 4th frame too, unless within kCloseCm. Whether it was drawn is asked
+    // every kSeenEvery frames, staggered. Its interpolation still advances every frame.
+    constexpr float kNearCm = 5000.f, kFarCm = 10000.f, kCloseCm = 1000.f, kSeenSec = 0.25f;
+    constexpr uint32_t kSeenEvery = 8;
+    struct Seen { bool drawn = true; uint32_t frame = 0; };
+    static std::unordered_map<uint32_t, Seen> s_seen;
+    static uint32_t s_frame = 0;
+    ++s_frame;
+    if (s_frame % 600 == 0)
+        for (auto it = s_seen.begin(); it != s_seen.end();) it = s_frame - it->second.frame > 600 ? s_seen.erase(it) : std::next(it);
+    ue_wrap::FVector me{};
+    void* const local = coop::players::Registry::Get().Local();
+    const bool haveMe = local && ue_wrap::engine::TryGetActorLocation(local, me);
+    for (coop::element::Npc* el : elems) {
+        if (!el || !el->IsMirror()) continue;
+        bool apply = true;
+        // [dev] VOTVCOOP_NPC_THIN_OFF=1: every copy moved every frame (the A/B for the thinning below).
+        static const bool s_thinOff = [] { const char* v = std::getenv("VOTVCOOP_NPC_THIN_OFF"); return v && v[0] == '1'; }();
+        if (haveMe && !s_thinOff) {
+            const ue_wrap::FVector at = el->TargetPosition();
+            const float dx = at.X - me.X, dy = at.Y - me.Y, dz = at.Z - me.Z;
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            uint32_t every = d2 <= kNearCm * kNearCm ? 1u : d2 <= kFarCm * kFarCm ? 2u : 4u;
+            const uint32_t id = static_cast<uint32_t>(el->GetId());
+            Seen& seen = s_seen[id];
+            seen.frame = s_frame;
+            if ((s_frame + id) % kSeenEvery == 0)
+                if (void* const a = el->GetActor()) {
+                    bool drawn = true;
+                    if (ue_wrap::engine::WasRecentlyRendered(a, kSeenSec, drawn)) seen.drawn = drawn;
+                }
+            if (!seen.drawn && d2 > kCloseCm * kCloseCm) every = 4u;
+            apply = ((s_frame + id) % every) == 0;
+        }
+        if (!sum) { el->Tick(apply); continue; }
+        const auto t0 = std::chrono::steady_clock::now();
+        el->Tick(apply);
+        void* const a = el->GetActor();
+        const std::wstring cls = a ? R::ClassNameOf(a) : std::wstring(L"?");
+        std::string& name = s_names[cls];
+        if (name.empty()) name = "mirror:" + std::string(cls.begin(), cls.end());
+        ue_wrap::walk_sum::Add(name.c_str(), std::chrono::duration_cast<std::chrono::microseconds>(
+                                                 std::chrono::steady_clock::now() - t0).count());
+    }
 }
 
 void TickClientNpcs() {
@@ -692,15 +664,8 @@ void TickClientNpcs() {
             UE_LOGI("npc-pose: client applying %zu NPC pose(s) (first batch)", batch.size()); }
     }
 
-    // 2. Advance and drive every live mirror every frame. The scratch vector is reused, so the tick
-    // does not allocate.
-    static std::vector<coop::element::Npc*> elems;
-    NpcMirrors().Snapshot(elems);
-    {
-        ue_wrap::ScopedWalkTimer _w{"npc_client:mirrors"};
-        for (coop::element::Npc* el : elems)
-            if (el && el->IsMirror()) el->Tick();
-    }
+    // 2. Advance and drive every live mirror.
+    StepMirrors();
 
     // 3. The deferred adoption of save-persisted NPCs and the one-shot ghost sweep, both owned by
     // npc_adoption; a single compare once converged.

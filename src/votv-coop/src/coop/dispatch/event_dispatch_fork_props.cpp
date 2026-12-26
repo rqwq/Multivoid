@@ -18,7 +18,6 @@
 #include "coop/props/wire_sync.h"  // a wire, its circuit and its parts, the host's
 #include "coop/props/joint_sync.h"  // a weld, a strut and a glue point, the host's
 #include "coop/props/photo_sync.h"  // a printed photo's picture, the host's save's
-#include "coop/props/tape_sync.h"   // a tape's repair, the host's
 #include "coop/props/prop_rest_sync.h"
 #include "coop/props/flame_sync.h"
 #include "coop/voice/repeater_voice.h"
@@ -322,54 +321,6 @@ bool HandleForkPropEvent(net::Session& session, const net::Session::ReliableMess
         ::coop::joint_sync::OnGlueBorn(msg.senderPeerSlot, p);
         break;
     }
-    case net::ReliableKind::PhotoImage: {
-        if (!EitherWay(session, msg)) { DropWay(msg); break; }
-        // Both ways, chunked (coop/props/photo_sync); the handler checks each op's direction.
-        if (msg.payloadLen != sizeof(net::BlobChunkPayload)) {
-            UE_LOGW("event_feed: PhotoImage payload too short (%zu < %zu)", static_cast<size_t>(msg.payloadLen),
-                    sizeof(net::BlobChunkPayload));
-            break;
-        }
-        net::BlobChunkPayload chunk{};
-        std::memcpy(&chunk, msg.payload, sizeof(chunk));
-        ::coop::photo_sync::OnChunk(session, chunk, msg.senderPeerSlot);
-        break;
-    }
-    case net::ReliableKind::TapeAsk: {
-        // CLIENT->HOST (coop/props/tape_sync): exact length, a client's slot, the prop and the ask's number named.
-        net::TapeAskPayload p{};
-        if (session.role() != net::Role::Host || msg.payloadLen != sizeof(p) || msg.senderPeerSlot <= 0 ||
-            msg.senderPeerSlot >= static_cast<int>(net::kMaxPeers)) {
-            UE_LOGW("event_feed: a tape ask the wrong way or of %zu bytes from slot %d -- dropping",
-                    static_cast<size_t>(msg.payloadLen), msg.senderPeerSlot);
-            break;
-        }
-        std::memcpy(&p, msg.payload, sizeof(p));
-        if (p.prop == 0 || p.seq == 0) {
-            UE_LOGW("event_feed: a tape ask malformed from slot %d -- dropping", msg.senderPeerSlot);
-            break;
-        }
-        ::coop::tape_sync::OnAsk(msg.senderPeerSlot, p);
-        break;
-    }
-    case net::ReliableKind::TapeState: {
-        // HOST->a client (coop/props/tape_sync): exact length, from the host, every field in its range.
-        net::TapeStatePayload p{};
-        if (session.role() != net::Role::Client || msg.payloadLen != sizeof(p) || msg.senderPeerSlot != 0) {
-            UE_LOGW("event_feed: a tape answer the wrong way or of %zu bytes from slot %d -- dropping",
-                    static_cast<size_t>(msg.payloadLen), msg.senderPeerSlot);
-            break;
-        }
-        std::memcpy(&p, msg.payload, sizeof(p));
-        if (p.prop == 0 || p.result < net::kTapeMended || p.result > net::kTapeRefused || p.slot >= net::kMaxPeers ||
-            !std::isfinite(p.health) || p.health < 0.f || p.health > 1.0e7f || (p.seq == 0 && p.result != net::kTapeMended) ||
-            p.pad[0] != 0 || p.pad[1] != 0) {
-            UE_LOGW("event_feed: a tape answer malformed -- dropping");
-            break;
-        }
-        ::coop::tape_sync::OnState(p);
-        break;
-    }
     case net::ReliableKind::PhotoAsk: {
         // CLIENT->HOST (coop/props/photo_sync): exact length, a client's slot, the ask's number named.
         net::PhotoAskPayload p{};
@@ -396,8 +347,9 @@ bool HandleForkPropEvent(net::Session& session, const net::Session::ReliableMess
             break;
         }
         std::memcpy(&p, msg.payload, sizeof(p));
-        if (p.seq == 0 || (p.result != net::kPhotoGranted && p.result != net::kPhotoRefused) || p.pad[0] != 0 ||
-            p.pad[1] != 0 || p.pad[2] != 0) {
+        const bool filed = p.result == net::kPhotoFiled;
+        if (p.seq == 0 || (p.result != net::kPhotoGranted && p.result != net::kPhotoRefused && !filed) || p.pad[0] != 0 ||
+            p.pad[1] != 0 || p.pad[2] != 0 || (filed ? (p.index < 0 || p.index >= (1 << 20)) : p.index != -1)) {
             UE_LOGW("event_feed: a print answer malformed -- dropping");
             break;
         }

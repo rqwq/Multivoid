@@ -1,12 +1,12 @@
 // coop/session/join_progress.h -- the client-side join lifecycle state machine, the logic
-// layer behind the loading screen, and the owner of the notice the end-reason modal shows.
+// layer behind the join's cover, and the owner of the notice the end-reason dialog (ui/end_reason_dialog) shows.
 // This owns the join state (the phase, the stage inside the first phase, the counts, a host
-// label); the loading screen only renders a snapshot of it. The drivers: the browser connect
+// label); the cover (ui/join_cover) only shows a snapshot of it. The drivers: the browser connect
 // actions raise Connecting; the pump forwards the session's link stage each tick; the harness's
 // transfer wait loop reports the download and then the world load; the event feed's snapshot
 // begin, prop spawn and snapshot complete drive Receiving to hidden; the aggregate disconnect
 // resets; a master, start or transport connect failure fails. Connecting is raised only by the
-// browser connect actions, never by the env or script client boot, so the loading screen is
+// browser connect actions, never by the env or script client boot, so the join state is
 // browser-join only. The host never enters this (the connect is gated on the client role); it
 // uses the game's own native load screen, the MTA shape of a status owner and a transfer box
 // reading it. Four writer contexts: the bringup, net drain, timeline (the harness join loop) and
@@ -65,29 +65,20 @@ enum class Stage : int {
     WaitingForWorld,  // the host is capturing its live world for the transfer
 };
 
-// Whether the cover represents a client join or a host boot. The two share the loading-screen
-// and menu-hide machinery but render different text and abort differently: a client join has
-// a cancel button (end the session and put the player at the menu with the browser); a host
-// boot has no cancel (the player waits for their own world) and never drives the session-stop
-// abort path.
-enum class Mode : int { Client = 0, Host = 1 };
-
 // An immutable copy for the renderer: one cheap struct, no locks held by the caller.
 struct View {
     Phase    phase = Phase::Idle;
     Stage    stage = Stage::None;  // meaningful in Connecting only
-    Mode     mode = Mode::Client;
-    std::string host;       // label: "Connecting to <host>" (Client) / world name (Host)
+    std::string host;       // label: "Connecting to <host>"
     uint32_t applied = 0;   // props applied so far (<= total)
     uint32_t total = 0;     // prop candidate total from SnapshotBegin (0 until Receiving)
     uint32_t doneBytes = 0;  // world blob received so far (0 outside Downloading)
     uint32_t totalBytes = 0; // world blob size from the Save stream's Begin (0 until it is admitted)
     uint64_t stageMs = 0;   // in the current phase, or stage while Connecting: the "still working"
-    uint8_t  hostPhase = 0;  // the host's last beacon (net::HostJoinPhase); 0 = none heard yet
 };
 
-// What the end-reason modal shows: the code, the site's own text beside it, and whether the
-// join had completed when the link ended (the title says COULD NOT CONNECT or DISCONNECTED).
+// What the end-reason dialog shows: the code, the site's own text beside it, and whether the
+// join had completed when the link ended (the title says "Could not connect" or "Disconnected").
 struct Notice {
     coop::net::EndReason code = coop::net::EndReason::None;
     std::string detail;
@@ -96,7 +87,7 @@ struct Notice {
 
 // Driven by the network layer, client only. `first` is the stage the action starts in: a
 // browser join asks the server list first, a direct or identity dial goes straight to the transport.
-void BeginConnect(const std::string& hostLabel, Stage first);  // -> Connecting (mode=Client)
+void BeginConnect(const std::string& hostLabel, Stage first);  // -> Connecting
 void BeginSnapshot(uint32_t propTotal);            // -> Receiving (determinate)
 
 // The stage inside Connecting moved. Forwarded by the pump each tick from the session's link
@@ -143,6 +134,10 @@ enum class WorldGate : uint8_t {
 // same gate again is not, and is not logged either. Client, game thread.
 void NoteWorldReadyGate(WorldGate gate);
 
+// More bytes of this player's stored profile came while the load waits for it: progress, so the phase's wait starts
+// again. Client, any thread.
+void NoteProfileBytes();
+
 // The sentence a gate is named by, for a waiter outside a join (a re-announce after a world change).
 const char* WorldGateText(WorldGate gate);
 
@@ -153,8 +148,8 @@ const char* WorldGateText(WorldGate gate);
 void NoteWorldReady();
 
 // The host's once-a-second beacon for this joiner arrived: `phase` is a net::HostJoinPhase and
-// `done`/`total` its numerator and denominator. Two things happen -- the phase is kept for the
-// screen, and a phase change or a rise of `done` renews the current phase's wait, which is what
+// `done`/`total` its numerator and denominator. Two things happen -- the phase is kept for a
+// failed wait's words, and a phase change or a rise of `done` renews the current phase's wait, which is what
 // lets a join wait on the host's own word instead of on a clock. An unknown phase value renews it
 // once, as any change does; its repeats do not. From the event feed, game thread.
 void NoteHostBeacon(uint8_t phase, uint32_t done, uint32_t total);
@@ -164,12 +159,6 @@ void NoteHostBeacon(uint8_t phase, uint32_t done, uint32_t total);
 // strictly rose. Its own function so a selftest can run the rule without a join in flight.
 bool BeaconRenews(uint8_t wasPhase, uint32_t wasDone, uint8_t phase, uint32_t done);
 
-// Driven by the harness, host only. Raise the cover for a host boot: hides the menu (so the
-// player cannot wander into the browser and self-join while the world loads) and shows the
-// starting-your-server text with the world name. No cancel button and no abort path; the
-// harness's host-boot driver owns the lifecycle and resets this on session start or failure.
-// `worldLabel` is the save or world name shown.
-void BeginHostBoot(const std::string& worldLabel);  // -> Connecting (mode=Host)
 void NotePropApplied();                            // ++applied (clamped); no-op unless Receiving
 void Complete();                                   // -> Idle (cover lifts)
 void Reset();                                       // -> Idle (force hide: disconnect/shutdown/abort)
@@ -177,38 +166,61 @@ void Reset();                                       // -> Idle (force hide: disc
 // Abort the in-flight join. Two sources, one harness reaction (end the session, hide the
 // cover, put the player at the menu with the browser), drained through TakeAbortRequest on the
 // harness thread, since the render and net threads must not stop the net session directly (that
-// joins the net thread): RequestCancel is the loading screen's cancel button, and Fail is a join that could
+// joins the net thread): RequestCancel is the cover's Cancel, and Fail is a join that could
 // not be established (a master or HTTP failure, a synchronous start failure, a transport
 // connect that never reached connected), its code and detail logged so they surface in the
 // console. Both are no-ops unless a join is active, and idempotent.
 void RequestCancel();
 void Fail(coop::net::EndReason code, const std::string& detail);
 
-// The pre-flight refusal, the version gate: surface the code in the end-reason modal for a
+// The pre-flight refusal, the version gate: surface the code in the end-reason dialog for a
 // join rejected before the connect ever ran (no cover, no abort to drain, so unlike Fail there
 // is no active gate). The lifecycle matches a fail reason: it lives until the player
 // acknowledges the dialog or the next connect clears it.
 void RefuseJoin(coop::net::EndReason code, const std::string& detail);
 
+// A listener for the refusals Fail and RefuseJoin raise, called with the code from inside them BEFORE the notice is stashed,
+// on whatever thread raised it (an event, not a peek at the notice). It returns true when it CONSUMES the refusal: no notice is
+// stashed then and the end-reason dialog never shows, so the listener's owner answers the player another way. Fail asks only
+// when no earlier notice stands. One listener; null removes it. It must be quick and must not call back into Fail or RefuseJoin.
+using RefusalListener = bool (*)(coop::net::EndReason code);
+void SetRefusalListener(RefusalListener listener);
+
+// How a join ended, for a listener that answers the END and not the reason: Joined at Complete, Refused by Fail or
+// RefuseJoin (with the refusal's code), LinkEnded by NoteDisconnect before the join completed (net_pump tells it before the
+// Reset of the cover), Cancelled by the player's cancel and by a Reset of a cover that no other ending took down. Told after the refusal listener and after the notice is
+// stashed, on whatever thread ended it; Fail and RequestCancel tell only the call that won the abort. One listener
+// (session_manager's, which routes a code join's end to its observers); null removes it. It must be quick and must not
+// call back into join_progress.
+enum class Ending { Joined, Cancelled, Refused, LinkEnded };
+using EndListener = void (*)(Ending how, coop::net::EndReason code);
+void SetEndListener(EndListener listener);
+
 // A link the host or the transport ended once the player had a world to leave (a kick, a ban,
-// the host quitting, the connection lost): the same modal. No gate, like RefuseJoin; the pump
+// the host quitting, the connection lost): the same dialog. No gate, like RefuseJoin; the pump
 // raises it on the aggregate-disconnect edge when the session captured a close reason, which a
 // stop the player initiated never leaves. `afterJoin` says the join had completed: then the
-// title is DISCONNECTED and this replaces whatever was there; a link that ended while the join
+// title is "Disconnected" and this replaces whatever was there; a link that ended while the join
 // was still in flight (the world loading or being received) fails the join instead, COULD NOT
 // CONNECT with the first notice of the attempt standing, the way Fail keeps it.
 void NoteDisconnect(coop::net::EndReason code, const std::string& detail, bool afterJoin);
 bool TakeAbortRequest();  // true once if an abort (cancel OR fail) is pending, then clears
 
-// The notice for the end-reason modal. Fail stashes it only when it wins the abort (a racing
+// The notice for the end-reason dialog. Fail stashes it only when it wins the abort (a racing
 // cancel that won first blocks it) and only when not shutting down; a cancel clears it
 // silently. Separate from the abort flag drained by TakeAbortRequest: the notice lives until
 // the player acknowledges the dialog or a new connect clears it, so the harness's stop and
-// reset in the abort drain does not wipe it. The render thread peeks it each frame; the OK
+// reset in the abort drain does not wipe it. The notice listener below announces its changes; the OK
 // button clears it.
-bool NoticePending();            // lock-free: is a modal pending? (per-frame gate)
+bool NoticePending();            // lock-free: is a notice pending?
 bool PeekNotice(Notice& out);    // true + copies iff a notice is pending (takes the mutex)
 void ClearNotice();              // acknowledge (hide the dialog)
+
+// A listener told after the notice appeared, was replaced or was cleared (an event: the dialog's owner opens or closes its
+// surface on it, no peek per frame). Called outside the notice mutex, on whatever thread changed the notice; it must be quick,
+// must not call back into this file's writers, and hands the work to its own thread. One listener; null removes it.
+using NoticeListener = void (*)();
+void SetNoticeListener(NoticeListener listener);
 
 // Read by the renderer, and by the pump for the stage forwarding.
 bool Active();        // phase != Idle (the cover should be drawn)
@@ -227,9 +239,8 @@ View Snapshot();      // thread-safe copy of the current state
 // printing. It is deleted, and no phase inherited its job.
 //
 // Driven from harness::pump::TickWatchdogs, i.e. from the TimelineThread loops that drive the join
-// itself -- NOT from the render. An overlay that fails to install is non-fatal and the game boots
-// on without it, and a watchdog reachable only through the Present hook is dead for that whole
-// session. Cheap and idempotent; call it as often as you like.
+// itself -- NOT from the present: a player's game has no present hook, so a watchdog reachable only
+// through it would be dead. Cheap and idempotent; call it as often as you like.
 void MaybeTimeout();
 
 }  // namespace coop::join_progress

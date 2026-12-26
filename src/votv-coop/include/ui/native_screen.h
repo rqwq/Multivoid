@@ -2,7 +2,7 @@
 // hand-built UUserWidget added as a child of ui_menu_C::switcher_widgets, reflection only, no
 // Blueprint, no editor, no pak. It holds what a second native screen needs as is (the measured
 // palette, the framed box, the styled text block, the window shell, the donor-cloned button, the
-// hit test); a screen's own model, columns and selection state stay in the screen. One owner, or
+// cursor-to-widget-space conversion); a screen's own model, columns and selection state stay in the screen. One owner, or
 // the copies drift. The measurements are in docs/votv-ui-style.md. Game thread only: every
 // function spawns UObjects or calls UFunctions.
 
@@ -34,26 +34,28 @@ inline constexpr uint8_t kTop = 1, kBottom = 3;
 // ETextJustify: Left=0, Center=1, Right=2.
 inline constexpr uint8_t kJustLeft = 0, kJustCenter = 1, kJustRight = 2;
 
-// The palette: the game's own menus sampled by histogram (docs/votv-ui-style.md) gave a designed
-// ramp, and the kit's fills, hover, amber, red and black are tuned from it for a darker window (the
-// measured values are in that doc, each line below names the kit's). The table is still designed,
+// The palette is the game's own, sampled by histogram (docs/votv-ui-style.md, "The measured
+// palette" and "Metrics"); each line below names the doc row it comes from. The table is designed,
 // not accumulated, so a colour outside it is a mistake. Functions, not constants: the
 // sRGB-to-linear conversion is not constexpr, and a header-inline const would mint a copy per
 // TU.
 FLinearColor Srgb(int r, int g, int b, float a = 1.f);
 
-FLinearColor Panel();    // #161618 window / card fill
-FLinearColor Border();   // #646464 -- every frame in the game's menus
-FLinearColor RowBg();    // #242426 a list row or field at rest
-FLinearColor RowSel();   // #4A2205 selected: the fill, never the text
-FLinearColor Text();     // #FFFFFF the default: most text is white
-FLinearColor Accent();   // #FF7C00 orange -- the interactive accent
-FLinearColor Hover();    // #FFBC00 hover: the text and the frame, never a fill
-FLinearColor Amber();    // #FFAA00 value emphasis; the selected row's text
-FLinearColor Dim();      // #A5A5A5 secondary text (measured, not guessed)
-FLinearColor Own();      // #9EEAB3 "your server"
-FLinearColor Bad();      // #FF3030 error and out-of-date red; the version mismatch
-FLinearColor Black();    // #0C0C0E the status pane's and a preview's fill
+FLinearColor Panel();    // #1A1A1A window fill (Surfaces: window fill)
+FLinearColor Border();   // #646464 the flat frame's grey, the inner band of a left or right edge
+FLinearColor RowBg();    // #313131 row fill, normal (Surfaces)
+FLinearColor RowSel();   // #4A2205 row fill, selected (dark amber, as main's browser selected): the fill, never the text (Surfaces)
+FLinearColor Text();     // #FFFFFF body and labels, idle (Text)
+FLinearColor Accent();   // #FF7C00 section header, in-row button, interactive label (Text)
+FLinearColor BtnLabel(); // #FF8900 a standalone button's label (Text)
+FLinearColor Hover();    // #FFFF00 hover: the whole hover treatment (Text)
+FLinearColor Amber();    // #FFAA00 a sub-section's text (Metrics, Settings)
+FLinearColor Dim();      // #FFFFFF at alpha 0.5, a save slot's date line (Metrics, pick list)
+FLinearColor Bad();      // #FF0000 a destructive action (Text)
+FLinearColor Black();    // #000000 text input fill (Surfaces)
+FLinearColor Value();    // #FFBC00 a value: a fact's figure, a name box (Text)
+FLinearColor Plain();    // #FFFFFF the tint that leaves a button's own brushes as authored (Metrics, Everywhere)
+FLinearColor CardPicked(); // #4A2205 a picked pick-list card's body tint, the same dark amber (Metrics, pick list)
 
 // A pointer field at a byte offset; null for a null base or a negative offset, so an unresolved
 // offset reads as absent.
@@ -74,6 +76,21 @@ void* DonorChild(void* userWidget, const wchar_t* name);
 
 // NewObject<cls>(outer); null if the class does not resolve.
 void* Spawn(const wchar_t* cls, void* outer);
+
+// A hand-built UUserWidget with its widget tree and the tree's root Overlay, wired the way a cooked widget is (the two
+// back-pointers UMG writes; without them the tree renders nothing and reports no children). `outer` is the switcher for a menu
+// page, the game instance for a surface on the viewport. False, outs null, when any of the three did not spawn.
+bool SpawnTreeRoot(void* outer, void*& root, void*& overlay);
+
+// A UUserWidget whose tree is a canvas with one auto-sized VerticalBox held in a corner of the screen, `marginX` and
+// `marginY` Slate units inward from it, wired the way a cooked widget is. The caller fills the box and shows the root.
+struct CornerBox {
+    void* root = nullptr;
+    void* box  = nullptr;
+};
+enum class Corner : uint8_t { LowerRight, LowerLeft };
+// False, `out` untouched, when a part did not spawn or the canvas slot did not take its values.
+bool BuildCornerBox(void* outer, Corner corner, float marginX, float marginY, CornerBox& out);
 
 // One styled UTextBlock in `panel`; fillWeight > 0 makes it a filling horizontal-box slot
 // (clipped, with a right gutter), 0 leaves the slot auto-sized.
@@ -96,7 +113,9 @@ void SetVSlot(void* slot, float weight, uint8_t h, uint8_t v);
 void* SlotOf(void* widget);
 
 // A slot's FMargin padding {left, top, right, bottom}; padOff is the slot type's own Padding
-// offset, per box type for the reason above.
+// offset, per box type for the reason above. This and the slot writes above are plain field writes, read when Slate builds
+// the slot: on a box already on the screen they show nothing. What joins a shown screen is built apart, then put whole into a
+// SizeBox laid out with that screen (SetContent; its slot fills by default).
 void SetSlotPadding(void* slot, size_t padOff, float l, float t, float r, float b);
 
 // The frame: a fill and a border image in one overlay, since every panel, row, header strip and
@@ -139,7 +158,7 @@ struct FramedParts {
 bool FramedBoxParts(void* overlay, FramedParts& out);
 
 // The skin of a box the player picks from a set (a list row, a tab), one owner so the copies
-// cannot drift (docs/votv-ui-style.md, State). Selection is the FILL (#400040 over #313131); the
+// cannot drift (docs/votv-ui-style.md, State). Selection is the FILL (#4A2205 over #313131); the
 // pointer lights the FRAME (#FFFF00 over #646464) and, in the caller's hands, the text; a selected
 // box is deaf to the pointer in every channel, which PointerLit says for the text a caller colours
 // itself. The dispatch setters: the parts are attached to Slate, where a raw write does not
@@ -147,13 +166,41 @@ bool FramedBoxParts(void* overlay, FramedParts& out);
 bool PointerLit(bool hovered, bool selected);
 void ApplySelectableSkin(void* face, void* edge, bool hovered, bool selected);
 
+// The header's body is the game's own button brush, as the save slot's row body is (uicomp_saveSlot Image_background: the
+// 9-slice inst_uiButton material, tinted). The brush is the Normal brush of a donor UButton (the save slots' Back button),
+// set once per menu instance beside the border donor and dropped with it. A donor whose Normal brush carries no art is
+// refused, as the border donor is.
+void SetCardBodyDonor(void* donorButton);
+void ForgetCardBodyDonor();
+
+// Puts that brush on a framed box's face, over the box AddFramedBox built. False, leaving the flat tinted face, when there
+// is no card donor or the box is the flat fallback (no border donor): in the flat layout the face is the second image, and a
+// face carrying a resource would read as the frame to FramedBoxParts.
+bool WearCardBrush(void* face);
+
+// A UScrollBox in `parent` wearing the game's 16 px scrollbar (inst_uiScroll), its nine brushes cloned from `barDonor`
+// (the settings window's scrollboxRoot); every scroll box of ours takes its bar this way. Null when it did not spawn.
+void* SpawnScrollBox(void* parent, void* barDonor);
+
 // A chrome UButton with an authored label, styled from a donor UButton: a real UButton, since
-// that is what carries the game's press and hover sounds. The label size is the donor's own,
-// measured: the game gives button_back's label font_ui at 20, and at 18 a pixel face reads as a
-// different font.
-inline constexpr int32_t kBtnFontPx = 20;
+// that is what carries the game's press and hover sounds. The label is font_ui in BtnLabel(); its
+// size is the shape of the game screen the caller's is built on (docs/votv-ui-style.md, Metrics).
+// The save slots' button band labels are 15.
+inline constexpr int32_t kPickListBtnPx = 15;
+// The Settings footer's and Back's labels are 12.
+inline constexpr int32_t kFooterBtnPx = 12;
 
 void* BuildButton(void* parent, void* donorBtn, const wchar_t* label, int32_t fontSize);
+
+// The look of a destructive button: a flat dark red body (the chrome tinted by its background colour) with its label in
+// Bad(). Before or after the button is shown.
+void TintDanger(void* button);
+
+// A button of a fixed size in a HorizontalBox: a SizeBox of widthPx x heightPx (0 leaves that axis to the content) holding
+// BuildButton's button stretched to fill it, attached to `hbox` left-aligned and vertically centred. Returns the button; the
+// SizeBox is its parent, for a caller that sets the outer slot (`outBox`). Null if a widget did not spawn.
+void* BuildSizedButton(void* hbox, void* donorBtn, const wchar_t* label, int32_t fontSize, float widthPx, float heightPx,
+                       void** outBox = nullptr);
 
 // The window shell: everything a native sub-screen is before its content, the UUserWidget for
 // the menu's switcher, its widget tree, the full-screen scrim, the centred framed window, the
@@ -163,6 +210,7 @@ void* BuildButton(void* parent, void* donorBtn, const wchar_t* label, int32_t fo
 // panel), so that step stays at each call site beside its index check.
 struct WindowShell {
     void* root   = nullptr;   // the UUserWidget -- what the caller adds to the switcher
+    void* screen = nullptr;   // the full-screen overlay under it, the scrim's and the window's parent: what a pane beside the window goes in
     void* scrim  = nullptr;   // the full-screen dim; also what absorbs a stray click
     void* column = nullptr;   // the UVerticalBox under the title, for the caller's content
     // The frame itself, the centred SizeBox at widthPx x heightPx. `root` is full-screen (the scrim
@@ -174,31 +222,16 @@ struct WindowShell {
 };
 
 // False if any widget could not be spawned: a build failure to retry, never a window without a
-// scrim. `title` may be null for a window with no title strip.
+// scrim. `title` may be null for a window with no title strip. `rightReservePx` is the width a
+// pane beside the window's right edge takes: the window centres in the screen's width minus it,
+// so the window and that pane are one group centred on the screen. 0 centres the window alone.
 bool BuildWindowShell(void* switcher, float widthPx, float heightPx, const wchar_t* title,
-                      WindowShell& out);
-
-// Which child of `panel` is under the cursor, by geometry; -1 for none. Slate's own answer is
-// unusable here: UWidget::IsHovered reads 0 on a Visible row image inside a UScrollBox whose
-// rect contains the cursor, while a UButton outside the box reads 1 in the same tick. `count`
-// is the number of children shown, not ChildCount: screens grow rows and collapse the surplus,
-// and a collapsed widget keeps the rect it last painted with. `hint` is the previous index,
-// probed first, so a sweep along one row costs one rect read and the scroll model. The walk is
-// unordered and complete: a scrolled-out child keeps a stale rect and the rows are rebuilt on every
-// sync, so an early break returned no row for the whole list. Slate never repaints a scrolled-out
-// child, so after a jump of the scroll the rows that were in view hold their old rects in the middle
-// of the new view; of the children whose rect holds the cursor the answer is the one painted where
-// the list's scroll puts it (its top within half a row of the offset and the row pitch, the lists
-// being uniform), and where that does not name exactly one child the answer is none, said once per
-// list: never the first in index order. A list with no travel, or whose scroll model cannot be read,
-// answers a single rect as it says. `cx`/`cy` are in the space WidgetScreenRect
-// reports in, from CursorInWidgetSpace; never raw GetCursorPos pixels.
-int32_t ChildAtCursor(void* panel, int32_t count, long cx, long cy, int32_t hint = -1);
+                      WindowShell& out, float rightReservePx = 0.f);
 
 // The switcher's active index, read once per menu tick: umg::SwitcherIndex is a ParamFrame
-// allocation plus a ProcessEvent dispatch, and four screens compare the live index against
+// allocation plus a ProcessEvent dispatch, and the screens compare the live index against
 // their own in both directions at the menu's ~117 Hz. BeginMenuTick and EndMenuTick bracket the
-// four screens' ticks in the menu observer that drives them; ActiveIndex answers nullopt outside that
+// screens' ticks in the menu observer that drives them; ActiveIndex answers nullopt outside that
 // bracket or on a failed read (umg::SwitcherIndex counts and logs each failure), and the cursor
 // conversion below is kept only inside it. "No reading" is not "another page".
 void    BeginMenuTick(void* switcher);
@@ -212,57 +245,17 @@ std::optional<int32_t> ActiveIndex();
 bool SetPage(void* switcher, int32_t index);
 
 // Where the cursor is, in the space WidgetScreenRect reports in: the one conversion both hit
-// tests go through (GetCursorPos gives desktop pixels; between them and Slate's absolute space
-// sit the window's client origin and the viewport's UI scale). False means Slate's inverse would
+// tests go through (GetCursorPos gives desktop pixels; the rects are desktop pixels with the
+// client origin included, measured with the window off the origin and the UI unscaled, and the
+// conversion is Slate's own inverse so no scale is assumed). False means Slate's inverse would
 // not resolve, a refusal: the caller reports no hit and never falls back to another space.
 bool CursorInWidgetSpace(long& outX, long& outY);
 
-// Whether the pointer is over one widget, by geometry: IsHovered reads 0 across this tree on a
-// Visible UImage whose rect contains the cursor, inside a ScrollBox and outside one. A real
-// UButton is exempt (Slate delivers its clicks); every hand-built row, tile or image target
-// comes through here, so there is one hit-test mechanism.
-bool CursorOverWidget(void* w);
-
-// Whether the pointer is on a real UButton, as a click's release edge asks. A hand's pointer is asked of Slate
-// (IsHovered): a geometry test on the same button once turned a passing close into a failing one. A drill's held
-// pointer (ui/native_pointer) is not Slate's, which hovers what the OS cursor rests on, so the held one is judged by the
-// button's geometry; a release the drill posts can then never click what the real cursor is on.
-bool ButtonHovered(void* w);
-
-// The same test with the cursor already resolved, for a sweep over several widgets: the
-// conversion is the expensive half (a reflected dispatch and an allocation), and N calls of
-// CursorOverWidget pay N conversions for one cursor. Resolve once with CursorInWidgetSpace, then this per widget. The
-// coordinates must come from that conversion; raw desktop pixels are a second space that agrees
-// only at scale 1.
+// Whether a point in widget space lies inside one widget's rect, by geometry. The cursor is resolved
+// once with CursorInWidgetSpace (the conversion is the expensive half: a reflected dispatch and an
+// allocation), then this per widget. The coordinates must come from that conversion; raw desktop
+// pixels are the same space only where that was measured (an unscaled UI), not at another scale.
 bool WidgetContains(void* w, long hx, long hy);
-
-// The hit test and the rule for when to redo it, in one object: shared apart, only one screen's
-// copy kept the settling pass, the scroll term and the shown count, and on the other the wheel
-// slid a row out from under a still pointer while the stored index (which chose the world to
-// load) stayed put. One per scrolling list. Poll returns true on a tick to act on: the pointer
-// moved, the list scrolled, the row count changed, or the settling tick owed after motion stops
-// (Slate's hover reads one tick behind). An idle tick costs one dispatch and returns false.
-class HoverTracker {
-public:
-    // shownCount is the number of children displayed, not ChildCount (a high-water mark whose
-    // collapsed rows keep their last rect).
-    bool Poll(void* panel, int32_t shownCount);
-
-    // The child under the cursor, or -1; valid after Poll.
-    int32_t Index() const { return index_; }
-
-    // Forgets everything; called when the screen is shown and when its widgets are rebuilt, since
-    // the pointer has not moved and nothing else would re-evaluate a list rebuilt under a
-    // remembered index.
-    void Reset();
-
-private:
-    long    lastX_ = -1, lastY_ = -1;
-    float   lastFrac_  = -2.f;   // -1 is a legitimate 'unreadable'; the sentinel must differ
-    int32_t lastCount_ = -1;
-    int32_t index_     = -1;
-    bool    pending_   = false;
-};
 
 // Whether a window's content fits its frame, measured rather than eyeballed: content taller than
 // the window pushes the footer past the frame's bottom with nothing clipping it. One per window,

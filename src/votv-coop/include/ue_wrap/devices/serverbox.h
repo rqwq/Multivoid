@@ -1,13 +1,14 @@
-// ue_wrap/devices/serverbox.h -- the signal server (AserverBox_C) engine wrapper: the box list the
-// gamemode owns, the two verbs that move a disc in and out of one, and the break state the farm
-// runs on. What the lane above it does with all three is docs/devices.md.
+// ue_wrap/devices/serverbox.h -- the signal server (AserverBox_C) engine wrapper: the farm of boxes,
+// the two verbs that move a disc in and out of one, and the break state the farm runs on. What the
+// lanes above it do with all three is docs/devices.md.
 //
-// The box list is mainGamemode_C.servers, and its INDEX is the identity every server lane
-// addresses a box by: the level places the boxes, so both peers build the same ordering.
+// The farm is every live box of the gamemode's list, mainGamemode_C.servers, and of the dishes
+// (ReadFarm). A dish that remakes its box leaves the dead one in the list, so a place in the list
+// names no box; its save key does.
 //
 // Resolution comes in three independent groups -- the verbs, the box list, and the break state --
-// each on its own backoff and its own latch. A member one group cannot find must not cost the
-// others theirs: a lane that only wants the boxes is not a lane that wants pocessFloppy.
+// each set by class_ready when its classes load (and again when they load again), and each answering for itself. A member
+// one group cannot find must not cost the others theirs: a lane that only wants the boxes is not a lane that wants pocessFloppy.
 //
 // No network logic, no coop state (principle 7). Game thread only.
 
@@ -22,16 +23,28 @@
 
 namespace ue_wrap::serverbox {
 
-// Resolve the box class, its label and the two verbs. Retried on a backoff until the world is up;
+// The box class, its label and the two verbs, resolved when the class loads;
 // true once every member is in hand. The box LIST resolves separately, so a renamed member cannot
 // take the list away from the lane that only wants the boxes. The SLOT the box holds a disc in is
 // the same one every such device has, and lives in ue_wrap/devices/floppy_slot.
 bool EnsureResolved();
 
-// The gamemode's server list, in its own order. Returns the number appended, 0 before the world
-// has a gamemode. The index into `out` is the cross-peer box identity. Resolves what it needs
-// itself; EnsureResolved is not a precondition.
-size_t ReadServers(std::vector<void*>& out);
+// The gamemode's server list as it stands, dead and null entries included, for a measurement of the list itself: a
+// place in it names no box, the farm does (ReadFarm). Returns the number appended, 0 before the world has a gamemode.
+// Resolves what it needs itself; EnsureResolved is not a precondition.
+size_t ReadServerList(std::vector<void*>& out);
+
+// One box of the farm: every live box of the gamemode's server list, and each dish's live server box that the list
+// lacks (a dish that remakes its box leaves the dead one in the list). A dead entry is not in it, the order carries no
+// meaning, and what names a box is its save key.
+struct FarmBox {
+    void*             box = nullptr;
+    reflection::FName key{};          // its save key
+    bool              listed = false;  // the gamemode's list holds it
+};
+
+// Replace `out` with the live farm, read anew; empty before the world has a gamemode. Game thread.
+void ReadFarm(std::vector<FarmBox>& out);
 
 // The box's rendered label.
 std::wstring ReadName(void* box);
@@ -58,9 +71,8 @@ struct Aggregates {
 };
 
 // Resolve the break group: the three gamemode totals, the box's IsBroken bool with its real bit,
-// and check(). Retried on a backoff; after a capped number of passes with the classes already in
-// hand it latches OFF with one warning, since an offset that is not there on a loaded class will
-// not appear later and a guessed one would write into whatever now lives at it.
+// and check(). A member missing from a loaded class stays off for that listing, with one warning, since an offset
+// that is not there on a loaded class will not appear later and a guessed one would write into whatever now lives at it.
 bool EnsureBreakResolved();
 
 // The box's own break flag, raw -- the field the break and fix verbs set and check() re-skins
@@ -80,10 +92,10 @@ bool WriteAggregates(const Aggregates& in);
 
 // ---- repair ------------------------------------------------------------------------------------------
 
-// The repair group, on its own latch: the box's `damaged` flag (a break that came from damage; the
+// The repair group, answering for itself: the box's `damaged` flag (a break that came from damage; the
 // minigame pays no points for it), its `minigame` type (rolled inside breakServer; the gamemode's widget
 // enters with it), its fix and breakServer verbs, and the gamemode's one repair widget (serverMinigame,
-// a ui_serverMinigame_C whose end(true) calls fix). Retried on a backoff, latched off with one warning.
+// a ui_serverMinigame_C whose end(true) calls fix). A member missing from a loaded class stays off for that listing, with one warning.
 bool EnsureRepairResolved();
 
 struct RepairState {
@@ -133,9 +145,6 @@ bool ReadUpgrades(void* box, int32_t& out);
 // a null box or an unresolved member or verb.
 bool WriteUpgrades(void* box, int32_t level);
 
-// The box's index in the gamemode's server list, the identity every server lane uses; -1 when absent.
-int32_t IndexOf(void* box);
-
 // Whether `cls` is an upgrade prop's class: prop_serverUpg_C or one under it. The game makes
 // prop_serverUpg_1_C, the class its serverUpg_1 row names, for the store, the take-out and the hand.
 bool IsUpgradeClass(void* cls);
@@ -163,9 +172,8 @@ bool CallInstall(void* box, void* player, void* held, const reflection::FName& h
 bool CallTakeOut(void* box, void* player);
 
 // How many initialServerUpgradeSpawn_C are alive: the one-shot actor that rolls those levels at
-// the gamemode's begin-play and then destroys itself. Counted from the object index; the class
-// lookup walks the array only on a miss, and after a miss waits for the next world. 0 while the
-// class is not loaded.
+// the gamemode's begin-play and then destroys itself. Counted from the object index; after a miss the
+// class lookup waits for the next world. 0 while the class is not loaded.
 int32_t CountUpgradeSpawners();
 
 }  // namespace ue_wrap::serverbox

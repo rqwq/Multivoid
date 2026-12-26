@@ -329,7 +329,7 @@ void PollDials(coop::net::Session* s) {
             if (NowMs() >= g_lastDenyLineMs + kDialDenyLineMs) {
                 g_lastDenyLineMs = NowMs();
                 if (void* local = coop::players::Registry::Get().Local()) coop::prop_sound::PlayDenyClick(local);
-                coop::peer_action_feed::AnnounceDirect(holder, coop::peer_action_feed::Action::UsingDevice, DialName(k));
+                coop::peer_action_feed::Announce(holder, coop::peer_action_feed::Action::UsingDevice, DialName(k));
             }
             continue;
         }
@@ -428,7 +428,13 @@ void PollOnce(coop::net::Session* s) {
 
 void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
-    if (!sg::WatchName(kRowDeskBeginPlay, kTagDeskBeginPlay, nullptr, &OnDeskBeginPlayPost))
+    static bool s_watchTried = false;
+    if (s_watchTried) return;
+    s_watchTried = true;
+    // A refusal is final for this game build: one attempt, the outcome said once.
+    if (sg::WatchName(kRowDeskBeginPlay, kTagDeskBeginPlay, nullptr, &OnDeskBeginPlayPost))
+        UE_LOGI("desk_input: the desk's BeginPlay watch is registered");
+    else
         UE_LOGE("desk_input: the desk's BeginPlay watch did not register -- a cap label owed before its screen "
                 "widget exists stays stale");
 }

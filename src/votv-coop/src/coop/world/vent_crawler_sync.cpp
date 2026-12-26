@@ -62,7 +62,7 @@ constexpr float kStep1 = 2.0f, kStep2 = 2.5f, kTimeline = 5.0f;
 constexpr float kShowLimit = 60.f;   // a crawl whose mirror never goes ends here
 
 std::atomic<coop::net::Session*> g_session{nullptr};
-bool g_watched = false, g_live = false;
+bool g_watchTried = false;
 std::vector<std::pair<int32_t, int32_t>> g_started;   // the host's crawlers whose crawl was sent, by index and serial
 uint32_t g_sent = 0;
 
@@ -250,9 +250,9 @@ float TrackAt(const std::vector<Track>& tracks, const wchar_t* name, float t, fl
 
 // ---- CLIENT: the vent's swing, through the engine's own math -------------------------------------------------------
 
-// An engine object or function found by name once, and again only when its ref has died: the lookups walk the object
-// array (FindObject, the class default objects) or a class's function list, so none runs per footstep or swing frame.
-// A miss is asked again at most once a second, so a missing asset or function costs no walk per frame either.
+// An engine object or function found by name once, and again only when its ref has died, so that no lookup by name
+// runs per footstep or swing frame. A miss is asked again at most once a second, so a missing asset or function is not
+// looked up every frame either.
 struct HeldRef {
     ue_wrap::CachedObjRef ref;
     Clock::time_point missAt{};
@@ -444,14 +444,12 @@ void* MirrorNear(const ue_wrap::FVector& at) {
 
 void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
-    if (!g_watched) g_watched = SG::WatchName(kRowBoxOverlap, kTag, nullptr, &OnOverlapPost);
-    if (g_watched && !g_live) {
-        SG::ResolvePendingNames();
-        if (SG::NameWatchLive(kRowBoxOverlap, kTag)) {
-            g_live = true;
-            UE_LOGI("vent_crawler: a crawl's start is seen at the crawler's box overlap (a script-gate watch)");
-        }
-    }
+    if (g_watchTried) return;
+    g_watchTried = true;
+    if (SG::WatchName(kRowBoxOverlap, kTag, nullptr, &OnOverlapPost))
+        UE_LOGI("vent_crawler: the watch on the crawler's box overlap is registered -- a crawl's start is seen");
+    else
+        UE_LOGE("vent_crawler: the watch on the crawler's box overlap was refused -- a client's crawl start is not seen");
 }
 
 bool OnCue(const coop::net::EventCuePayload& p) {

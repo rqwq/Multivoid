@@ -2,11 +2,14 @@
 
 #include "coop/world/anomaly_ask.h"
 
+#include "coop/creatures/murderfur_sync.h"
 #include "coop/creatures/nisse_sync.h"
 #include "coop/world/halloween_sync.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/world/hexpillar_sync.h"
+#include "coop/world/world_relay_sync.h"
+#include "coop/world/shared_scare_sync.h"
 
 #include "ue_wrap/core/log.h"
 
@@ -57,6 +60,13 @@ void OnAsk(N::Session&, uint8_t slot, const N::AnomalyAskPayload& p) {
         case N::kAnomalyAskDigPillar: coop::hexpillar_sync::OnDigAsk(slot, p.x, p.y, p.z); break;
         case N::kAnomalyAskNisseWoken: coop::nisse_sync::OnWokenAsk(slot); break;
         case N::kAnomalyAskPumpkinTake: coop::halloween_sync::OnTakeAsk(slot, p.x, p.y, p.z); break;
+        case N::kAnomalyAskTreeGifts: coop::nisse_sync::OnGiftsAsk(slot); break;
+        case N::kAnomalyAskMurderfurDig: coop::murderfur_sync::OnDigAsk(slot, p.x, p.y, p.z); break;
+        case N::kAnomalyAskBloodSkeleton:
+        case N::kAnomalyAskStepper:
+        case N::kAnomalyAskRoz:
+        case N::kAnomalyAskRozHit: coop::world_relay_sync::OnTriggerAsk(slot, p.op, p.x, p.y, p.z); break;
+        case N::kAnomalyAskDuendeSeen: coop::shared_scare_sync::OnDuendeAsk(slot, p.x, p.y, p.z); break;
         default: UE_LOGW("anomaly_ask: slot %u's ask refused: op %u names no act", slot, p.op); break;
     }
 }

@@ -15,6 +15,8 @@
 
 #include "coop/dev/perf_probe.h"
 #include "coop/props/bucket_sync.h"
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/props/mirror_gate.h"
 
 #include "ue_wrap/actors/bucket.h"
@@ -25,6 +27,7 @@
 #include <iterator>
 
 namespace coop::bucket_sync::detail {
+void PinWrite(void* copy);
 namespace {
 
 namespace N  = coop::net;
@@ -37,6 +40,8 @@ UE_FACT_FN(kRowConcreteTick, "bucket_pin", L"prop_concreteBucket_C", L"ReceiveTi
 UE_FACT_FN(kRowDeleteAlc,    "bucket_pin", L"prop_bucket_C",         L"deleteAlc",   Declared);
 constexpr int kTagPlain = 0x424B5031, kTagConcrete = 0x424B5032, kTagAlc = 0x424B5033;   // 'BKP1'..'BKP3'
 
+}  // namespace
+
 // The host's last row written into the copy.
 void PinWrite(void* copy) {
     const N::BucketRow* const row = HostRow(EidOf(copy));
@@ -45,6 +50,8 @@ void PinWrite(void* copy) {
                       (row->flags & N::kBucketAlcReady) != 0))
         Note(Count::PinWrites);
 }
+
+namespace {
 
 // A water bucket's tick on a peer's copy: the host's last row written into it, the tick then running. The red `tick` refuses
 // the tick (the copy's water mesh freezes), the red `pin` writes nothing.
@@ -104,31 +111,39 @@ const WatchRow kWatches[] = {
 };
 constexpr size_t kWatchCount = std::size(kWatches);
 
-bool g_registered = false, g_settled = false;
+bool g_watchTried = false;
 
 }  // namespace
 
-void SettlePinWatches() {
-    if (g_settled) return;
-    if (!g_registered) {
-        g_registered = true;
-        for (const WatchRow& w : kWatches) {
-            if (sg::WatchName(*w.row, w.tag, w.pre, w.post)) continue;
-            g_settled = true;
-            UE_LOGE("bucket_pin: the gate took no watch on %ls::%ls -- %s", w.row->Class(), w.row->Name(), w.dead);
-            return;
-        }
-    }
-    sg::ResolvePendingNames();
-    for (const WatchRow& w : kWatches)
-        if (!sg::NameWatchSettled(*w.row, w.tag)) return;
-    g_settled = true;
+void RegisterPinWatches() {
+    if (g_watchTried) return;
+    g_watchTried = true;
+    // A refusal is final for this game build: one attempt per watch, the outcome said once.
+    int refused = 0;
     for (const WatchRow& w : kWatches) {
-        if (sg::NameWatchLive(*w.row, w.tag)) continue;
-        UE_LOGE("bucket_pin: the watch on %ls::%ls settled dead -- %s", w.row->Class(), w.row->Name(), w.dead);
-        return;
+        if (sg::WatchName(*w.row, w.tag, w.pre, w.post)) continue;
+        ++refused;
+        UE_LOGE("bucket_pin: the gate took no watch on %ls::%ls -- %s", w.row->Class(), w.row->Name(), w.dead);
     }
-    UE_LOGI("bucket_pin: %zu watches live (the plain tick, the concrete tick, deleteAlc)", kWatchCount);
+    if (!refused) UE_LOGI("bucket_pin: %zu watches registered (the plain tick, the concrete tick, deleteAlc)", kWatchCount);
 }
 
 }  // namespace coop::bucket_sync::detail
+
+namespace coop::bucket_sync {
+namespace N = coop::net;
+namespace B = ue_wrap::bucket;
+// A replayed dip of this player's own sponge took the water on the copy too; the host's row of the dip follows, and until it
+// comes each tick put the older row back, so the copy's water fell, rose and fell again (Ghezra/Multivoid issue 102: "the
+// bucket dropped twice"). The copy is held at the host's last row instead, and falls once, when the row of the dip comes.
+void PinToHostRow(void* copy) {
+    // dip_pin_off, the bucket drill dip arm's red: the replay's drop stays on the copy until the host's row.
+    static const bool s_off = coop::config::ResolveFlag(coop::config_registry::rows::dip_pin_off);
+    if (!s_off && copy) detail::PinWrite(copy);
+    // [dev] the replay left the copy off the host's last row: the drop the player sees before the host's own.
+    const N::BucketRow* const row = copy ? detail::HostRow(detail::EidOf(copy)) : nullptr;
+    B::Plain now;
+    if (row && row->type == N::kBucketPlain && B::ReadPlain(copy, now) && std::fabs(now.height - row->level) > 0.5f)
+        Note(Count::DipOffRow);
+}
+}  // namespace coop::bucket_sync

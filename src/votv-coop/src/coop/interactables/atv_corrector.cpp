@@ -1,23 +1,32 @@
 // coop/interactables/atv_corrector.cpp -- see coop/interactables/atv_corrector.h. The corrector
-// for an ATV this peer does not author: a velocity bias between packets, a cut when the error
-// is too far to converge, and nothing at all while the author is parked.
+// for an ATV this peer does not author: a velocity bias between packets, a step of the whole rig
+// where its wheels hold it, a cut when the error is too far to converge, and nothing at all while
+// the author is parked.
 
 #include "coop/interactables/atv_corrector.h"
 
 #include "coop/config/config.h"
+#include "coop/config/config_registry.h"
+#include "coop/interactables/atv_drill_events.h"
 #include "coop/net/protocol.h"
 
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/devices/atv.h"
+#include "ue_wrap/devices/atv_rig.h"
 #include "ue_wrap/engine/engine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 
 namespace coop::atv_corrector {
 
 namespace A = ue_wrap::atv;
+namespace Rig = ue_wrap::atv_rig;
 using ue_wrap::FVector;
 using ue_wrap::FRotator;
 using coop::atv_sync::AtvEntry;
@@ -53,7 +62,7 @@ constexpr int   kStallWarpPackets = 5;      // 250 ms on the drive lane, 1 s on 
 // At rest, do not touch it at all. On a parked ATV the author reports zero velocity and one
 // steady height while the mirror falls, free fall over about a second, comes to rest a few
 // tens of centimetres low and stays; cut back to the author's pose, it falls again within
-// half a second, every time. The only thing this lane does to a mirror between packets is
+// half a second, every time. The only thing the nudge does to a mirror between packets is
 // write its root's physics velocity, and writing a velocity wakes a settled body. This is not
 // the velocity test the stall arm rejects: that one asks whether a nudge can close a gap,
 // where the mirror's own velocity says nothing; this asks whether the author is moving, and
@@ -66,6 +75,16 @@ constexpr int   kStallWarpPackets = 5;      // 250 ms on the drive lane, 1 s on 
 // logs: a parked author reports 0, a coasting one a few cm/s, a driven one hundreds.
 constexpr float kRestLinCmS  = 5.f;
 constexpr float kRestAngDegS = 5.f;
+// Under this the copy's braked wheels hold it against any velocity its root is given: an author that crawls to its halt at 6 cm/s
+// left the copy behind until the stall arm cut it 7 cm, once a second, under its passengers' eyes. So a slow author is followed
+// by place: the whole rig is stepped toward it each packet, never more than a step the eye takes for motion. MTA's per-frame
+// slice of the position error, which a rig can take since it is placed whole.
+constexpr float kSlowLinCmS  = 30.f;
+constexpr float kCrawlAwayCm = 1.f;     // an author at rest by its speed that got this far from where it stood crawls; its jitter does not
+constexpr float kSlowBandCm  = 0.25f;   // nearer than this it is left alone
+constexpr float kSlowStepCm  = 2.f;     // what a packet closes of the error, over the way the author itself went
+constexpr float kSlowTurnDeg = 2.f;     // and of each angle
+constexpr float kStepReachCm = 50.f;    // a copy that stalled this near its author, at any speed, is stepped too; farther off it is cut
 // How many times a resting mirror is re-placed before admitting the pose lane cannot hold it:
 // three distinguishes settled from cannot-settle-here, and past that the difference is under
 // the vehicle, where saying so beats teleporting forever.
@@ -95,6 +114,7 @@ FVector ClampVelocity(const FVector& v, float maxMag) {
 uint64_t g_warps = 0;        // diagnostic counters: a corrector nobody can see is one nobody can falsify
 uint64_t g_corrs = 0;
 uint64_t g_stallWarps = 0;   // ...and specifically: how often the nudge had to give up
+uint64_t g_slowSteps = 0;    // ...and how often a slow author was followed by place
 uint64_t g_restPlaces = 0;   // ...and how often a PARKED author's pose had to be re-placed
 
 // The value the lane acts on, logged where it is written: the received wire velocity at the
@@ -105,12 +125,8 @@ uint64_t g_restPlaces = 0;   // ...and how often a PARKED author's pose had to b
 uint64_t g_lastSampleLogMs = 0;
 constexpr uint64_t kSampleLogMs = 1000;
 
-// The one write rule, at every site that writes a velocity onto a mirror: assigning a linear
-// velocity to one body of a settled constraint rig wakes it and it sinks, so the rule is about
-// the linear component alone and applied here rather than at one branch. A gate on a whole
-// early return let the warp arm keep writing a linear velocity onto a resting mirror, and was
-// defeated by a parked-but-rocking author whose angular velocity exceeded the band and routed
-// the packet onto the full write path. Two quantities, two gates, one place.
+// The nudge's write. A parked author's mirror takes the angular component alone: a linear write every packet would push a body that
+// already rests. The two components have their own gates, since a parked author may still rock.
 void WriteMirrorVelocity(void* actor, const FVector& lin, const FVector& ang, bool linAtRest) {
     if (linAtRest) {
         ue_wrap::engine::SetActorRootPhysicsAngularVelocity(actor, ang);
@@ -119,11 +135,44 @@ void WriteMirrorVelocity(void* actor, const FVector& lin, const FVector& ang, bo
     ue_wrap::engine::SetActorRootPhysicsVelocity(actor, lin, ang);
 }
 
+// A cut: the whole rig put on the author's pose with the author's velocity. A placement keeps what each body had, so a
+// mirror cut again and again on a slope kept every fall between two packets and gathered 23 m/s in six seconds beside a parked
+// author. False when the rig could not be placed: the authority's velocity is then not written onto a body still in
+// the wrong place, which would only carry it farther off.
+// `braked`: its axle goes to the angle the brake holds it at, or the copy rolls off the pose to get there.
+bool Cut(void* actor, const FVector& pos, const FRotator& rot, const FVector& lin, const FVector& ang, bool braked) {
+    namespace DE = coop::atv_drill_events;
+    static const std::string red = coop::config::ResolveEnum(::coop::config_registry::rows::atv_cut_drill);
+    static const bool keepSpeed = red == "keep_speed", atAxles = red == "axle_wheels";   // [dev] the cut drill's reds
+    const float before = DE::On() ? Rig::FastestBody(actor) : 0.f;
+    const int32_t axleBefore = DE::On() ? static_cast<int32_t>(Rig::AxleOffBrake(actor)) : 0;
+    if (!(atAxles ? Rig::TeleportRigAtAxles(actor, pos, rot) : Rig::TeleportRig(actor, pos, rot, braked))) return false;
+    if (!keepSpeed && !Rig::SetRigVelocity(actor, lin, ang)) {
+        static bool sSaid = false;
+        if (!sSaid) UE_LOGW("atv: a body of the rig took no velocity at a cut -- it keeps the motion it had");
+        sSaid = true;
+    }
+    if (DE::On()) DE::Note(DE::kCut, ue_wrap::reflection::InternalIndexOf(actor), axleBefore, static_cast<int32_t>(Rig::AxleOffBrake(actor)), Rig::FastestBody(actor), Len(lin), before);
+    return true;
+}
+
 void LogWire(const char* what, const AtvEntry& e, float dist,
              const FVector& wireLin, const FVector& cur, const FVector& wirePos) {
     UE_LOGI("[ATVC] %s dist=%.1f cur.z=%.1f wire.z=%.1f wireLin=(%.1f,%.1f,%.1f) |v|=%.1f "
             "stall=%d", what, dist, cur.Z, wirePos.Z,
             wireLin.X, wireLin.Y, wireLin.Z, Len(wireLin), e.stallPackets);
+}
+
+// A resting author's copy: its axle is put at its brake's angle where it stands, once a rest. A pose carries no axle angle, and a
+// braked copy whose own is another than the author's rolls out of the band by itself, however often it is put back.
+// `leave`: the cut drill's red, which marks it put and leaves it.
+void SetAxle(AtvEntry& e, const FVector& at, const FRotator& rot, bool leave) {
+    namespace DE = coop::atv_drill_events;
+    const int32_t before = DE::On() ? static_cast<int32_t>(Rig::AxleOffBrake(e.actor)) : 0;
+    e.axleSet = leave || Rig::TeleportRig(e.actor, at, rot, true);
+    if (!e.axleSet) return;
+    if (!leave) Rig::SetRigVelocity(e.actor, FVector{}, FVector{});
+    if (DE::On()) DE::Note(DE::kAxle, ue_wrap::reflection::InternalIndexOf(e.actor), 1, before, 0.f, 0.f, 0.f, static_cast<int32_t>(Rig::AxleOffBrake(e.actor)));
 }
 
 }  // namespace
@@ -136,7 +185,8 @@ void LogWire(const char* what, const AtvEntry& e, float dist,
 // error; this biases velocity instead, because their vehicle is one rigid body and the ATV is
 // a five-body constraint rig, where a per-frame root nudge stretches the suspension and axle
 // bodies by the slice every frame, the very defect this model removes. Steering by velocity
-// leaves the solver free to keep the rig rigid.
+// leaves the solver free to keep the rig rigid. Where braked wheels hold the rig against a
+// velocity it is stepped instead, all its bodies together, so nothing is stretched.
 void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap) {
     // The control arm, resolved once: a config read per packet on a lane at 20 Hz per vehicle is
     // not free, and the value cannot change mid-session. Off, this function is the only thing that
@@ -172,7 +222,19 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
     const uint64_t rawDt = e.lastPktMs ? (now - e.lastPktMs) : kCorrMaxDtMs;
     const uint64_t dtMs = rawDt < kCorrMinDtMs ? kCorrMinDtMs
                                                : (rawDt > kCorrMaxDtMs ? kCorrMaxDtMs : rawDt);
+    static const std::string sRed = coop::config::ResolveEnum(::coop::config_registry::rows::atv_cut_drill);
+    static const bool slowNudge = sRed == "slow_nudge", crawlOff = sRed == "crawl_off", axleLoose = sRed == "axle_loose", axleRest = sRed == "axle_rest";   // [dev] the cut drill's reds
+    const bool haveLast = e.lastPktMs != 0;
     e.lastPktMs = now;
+    const FVector gone{ wirePos.X - e.restPos.X, wirePos.Y - e.restPos.Y, wirePos.Z - e.restPos.Z };
+    const bool crawls = haveLast && linAtRest && Len(gone) > kCrawlAwayCm && !crawlOff;
+    if (!haveLast || !linAtRest || crawls) e.restPos = wirePos;
+    // The author's brake, off the block: the copy takes the bit only after this.
+    const bool braked = (p.stateBits & coop::net::kAtvBrake) != 0 && !axleLoose;
+    if (e.axleSet && (!linAtRest || !braked)) {
+        e.axleSet = false;
+        coop::atv_drill_events::Note(coop::atv_drill_events::kAxle, ue_wrap::reflection::InternalIndexOf(e.actor), 0, 0);
+    }
 
     // Every test is inverted on purpose, MTA's own idiom: a comparison against NaN is false, so
     // written this way a NaN warps rather than feeding a corrective velocity computed from
@@ -180,34 +242,31 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
     // the property, since a nested-ternary max silently returns the finite operand.
     if (snap || !(dist <= warpD) ||
         !(dPitch <= kWarpAngleDeg) || !(dYaw <= kWarpAngleDeg) || !(dRoll <= kWarpAngleDeg)) {
-        // Fail closed: if the rig could not be re-placed (the teleport unresolved after a game
-        // update), do not write the authority's velocity onto a body still in the wrong place; that
-        // accelerates the error. Logged after the teleport succeeds; an instrument reporting an
-        // action it did not take is worse than none.
-        if (!A::TeleportRig(e.actor, wirePos, wireRot)) return;
-        LogWire("WARP", e, dist, wireLin, cur, wirePos);
-        WriteMirrorVelocity(e.actor, wireLin, wireAng, linAtRest);
+        // Logged after the cut succeeds; an instrument reporting an action it did not take is worse than none.
+        if (!Cut(e.actor, wirePos, wireRot, wireLin, wireAng, braked)) return;
+        char what[64];
+        std::snprintf(what, sizeof(what), "WARP off by pitch=%.0f yaw=%.0f roll=%.0f", dPitch, dYaw, dRoll);
+        LogWire(what, e, dist, wireLin, cur, wirePos);
         ++g_warps;
+        e.stepping = false;
         return;
     }
 
     // The author is parked: mirror its pose, never its velocity, then leave the rig alone. Falling
     // through would write a zero velocity onto a settled body every packet, the measured cause of
     // the fall.
-    if (linAtRest && angAtRest) {
+    if (linAtRest && angAtRest && !crawls) {
         e.stallPackets = 0;
+        e.stepping     = false;
         e.lastErrCm    = -1.f;
+        if (braked && !e.axleSet) SetAxle(e, cur, curRot, axleRest);
         if (dist <= kCorrDeadbandCm) return;  // in band and nobody moving it: touch nothing. The episode counter is not cleared here, since landing in band is the expected result of a re-place
         if (now - e.lastRestPlaceMs > kRestEpisodeMs) e.restReplaces = 0;  // a new episode
         if (e.restReplaces >= kRestMaxReplaces) return;   // already said our piece, below
         ++e.restReplaces;
         e.lastRestPlaceMs = now;
-        if (!A::TeleportRig(e.actor, wirePos, wireRot)) return;
+        if (!Cut(e.actor, wirePos, wireRot, FVector{}, FVector{}, braked)) return;   // put down still, as its author stands
         ++g_restPlaces;
-        // No velocity write after the teleport. The two cut paths write one immediately after the
-        // teleport, so the rig was never once put down and left to rest, and fell-back-because-the-
-        // worlds-differ could not be told from fell-back-because-we-pushed-it. This branch is the
-        // experiment as well as the fix.
         if (e.restReplaces >= kRestMaxReplaces) {
             // The line names the class, not a subsystem, and points at the cheapest discriminator
             // first: ride height, the body's Z above the mean of its own rig bodies in the probe
@@ -226,7 +285,7 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
         }
         return;
     }
-    if (!linAtRest) e.restReplaces = 0;   // the episode ended because the author moved
+    if (!linAtRest || crawls) e.restReplaces = 0;   // the episode ended because the author moved
 
     // Is the correction working? Count packets where the error stayed outside the deadband and
     // refused to shrink; past the limit, cut instead of nudging.
@@ -238,16 +297,47 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
         e.stallPackets = 0;
     }
     e.lastErrCm = dist;
+    if (dist <= kCorrDeadbandCm || dist > kStepReachCm) e.stepping = false;
+    if (e.stallPackets >= kStallWarpPackets && dist <= kStepReachCm && !slowNudge) {
+        e.stallPackets = 0;
+        e.stepping = true;
+    }
     if (e.stallPackets >= kStallWarpPackets) {
         e.stallPackets = 0;
         e.lastErrCm = -1.f;
-        if (!A::TeleportRig(e.actor, wirePos, wireRot)) return;
+        if (!Cut(e.actor, wirePos, wireRot, wireLin, wireAng, braked)) return;
         LogWire("CUT", e, dist, wireLin, cur, wirePos);
-        WriteMirrorVelocity(e.actor, wireLin, wireAng, linAtRest);
         ++g_stallWarps;
         UE_LOGI("atv: correction stalled at %.1f cm -- cut to the authority's pose "
                 "(a nudge cannot move a body at rest)", dist);
         return;
+    }
+
+    const auto sample = [&](const char* what) {
+        if (now - g_lastSampleLogMs < kSampleLogMs) return;
+        g_lastSampleLogMs = now;
+        LogWire(what, e, dist, wireLin, cur, wirePos);
+    };
+    // A parked author that only rocks is not slow: its mirror takes the angular component alone, below.
+    const bool slow = (crawls || (!linAtRest && Len(wireLin) <= kSlowLinCmS)) && !slowNudge &&
+                      (dist > kSlowBandCm || dPitch > kSlowTurnDeg || dYaw > kSlowTurnDeg || dRoll > kSlowTurnDeg);
+    if (slow || e.stepping) {
+        const float step = kSlowStepCm + (slow ? Len(wireLin) * static_cast<float>(dtMs) / 1000.f : 0.f);
+        const float k = dist > step ? step / dist : 1.f;
+        const auto toward = [](float from, float to) {
+            return from + (std::max)(-kSlowTurnDeg, (std::min)(kSlowTurnDeg, ue_wrap::NormalizeAxis(to - from)));
+        };
+        const FVector at{ cur.X + err.X * k, cur.Y + err.Y * k, cur.Z + err.Z * k };
+        const FRotator lie{ toward(curRot.Pitch, wireRot.Pitch), toward(curRot.Yaw, wireRot.Yaw), toward(curRot.Roll, wireRot.Roll) };
+        if (Rig::TeleportRig(e.actor, at, lie)) {
+            ++g_slowSteps;
+            // At speed the wheels keep their spin and the root takes the author's velocity below.
+            if (slow) {
+                Rig::SetRigVelocity(e.actor, wireLin, wireAng);
+                sample("STEP");
+                return;
+            }
+        }
     }
 
     FVector lin = wireLin;
@@ -265,20 +355,17 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
         }
         lin.X += corr.X; lin.Y += corr.Y; lin.Z += corr.Z;
     }
-    // Rotation gets no continuous corrective term: mapping a rotator delta onto an angular
+    // Rotation gets no corrective velocity: mapping a rotator delta onto an angular
     // velocity is only exact for small aligned deltas, and an ATV on the ground takes its
-    // orientation from the terrain once its position and velocity agree. Orientation divergence
-    // is caught by the angle warp arm instead: one measurable mechanism, not a guessed gain.
-    if (now - g_lastSampleLogMs >= kSampleLogMs) {
-        g_lastSampleLogMs = now;
-        LogWire(dist > kCorrDeadbandCm ? "NUDGE" : "INBAND", e, dist, wireLin, cur, wirePos);
-    }
+    // orientation from the terrain once its position and velocity agree. The step turns a slow
+    // author's copy, and the angle warp arm catches the rest.
+    sample(dist > kCorrDeadbandCm ? "NUDGE" : "INBAND");
     WriteMirrorVelocity(e.actor, lin, wireAng, linAtRest);
     ++g_corrs;
 }
 
 Counters ReadCounters() {
-    return Counters{ g_corrs, g_warps, g_stallWarps, g_restPlaces };
+    return Counters{ g_corrs, g_warps, g_stallWarps, g_restPlaces, g_slowSteps };
 }
 
 }  // namespace coop::atv_corrector

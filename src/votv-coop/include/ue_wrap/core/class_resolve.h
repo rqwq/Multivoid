@@ -3,8 +3,8 @@
 // The game loads Blueprint classes lazily, so which classes a peer holds depends on what its save and its play
 // touched. A receive site that looked a wire class name up in the object index dropped the spawn of any class this
 // peer had not loaded. ResolveClass answers from the object index; for a class it does not hold, it finds the
-// class's Blueprint in the engine's asset registry (the game's index of every cooked asset, reached by reflection:
-// AssetRegistryHelpers::GetAssetRegistry, then GetAssetsByPath over /Game) and loads `<package>.<asset>_C` through
+// class's Blueprint in the engine's asset registry (the game's index of every cooked asset, read through
+// ue_wrap/core/asset_registry over /Game) and loads `<package>.<asset>_C` through
 // asset_load, which returns the generated class itself. The name -> asset map is ours: RE-UE4SS's LoadAsset
 // (LuaMod.cpp, 3214-3259) verifies a caller-given object path in the same registry and loads it; it does not look
 // a name up. The load goes through the game's RyRuntime plugin (asset_load); without it the resolver says so once
@@ -44,6 +44,8 @@ struct Resolved {
 // A host never loads for a CLIENT's class name: that site asks with LookupOnly and gets Found or Absent from the
 // object index alone. A client loads for a name the host sent, and a host loads only for a class named in its own fixed
 // table (the items a refund or a hand-over makes, ue_wrap/actors/item_spawn's callers, and the hook's variants).
+// One exception: a container record out of a guest's stored profile, which the container family bounds
+// (container_inventory::ResolveContainerRecord).
 enum class Load {
     Budgeted,    // load on demand inside the per-tick budget
     Immediate,   // load on demand outside the budget: a caller that must return its result in place (it says why)
@@ -69,6 +71,15 @@ const Family& AnyFamily();
 // class a pak brought) gets one whole-array lookup per name per world before it is Absent. A class this call loads
 // is listed in the index before it returns, so a second resolve in the same tick loads nothing.
 Resolved ResolveClass(const wchar_t* className, const Family& family, Load load);
+
+// Whether `className` names a class this process holds or could load: listed in the object index now, or a Blueprint the
+// asset registry's map under /Game/objects/ holds. A native class or a pak class that is not in the index counts as unknown. One hash
+// probe of the index and one of the map; the first call of the process builds the map (the scan ResolveClass does too).
+// When the registry cannot be read, every Blueprint class name answers yes (said once in the log): nothing is refused on
+// a map that is missing.
+// For a receive site that judges a name a CLIENT sent before anything waits on it: an unknown name is refused at once,
+// and a known one that is not loaded waits for object_index::Listener::OnClassLoaded. Game thread.
+bool KnownAsset(const wchar_t* className);
 
 // Whether a loading ask (Budgeted or Immediate) for `className` was answered Refused or Absent in this world: the
 // refusal event a drill decides a red on. Kept for the newest 256 names, dropped when the world changes.
@@ -106,5 +117,9 @@ std::vector<RegistryParent> RegistryParents();
 // A drill's red arm: false turns the registry step off, so ResolveClass is the object index alone. Never set by
 // shipping code.
 void SetRegistryStep(bool on);
+
+// A drill's hold on one class: ResolveClass answers Pending for exactly `className` until null is passed. The string
+// outlives the hold. Never set by shipping code.
+void SetDevHold(const wchar_t* className);
 
 }  // namespace ue_wrap::class_resolve

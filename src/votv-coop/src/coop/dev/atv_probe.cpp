@@ -22,6 +22,7 @@
 #include "coop/interactables/atv_hit_guard.h"
 #include "coop/interactables/atv_sync.h"   // OwnsTick -- which SIDE of the mirror this sample is
 #include "ue_wrap/devices/atv.h"
+#include "ue_wrap/devices/atv_rig.h"
 #include "ue_wrap/engine/engine.h"
 
 #include <chrono>
@@ -192,8 +193,8 @@ bool ResolveOffsets() {
 }
 
 // Can the whole rig be written, or only its root? Every write to a mirrored ATV addresses one
-// of its five bodies: the game's own teleportVehicle re-places the wheels, but the velocity
-// write reaches the root component only, and the four wheels are separate components. A
+// of its five bodies: a cut re-places the wheels too (ue_wrap/devices/atv_rig), but the nudge's
+// velocity write reaches the root component only, and the four wheels are separate components. A
 // rig-wide write needs the component pointers, and this census answers, once, from a live ATV,
 // which of the rig's component properties exist, which are non-null on an instance and what
 // class each is. The names are the components the hit delegates are bound to, plus
@@ -327,7 +328,7 @@ void SampleOne(void* atv, size_t idx) {
                 "vel=(%.1f,%.1f,%.1f) angv=(%.1f,%.1f,%.1f) "
                 "partZ=(%.1f,%.1f,%.1f) rideH=%.2f "
                 "wos=0x%X airtime=%.2f tirescnt=%d mass=%.1f "
-                "susFR=%.3f susFL=%.3f susBK=%.3f "
+                "susFR=%.3f susFL=%.3f susBK=%.3f axleOff=%.1f "
                 "fuel=%.3f batt=%.3f dirt=%.4f dirtVel=%.4f hp=%.2f",
                 g_sample, idx, key.c_str(), driven ? 1 : 0, ownsTick ? 1 : 0, occ,
                 bodyL.X, bodyL.Y, bodyL.Z, bodyR.Pitch, bodyR.Yaw, bodyR.Roll,
@@ -339,7 +340,7 @@ void SampleOne(void* atv, size_t idx) {
                 // to the one axis that ever failed.
                 bodyL.Z - (frL.Z + flL.Z + bkL.Z) / 3.f,
                 wos, airtime, tirescnt, mass,
-                dFR, dFL, dBK, fuel, battery, dirt, dirtVel, health);
+                dFR, dFL, dBK, ue_wrap::atv_rig::AxleOffBrake(atv), fuel, battery, dirt, dirtVel, health);
     } else {
         ue_wrap::FVector loc{}; ue_wrap::FRotator rot{};
         if (ue_wrap::atv::GetRootTransform(atv, loc, rot))
@@ -456,7 +457,7 @@ void Tick(coop::net::Session& session, bool isHost) {
         const auto hg = coop::atv_hit_guard::ReadCounters();
         const auto cc = coop::atv_corrector::ReadCounters();
         UE_LOGI("[ATVP] counters hitguard=%s %llu neutered / %llu allowed / %llu UNRESOLVED  "
-                "corrector=%llu nudged / %llu warped / %llu cut / %llu parked-replace",
+                "corrector=%llu nudged / %llu warped / %llu cut / %llu parked-replace / %llu stepped",
                 hg.armed ? "armed" : "NEVER-ARMED",
                 static_cast<unsigned long long>(hg.neutered),
                 static_cast<unsigned long long>(hg.allowed),
@@ -464,7 +465,7 @@ void Tick(coop::net::Session& session, bool isHost) {
                 static_cast<unsigned long long>(cc.corrections),
                 static_cast<unsigned long long>(cc.warps),
                 static_cast<unsigned long long>(cc.stallWarps),
-                static_cast<unsigned long long>(cc.restPlaces));
+                static_cast<unsigned long long>(cc.restPlaces), cc.slowSteps);
         // The condition lane's counters: our apply-site counts, blind to the game's own callers.
         const auto cd = coop::atv_condition_sync::ReadCounters();
         UE_LOGI("[ATVP] condition applied=%llu verbs tires=%llu dirt=%llu spare=%llu health=%llu "

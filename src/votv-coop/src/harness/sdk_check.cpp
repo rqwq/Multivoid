@@ -139,8 +139,8 @@ const ClassCheck kClasses[] = {
     {P::name::PawnClassName,                 Severity::Critical,  "controller + pawn dispatch"},
     {P::name::ActorComponentClass,           Severity::Critical,  "component destroy + tick toggle"},
     {P::name::SceneComponentClass,           Severity::Critical,  "component location + visibility"},
-    {P::name::KismetSystemLibraryClass,      Severity::Critical,  "ExecuteConsoleCommand (level open)"},
-    {P::name::GameplayStaticsClass,          Severity::Critical,  "deferred spawn + LoadGameFromSlot + NPC interceptor"},
+    {P::name::KismetSystemLibraryClass,      Severity::Critical,  "ExecuteConsoleCommand (perf probes + autotest harness)"},
+    {P::name::GameplayStaticsClass,          Severity::Critical,  "deferred spawn + LoadGameFromSlot + creature births"},
     {P::name::GameInstanceClass,             Severity::Critical,  "persistent world context + save registration"},
     {P::name::MainPlayerClass,               Severity::Critical,  "puppet hijack + observer install + autotest"},
     {P::name::GamemodeClass,                 Severity::Important, "puppet spawn world-context lookup (puppet.cpp)"},
@@ -160,7 +160,6 @@ const ClassCheck kClasses[] = {
     {P::name::TextBlockClass,                Severity::Important, "nameplate + HUD feed text"},
     {P::name::WidgetClass,                   Severity::Important, "UWidget::SetVisibility (input-transparent overlay)"},
     {P::name::KismetTextLibraryClass,        Severity::Important, "Conv_StringToText for widget text"},
-    {P::name::KismetStringLibraryClass,      Severity::Important, "Conv_StringToName for wire-Key spawning"},
     {P::name::TimelineComponentClass,        Severity::Important, "autotest Timeline force-play"},
     // --- Cosmetic (visual only) ---
     {P::name::CameraActorClass,              Severity::Cosmetic,  "dev freecam"},
@@ -175,7 +174,7 @@ const ClassCheck kClasses[] = {
 // fingerprint census resolves and fingerprints (harness/fingerprint_census): one function, one checker.
 const FunctionCheck kFunctions[] = {
     // --- Critical engine UFunctions ---
-    {P::name::KismetSystemLibraryClass, P::name::ExecuteConsoleCommandFn,    Severity::Critical, "level open + autotest harness"},
+    {P::name::KismetSystemLibraryClass, P::name::ExecuteConsoleCommandFn,    Severity::Critical, "perf probes + autotest harness"},
     {P::name::GameplayStaticsClass,     P::name::LoadGameFromSlotFn,         Severity::Critical, "STORY save load"},
     {P::name::GameplayStaticsClass,     P::name::SpawnObjectFn,              Severity::Critical, "NewObject (widget tree construction)"},
     {P::name::GameInstanceClass,        P::name::SetSaveSlotObjectFn,        Severity::Critical, "save apply on BeginPlay"},
@@ -183,6 +182,7 @@ const FunctionCheck kFunctions[] = {
     {P::name::ActorClass,               P::name::SetActorLocationFn,         Severity::Critical, "pose apply (puppet drive)"},
     {P::name::ActorClass,               P::name::GetActorRotationFn,         Severity::Critical, "pose yaw read"},
     {P::name::ActorClass,               P::name::SetActorRotationFn,         Severity::Critical, "pose yaw apply"},
+    {P::name::ActorClass,               P::name::SetActorLocationAndRotationFn, Severity::Critical, "every streamed copy's place and turn"},
     {P::name::PawnClassName,            P::name::GetControllerFn,            Severity::Critical, "controller resolution"},
     // --- Important: gameplay UFunctions ---
     {P::name::ActorClass,               P::name::SetActorTickEnabledFn,      Severity::Important, "puppet tick gating"},
@@ -198,7 +198,9 @@ const FunctionCheck kFunctions[] = {
     {P::name::SceneComponentClass,      P::name::GetSocketLocationFn,        Severity::Important, "bone-anchored nameplate"},
     {P::name::ActorComponentClass,      P::name::DestroyComponentFn,         Severity::Important, "remote pawn local-only system strip"},
     {P::name::ActorComponentClass,      P::name::SetComponentTickEnabledFn,  Severity::Important, "satellite CMC park + widget tick"},
+    {P::name::ActorComponentClass,      P::name::SetTickableWhenPausedFn,    Severity::Important, "the preview body in a paused game"},
     {P::name::SkinnedMeshComponentClass, P::name::SetSkeletalMeshFn,         Severity::Important, "puppet skin"},
+    {P::name::SkinnedMeshComponentClass, P::name::SetMasterPoseComponentFn,  Severity::Important, "a skin's outfit over its body"},
     {P::name::SkinnedMeshComponentClass, P::name::GetNumBonesFn,             Severity::Important, "bone enumeration (head/foot find)"},
     {P::name::SkinnedMeshComponentClass, P::name::GetBoneNameFn,             Severity::Important, "bone enumeration"},
     {P::name::SkeletalMeshComponentClass, P::name::SetAnimClassFn,           Severity::Important, "puppet AnimBP"},
@@ -214,7 +216,6 @@ const FunctionCheck kFunctions[] = {
     {P::name::PrimitiveComponentClass,  P::name::SetCollisionEnabledFn,      Severity::Important, "mushroom collision restore (wire-converged props)"},
     {P::name::TextBlockClass,           P::name::NameplateSetTextFn,         Severity::Important, "nameplate + HUD text"},
     {P::name::KismetTextLibraryClass,   P::name::ConvStringToTextFn,         Severity::Important, "FString -> FText for widget text"},
-    {P::name::KismetStringLibraryClass, P::name::ConvStringToNameFn,         Severity::Important, "wire-Key -> live FName for prop spawn"},
     {P::name::UserWidgetClass,          P::name::AddToViewportFn,            Severity::Important, "HUD feed + dev HUD attach"},
     {P::name::UserWidgetClass,          P::name::RemoveFromViewportFn,       Severity::Important, "HUD feed detach"},
     {P::name::WidgetClass,              P::name::WidgetSetVisibilityFn,      Severity::Important, "HUD overlay input-transparent"},
@@ -326,10 +327,10 @@ void RunNpcAllowlistCheck(int& ok, int& fail, int& failPriority) {
         } else {
             ++fail; ++failPriority;
             Failed(kNpcSev);
-            UE_LOGW("sdk-check[%s]: NPC CLASS '%ls' NOT FOUND -- this NPC will spawn on both peers (suppression no-op)",
+            UE_LOGW("sdk-check[%s]: NPC CLASS '%ls' NOT FOUND -- not loaded yet, or renamed (a renamed class is no creature to the mod)",
                     SevTag(kNpcSev), P::name::kNpcAllowlist[i]);
             char buf[512];
-            std::snprintf(buf, sizeof(buf), "  [%s] NPC CLASS '%s' NOT FOUND -- this NPC will spawn on both peers (suppression no-op)",
+            std::snprintf(buf, sizeof(buf), "  [%s] NPC CLASS '%s' NOT FOUND -- not loaded yet, or renamed (a renamed class is no creature to the mod)",
                           SevTag(kNpcSev), Narrow(P::name::kNpcAllowlist[i]).c_str());
             ReportLine(buf);
         }

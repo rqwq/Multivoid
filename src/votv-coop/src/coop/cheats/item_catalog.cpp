@@ -17,6 +17,9 @@
 #include <unordered_map>
 
 namespace coop::cheats::item_catalog {
+
+subscription::SubscriberList<> listed{"item_catalog::listed"};
+
 namespace {
 
 namespace GT = ue_wrap::game_thread;
@@ -36,7 +39,7 @@ std::shared_ptr<const std::vector<std::string>> g_names;   // guarded by g_mutex
 std::atomic<uint32_t> g_builtGen{0};
 std::atomic<uint32_t> g_askedGen{0};   // the generation RequestRefresh last posted a read for
 bool g_watched = false;                // game thread: the watch on the fill is registered
-bool g_watchLive = false;              // game thread: it was accepted, so a fill can end a wait for the list
+bool g_watchTaken = false;             // game thread: the gate took it, so a fill can end a wait for the list
 bool g_held = false;                   // game thread: this catalog holds the script gate, for the world it waits on
 
 // Game thread only: the lower-cased name to the list's own spelling.
@@ -82,10 +85,11 @@ bool Refresh() {
     }
     UE_LOGI("cheats: the game lists %zu spawnable props (%zu names not plain text were left out)", g_byLower.size(),
             skipped);
+    listed.Call();   // after the lock and the generation, so a subscriber's Names() answers
     return true;
 }
 
-// The watch's post callback runs inside a Blueprint frame: the read waits for the game thread's next task.
+// The watch's post callback runs inside a Blueprint frame: the read waits for a posted task.
 void OnFilled(const sg::Call&) { GT::Post([] { Refresh(); }); }
 
 // A world change ends the wait for the list of the world that went: the gate is given back, and the next ask of the new
@@ -103,14 +107,13 @@ void OnWorldChange() noexcept {
 void Arm() {
     if (!g_watched) {
         g_watched = true;
-        g_watchLive = sg::WatchName(kRowFilled, kTag, nullptr, &OnFilled);
-        if (!g_watchLive)
+        g_watchTaken = sg::WatchName(kRowFilled, kTag, nullptr, &OnFilled);
+        if (!g_watchTaken)
             UE_LOGE("cheats: the watch on %ls::%ls was refused -- the list is read only when it is asked for",
                     kRowFilled.Class(), kRowFilled.Name());
-        sg::ResolvePendingNames();
         WI::AddWorldChangeListener(&OnWorldChange);
     }
-    if (g_watchLive && !g_held) {
+    if (g_watchTaken && !g_held) {
         g_held = true;
         sg::Acquire("the item catalog");
     }

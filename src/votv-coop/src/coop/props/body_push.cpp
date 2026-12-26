@@ -1,6 +1,5 @@
 // coop/props/body_push.cpp -- see coop/props/body_push.h.
 
-#include "coop/props/prop_drive_rules.h"
 #include "coop/props/body_push.h"
 
 #include "coop/config/config.h"
@@ -13,6 +12,7 @@
 #include "coop/props/prop_drive_host.h"
 #include "coop/props/prop_drive_stream.h"
 #include "coop/props/prop_hold_claim.h"
+#include "coop/props/prop_rest_park.h"
 #include "coop/props/prop_rest_sync.h"
 #include "coop/props/prop_syncer.h"
 #include "coop/shots/shot_rows.h"
@@ -27,8 +27,9 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/walk_timer.h"
 #include "ue_wrap/devices/atv.h"
-#include "ue_wrap/devices/laptop.h"
+#include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_attach.h"
+#include "ue_wrap/engine/engine_mainplayer.h"
 #include "ue_wrap/engine/world_identity.h"
 
 #include <algorithm>
@@ -78,7 +79,7 @@ uint64_t g_cut = 0;   // the refreshes that found more props in reach than the l
 // and each doubling, so a push that opened no claim or row names the test that stopped it.
 enum class Skip : uint8_t { NotPushable, Parked, ClaimNotSent, Driven, Capped, NotCoasted, kCount };
 constexpr const char* kSkipName[] = {"not a prop this lane pushes (unkeyed, held, a vehicle's or on one)",
-                                     "the copy is parked by a stream", "no claim was sent (held off, open or refused)",
+                                     "a stream moves the copy", "no claim was sent (held off, open or refused)",
                                      "a row already streams it", "the coast cap is reached", "the coast opened no row"};
 uint32_t g_skips[static_cast<size_t>(Skip::kCount)] = {};
 
@@ -202,8 +203,6 @@ void EachProp(void* ctx, void* obj, int32_t) {
     if (!E::TryGetRootPoseRaw(obj, loc, rot)) return;
     const float near2 = NearestCm2(*c->body, loc);
     if (near2 > kListCm * kListCm) return;
-    // The equipment snapshot carries these bodies' motion, including pushes and settling.
-    if (ue_wrap::laptop::OwnsEquipmentActor(obj)) return;
     Watched w;
     w.ref.Set(obj);
     w.loc = loc;
@@ -227,28 +226,36 @@ void RefreshClasses() {
         nullptr);
 }
 
-struct AtvCtx {
-    FVector at;
-    bool carried = false;
-};
+// The ATVs, found at each list refresh: ue_wrap::atv::ForEachAtv walks every class (~1.5 ms), and a horde knocks several
+// props a read, each asking Pushable.
+std::vector<ue_wrap::CachedObjRef> g_atvs;
 
-void EachAtv(void* ctx, void* atv, int32_t) {
-    auto* c = static_cast<AtvCtx*>(ctx);
-    FVector root{};
-    FRotator rot{};
-    if (c->carried || !ue_wrap::atv::IsDriven(atv) || !ue_wrap::atv::GetRootTransform(atv, root, rot)) return;
-    if (Dist2(root, c->at) <= kCarryCm * kCarryCm) c->carried = true;
+void RefreshAtvs() {
+    g_atvs.clear();
+    ue_wrap::atv::ForEachAtv([](void* ctx, void* atv, int32_t) {
+        static_cast<std::vector<ue_wrap::CachedObjRef>*>(ctx)->emplace_back().Set(atv);
+    }, &g_atvs);
+}
+
+// A driven ATV within kCarryCm of `at`: the prop rides its bed.
+bool CarriedByAtv(const FVector& at) {
+    for (ue_wrap::CachedObjRef& ref : g_atvs) {
+        void* const atv = ref.Get();
+        FVector root{};
+        FRotator rot{};
+        if (!atv || !ue_wrap::atv::IsDriven(atv) || !ue_wrap::atv::GetRootTransform(atv, root, rot)) continue;
+        if (Dist2(root, at) <= kCarryCm * kCarryCm) return true;
+    }
+    return false;
 }
 
 // A prop this lane may push: a keyed prop under the one-holder rule, not an ATV (its own lane), nobody holding it, and
 // nothing a vehicle carries. A kerfur's or a hand's carry attaches the prop, which the raw pose read never serves, so it
 // never reaches here attached; a prop on a driven ATV's bed moves with it and is the vehicle lane's.
 bool Pushable(void* actor, const FVector& at) {
-    if (!coop::prop_hold_claim::IsArbitrated(actor)) return false;
+    if (!ue_wrap::prop::IsDescendantOfProp(actor) || !coop::prop_hold_claim::IsArbitrated(actor)) return false;
     if (ue_wrap::atv::IsAtv(actor) || coop::prop_drive_host::InAHand(actor)) return false;
-    AtvCtx atvs{at};
-    ue_wrap::atv::ForEachAtv(&EachAtv, &atvs);
-    return !atvs.carried;
+    return !CarriedByAtv(at);
 }
 
 // A prop that moved more down than sideways fell: a hand let go of it, it was born in the air, a shelf gave way. Gravity
@@ -277,6 +284,13 @@ bool SettleOff() {
     return off;
 }
 
+// The creep's anchor off (VOTVCOOP_SETTLE_CREEP_OFF=1): the host's anchor follows a prop no host body is near at every read
+// again, so one that slides under 3 cm a read is never streamed -- the red arm of the creep probe. Resolved once.
+bool CreepOff() {
+    static const bool off = coop::config::ReadEnv("VOTVCOOP_SETTLE_CREEP_OFF") == "1";
+    return off;
+}
+
 // The nearest kListCap of the props in reach, as the list: said when the cap cuts, at the first three and each doubling.
 void KeepNearest(std::vector<Watched>& fresh, size_t bodies) {
     const size_t cap = kListCap * bodies;
@@ -294,12 +308,17 @@ void KeepNearest(std::vector<Watched>& fresh, size_t bodies) {
 // up, a can a thrown box knocked, a stack that slid. Every peer's copy used to fall by its own physics and come to rest
 // where it would: the plate 55 cm and 110 degrees from the host's. The host's copy is the one truth, so the host streams it
 // until it rests (a Settle coast), and every other copy is parked and follows it, its End the resting pose. A move a
-// client's own body makes near its puppet is left to that client's claim (a push, not a fall).
+// client's own body makes near its puppet is left to that client's claim (a push, not a fall); with no claim (its own copy
+// never moved) the host's rest is sent once the prop is still, and a row the claim opens ends that watch.
 void Settle(void* actor, const FVector& at, const Body& body, bool fell) {
     // A puppet's touch is its client's claim, unless a robot stands nearer: the host's brain drove that one.
     const float others = OthersCm2(body, at);
-    if (!fell && others <= kTouchCm * kTouchCm && RobotsCm2(body, at) >= others) return;
+    const bool clients = !fell && others <= kTouchCm * kTouchCm && RobotsCm2(body, at) >= others;
     if (coop::prop_drive_host::IsDriven(actor)) return;   // a row streams it already: a let-go's, a verb's, a client's
+    if (clients) {
+        if (!SettleOff() && Pushable(actor, at)) coop::prop_rest_sync::NoteUncoasted(actor);
+        return;
+    }
     if (!Pushable(actor, at)) return;
     if (SettleOff()) return;
     if (coop::prop_drive_host::CoastCapReached(actor, "settle")) { NoteSkip(Skip::Capped, actor); return; }
@@ -329,6 +348,7 @@ void Tick(coop::net::Session& s, bool isHost) {
             ReadBody(body, isHost);
             read = true;
             RefreshClasses();
+            RefreshAtvs();
             FindRobots();
             ReadRobots(body);
             std::vector<Watched> fresh;
@@ -369,10 +389,13 @@ void Tick(coop::net::Session& s, bool isHost) {
             continue;
         }
         // The move is from an anchor, not from the last read: a prop slid at under 3 cm per read (a heavy one a pawn shoves)
-        // would otherwise never be a push. The anchor follows a prop that no body is near and is re-set by each move read.
-        const bool moved = Dist2(loc, w.loc) > kMoveCm * kMoveCm || coop::prop_drive_rules::TurnDeg(rot, w.rot) > kTurnDeg;
+        // would otherwise never be a push. It is re-set by each move read. With this peer's body away a client's anchor
+        // follows the prop; the host's only while a row streams it, so a heap's scrap that creeps after its End (0.4 cm a
+        // second, 7.7 cm in all) is a move the clients are told of.
+        const bool moved = Dist2(loc, w.loc) > kMoveCm * kMoveCm || ue_wrap::engine::RotatorAngleDeg(rot, w.rot) > kTurnDeg;
         const bool fell = moved && Fell(w.loc, loc);
-        if (moved || BodyCm2(body, loc) > kTouchCm * kTouchCm) {
+        if (moved || (BodyCm2(body, loc) > kTouchCm * kTouchCm &&
+                      (!isHost || CreepOff() || coop::prop_drive_host::IsDriven(actor)))) {
             w.loc = loc;
             w.rot = rot;
         }
@@ -398,6 +421,8 @@ void Tick(coop::net::Session& s, bool isHost) {
                 UE_LOGI("body_push: a body pushed '%ls' %p -- the host coasts it (#%u)", R::ClassNameOf(actor).c_str(), actor,
                         g_pushes);
         } else {
+            // Held at the host's rest here: what moved it is the correction that placed it, no push of this player's.
+            if (coop::prop_rest_park::IsParked(actor)) { NoteSkip(Skip::Parked, actor); continue; }
             // Not this client's own body's push (a fall, or a move with its body away): its copy moved alone, unless a
             // stream parks it. If the host's copy fell too, the host's settle coast parks it; if not, the host's rest is
             // asked for once it rests.
@@ -432,6 +457,28 @@ void Tick(coop::net::Session& s, bool isHost) {
     }
 }
 
+bool PlayerBeside(void* actor, const FVector& at) {
+    UE_ASSERT_GAME_THREAD("body_push::PlayerBeside");
+    namespace PL = coop::players;
+    PL::Registry& players = PL::Registry::Get();
+    Body body;
+    ReadBody(body, /*isHost=*/false);
+    bool beside = false;
+    if (BodyCm2(body, at) <= kTouchCm * kTouchCm) {
+        bool lying = false, dead = false;
+        beside = E::ReadMainPlayerRagdollState(players.Local(), lying, dead) && !lying && !dead;
+    }
+    for (uint8_t slot = 0; !beside && slot < PL::kMaxPeers; ++slot) {
+        coop::RemotePlayer* const peer = players.Puppet(slot);
+        if (!peer || !peer->valid() || !peer->HasPose()) continue;
+        if (players.LifeOf(slot) != PL::PuppetLife::Alive || peer->IsRagdollDisplayed()) continue;
+        Body puppet;
+        puppet.have = E::TryGetRootLocationRaw(peer->GetActor(), puppet.at);
+        beside = BodyCm2(puppet, at) <= kTouchCm * kTouchCm;
+    }
+    return beside && Pushable(actor, at);
+}
+
 void Rebase(void* actor) {
     for (Watched& w : g_list)
         if (w.ref.Raw() == actor) {
@@ -447,6 +494,7 @@ void OnDisconnect() {
     g_cut = 0;
     for (uint32_t& n : g_skips) n = 0;
     g_list.clear();
+    g_atvs.clear();
     g_classes.clear();
     g_classVersion = ~0ull;
     g_nextList = g_nextRead = Clock::time_point{};

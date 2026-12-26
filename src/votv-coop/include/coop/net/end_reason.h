@@ -78,6 +78,18 @@ enum class EndReason : uint8_t {
     // refused, so a prop's key writes go unseen, or the world's save replay cannot be seen to return, and
     // props cannot be matched between players by key.
     ScriptHooksUnavailable,
+    // LOCAL, while the host's Join is read: its chain is malformed or carries a value this build does not know.
+    HostJoinUnreadable,
+    // LOCAL, before a session starts: the session's config came from our master's answer, and the online
+    // services switch is now off, so the relay it names is not to be used.
+    OnlineServicesOff,
+    // The server list's answer to a join by game code, one word each for what it said.
+    CodeUnknown,            // no game on the selected list holds this code (or the list called its shape bad)
+    CodeBusy,               // the list's budget for codes that match nothing is spent, for everyone, for a while
+    CodeTooMany,            // this address asked for codes more often than the list allows
+    CodeUnsupported,        // a server list that predates game codes
+    // LOCAL, a host before it listens: another process holds its UDP port (coop/net/udp_port_holder).
+    UdpPortInUse,
 
     // H -- the host decided; rides the transport's application end reason. Values 40..89.
     WrongPassword = 40,
@@ -109,8 +121,8 @@ enum class EndReason : uint8_t {
     AcceptFailed,
     HostClosed,             // a close with no code of ours behind it; the text says what it said
     ConnectFlood,           // over the per-source connection cap; refused before any handshake
-    UnofficialClientRefused, // an official host, a client of another build, and the host's setting off
-    OfficialClientRefused,   // a modified host, an official client of another build, and the setting off
+    UnsignedClientRefused,   // a release host, an unsigned client of another build, and the host's setting off
+    ReleaseClientRefused,    // an unsigned host, a release client of another build, and the setting off
     ReliableFlood,           // past the host's bound on a client's messages, or refused for a while after
     RepeatedRequest,         // asked the host for its world save a second time in one visit (no join does)
     RepeatedWorldReady,      // said its world was ready more times than any join does (a flood past the burst)
@@ -119,6 +131,10 @@ enum class EndReason : uint8_t {
     MalformedTransfer,       // sent the host a bulk transfer an honest sender never makes (an id, a length, a field)
     WorldNotSent,            // the host's own transfer refused to send the world (no worker, no type, no link), so it never went
     MalformedPicture,        // sent the host a third picture an honest sender never makes (a layout, a size or a meta that is wrong)
+    MalformedJoin,           // sent the host a Join this build cannot read (a field missing, or a value it does not know)
+    HostsOwnIdentity,        // proved the very key the host runs on: a second game on the host's key file or a copy of it
+    WispThrewYouOut,         // a white or black wisp had this player; the guest's own machine leaves on the host's touch
+    HostWispQuit,            // a white or black wisp ended the host's game
 
     // T -- the transport decided. Values 90..127.
     Timeout = 90,           // no answer from the host, at the dial or later
@@ -130,9 +146,9 @@ enum class EndReason : uint8_t {
     // Each family's bounds, for the table's completeness check: a family is contiguous from its
     // first enumerator, so the row count must equal the sum of the three spans.
     kJoinerFirst = MasterUnreachable,
-    kJoinerLast = ScriptHooksUnavailable,
+    kJoinerLast = UdpPortInUse,
     kHostFirst = WrongPassword,
-    kHostLast = MalformedPicture,
+    kHostLast = HostWispQuit,
     kTransportFirst = Timeout,
     kTransportLast = LinkLost,
 };
@@ -168,6 +184,27 @@ EndReason FromTransportEnd(int transportEnd);
 // anything else, a host's English cause among them.
 std::string MaxPlayersDetail(int n);
 bool ReadMaxPlayersDetail(const std::string& detail, int& n);
+
+// The detail of UdpPortInUse, a machine token like the one above: `udp_port=<N>`, then ` copy` for another copy of the game,
+// ` program=<file name>` for another program, or nothing when its program cannot be read; the sentence is written where it is
+// shown, in the player's language. The program's name is a personal value. The reader takes only that form and leaves its
+// outputs alone on anything else.
+std::string UdpPortDetail(int port, bool sameProgram, const std::string& program);
+bool ReadUdpPortDetail(const std::string& detail, int& port, bool& sameProgram, std::string& program);
+
+// The detail of CouldNotStart when another game on this PC hosts the same save: a token, the sentence written where it is
+// shown.
+inline constexpr const char* kSaveHostedElsewhereDetail = "save_hosted_elsewhere";
+
+// The details of CouldNotStart for an Automatic host whose player chose the relay (net.ice) and whose game the server list did not
+// take: `relay_list_silent` when it did not answer, `relay_list_refused=<word>` when it said no. Tokens too, the sentences written
+// where they are shown.
+inline constexpr const char* kRelayListSilentDetail = "relay_list_silent";
+inline constexpr const char* kRelayListRefusedDetail = "relay_list_refused=";
+
+// The detail of CouldNotStart when Windows would not open the host's UDP port, a range it has reserved among the causes:
+// `udp_port_shut=<N>`, a token like those above.
+inline constexpr const char* kUdpPortShutDetail = "udp_port_shut=";
 
 namespace end_reason {
 // The table's own check, run once per session start beside the identity ones: every row has a

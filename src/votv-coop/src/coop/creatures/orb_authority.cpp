@@ -33,6 +33,7 @@
 #include "ue_wrap/engine/engine_pawn.h"
 #include "ue_wrap/facts/function_row.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <random>
@@ -55,7 +56,6 @@ constexpr int kTagFinished = 0x4F524202;  // 'ORB' 2
 
 coop::net::Session* g_session = nullptr;
 bool g_watched = false;
-bool g_settled = false;
 
 // HOST: an orb whose encounter began, who touched it (a slot; 0 the host), and whether its Begin was sent.
 struct Encounter {
@@ -194,8 +194,8 @@ Laps& LapsOf(void* spawner, uint8_t slot, float now) {
     return l;
 }
 
-// The orb the spawner mints, minted by the host for a client: through GameplayStatics' deferred spawn, the call
-// npc_sync's interceptor sees, so the orb is enrolled and sent to every client; stamped as the spawner stamps it.
+// The orb the spawner mints, minted by the host for a client: through GameplayStatics' deferred spawn, the call the
+// birth catch sees, so the orb is enrolled and sent to every client; stamped as the spawner stamps it.
 void* MintOrb(const ue_wrap::FVector& at) {
     coop::npc_sync::DevSpawnRefs refs;
     void* const cls = R::FindClass(L"npc_orborb_C");
@@ -372,23 +372,23 @@ void Install(coop::net::Session* session) {
     const bool b = sg::WatchName(kRowOrbBegin, kTagBegin, &OnBeginPre, nullptr);
     const bool f = sg::WatchName(kRowOrbFinished, kTagFinished, &OnFinishedPre, nullptr);
     if (!b || !f) UE_LOGE("orb_authority: a watch was refused (begin=%d finished=%d)", b ? 1 : 0, f ? 1 : 0);
+    else UE_LOGI("orb_authority: the watches on npc_orborb_C begin and b__FinishedFunc are registered");
 }
 
 void Tick() {
     TickLaps();
-    if (!g_watched || g_settled) return;
-    sg::ResolvePendingNames();
-    if (!sg::NameWatchSettled(kRowOrbBegin, kTagBegin) || !sg::NameWatchSettled(kRowOrbFinished, kTagFinished)) return;
-    g_settled = true;
-    const bool b = sg::NameWatchLive(kRowOrbBegin, kTagBegin), f = sg::NameWatchLive(kRowOrbFinished, kTagFinished);
-    if (b && f) UE_LOGI("orb_authority: the watches on npc_orborb_C begin and b__FinishedFunc are live");
-    else UE_LOGE("orb_authority: a watch is dead (begin=%d finished=%d) -- the orb is judged by each machine", b ? 1 : 0,
-                 f ? 1 : 0);
 }
 
-void OnDisconnect() {
-    g_encounters.clear();
+void OnDisconnect(coop::subsystems::DisconnectEdge edge) {
     g_laps.clear();
+    if (edge == coop::subsystems::DisconnectEdge::LastPeerLeft) {
+        // The orb a guest touched runs its timeline on in the host's world. With its row gone the verdict would take the
+        // host for the toucher; with it, a toucher who left has no view and is spared.
+        g_encounters.erase(std::remove_if(g_encounters.begin(), g_encounters.end(),
+                                          [](const Encounter& e) { return !e.orb.Alive(); }), g_encounters.end());
+        return;
+    }
+    g_encounters.clear();
     g_spawnerCls = nullptr;
     g_spawnerSet = ~0ull;
     g_saidNoRevive = false;

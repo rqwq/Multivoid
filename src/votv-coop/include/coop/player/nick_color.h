@@ -1,7 +1,7 @@
 // coop/player/nick_color.h -- the per-player nickname COLOR pref.
 //
 // Gameplay/network layer (principle 7). The COLOR AXIS has ONE owner: this module. Every
-// surface that draws a nick -- ImGui nameplate, chat feed nick prefix, scoreboard row -- READS
+// surface that draws a nick -- the nameplate, chat feed nick prefix, Players page row -- READS
 // from here and falls back to its OWN default when the slot has no custom colour (white, the
 // per-slot palette, the role colour). player_handshake parses Join, PlayerJoined and
 // NickColorChange and stores into this module.
@@ -46,7 +46,7 @@ void SetInitialLocal(uint32_t packed);
 // the parse so the harness boot glue stays parse-free.
 void SetInitialLocalFromIniHex(const std::string& hex);
 
-// The local pref (0 = default). Any thread (atomic) -- the F1 picker reads it.
+// The local pref (0 = default). Any thread (atomic).
 uint32_t LocalPacked();
 
 // The `nick_color` row's text for a packed colour: "" for the per-surface defaults (packed 0),

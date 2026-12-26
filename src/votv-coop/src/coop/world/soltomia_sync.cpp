@@ -9,8 +9,6 @@
 
 #include "coop/world/soltomia_sync.h"
 
-#include "world_actor_detail.h"  // the world-actor lane's one-spawn pass for a client
-
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
 #include "coop/net/protocol.h"
@@ -59,7 +57,7 @@ constexpr int kTagOpened = 0x534F4C4F;   // 'SOLO'
 constexpr int kTagEnd = 0x534F4C45;      // 'SOLE'
 
 std::atomic<N::Session*> g_session{nullptr};
-bool g_begin = false, g_box = false, g_opened = false, g_end = false, g_hooked = false;
+bool g_watchesTried = false, g_hooked = false;
 ue_wrap::CachedObjRef g_copy;         // CLIENT: the copy this lane spawned
 float g_yaw = 0.f;                    // CLIENT: the host's Soltomia's yaw, which its cue 111 brings before its place
 ue_wrap::CachedObjRef g_shown;        // HOST: the Soltomia whose show was sent: the one this lane mirrors
@@ -250,10 +248,7 @@ void Show(const N::EventCuePayload& p) {
     if (!cls) cls = ue_wrap::asset_load::LoadObjectByPath(L"/Game/objects/soltomiaCleaning.soltomiaCleaning_C");
     const ue_wrap::FVector at{p.x, p.y, p.z};
     const ue_wrap::FRotator rot{0.f, g_yaw, 0.f};
-    // Its class is on the world-actor lane's list, which refuses a client's own spawn of it: this one is let through.
-    if (cls) coop::world_actor_sync::detail::SetIncomingClass(cls);
     void* const copy = cls ? ue_wrap::engine::BeginDeferredSpawn(cls, at, rot) : nullptr;
-    coop::world_actor_sync::detail::ClearIncomingClass();
     if (!copy) {
         UE_LOGW("soltomia: the host's Soltomia shows, and this world could not make a copy (class %s)", cls ? "found" : "not found");
         return;
@@ -277,19 +272,32 @@ void Show(const N::EventCuePayload& p) {
 
 }  // namespace
 
-void Install(N::Session* session) { g_session.store(session, std::memory_order_release); }
+void Install(N::Session* session) {
+    g_session.store(session, std::memory_order_release);
+    if (g_watchesTried) return;
+    g_watchesTried = true;
+    // A refusal is final for this game build: one attempt each, the outcome said once.
+    if (sg::WatchName(kRowBeginPlay, kTagBegin, &OnClientRefusePre, nullptr))
+        UE_LOGI("soltomia: its begin play is watched");
+    else
+        UE_LOGE("soltomia_sync: the watch on %ls::%ls was refused", (kRowBeginPlay).Class(), (kRowBeginPlay).Name());
+    if (sg::WatchName(kRowBox, kTagBox, &OnClientRefusePre, &OnBoxPost))
+        UE_LOGI("soltomia: its box is watched");
+    else
+        UE_LOGE("soltomia_sync: the watch on %ls::%ls was refused", (kRowBox).Class(), (kRowBox).Name());
+    if (sg::WatchName(kRowOpened, kTagOpened, nullptr, &OnOpenedPost))
+        UE_LOGI("soltomia: its opened is watched");
+    else
+        UE_LOGE("soltomia_sync: the watch on %ls::%ls was refused", (kRowOpened).Class(), (kRowOpened).Name());
+    if (sg::WatchName(kRowDestroyed, kTagEnd, &OnClientRefusePre, &OnEndPost))
+        UE_LOGI("soltomia: its end is watched");
+    else
+        UE_LOGE("soltomia_sync: the watch on %ls::%ls was refused", (kRowDestroyed).Class(), (kRowDestroyed).Name());
+}
 
 void Tick() {
     N::Session* const s = g_session.load(std::memory_order_acquire);
     if (!s || !s->running() || RedHost()) return;
-    if (!g_begin && (g_begin = sg::WatchName(kRowBeginPlay, kTagBegin, &OnClientRefusePre, nullptr)))
-        UE_LOGI("soltomia: its begin play is watched");
-    if (!g_box && (g_box = sg::WatchName(kRowBox, kTagBox, &OnClientRefusePre, &OnBoxPost)))
-        UE_LOGI("soltomia: its box is watched");
-    if (!g_opened && (g_opened = sg::WatchName(kRowOpened, kTagOpened, nullptr, &OnOpenedPost)))
-        UE_LOGI("soltomia: its opened is watched");
-    if (!g_end && (g_end = sg::WatchName(kRowDestroyed, kTagEnd, &OnClientRefusePre, &OnEndPost)))
-        UE_LOGI("soltomia: its end is watched");
     if (!g_hooked && s->role() == N::Role::Client &&
         (g_hooked = ue_wrap::ufunction_hook::InstallPostHook(ue_wrap::facts::Resolve(kRowBeginDeferredSpawn),
                                                              &OnBeginDeferred)))

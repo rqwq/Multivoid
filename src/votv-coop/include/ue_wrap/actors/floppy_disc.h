@@ -24,9 +24,8 @@
 
 namespace ue_wrap::floppy_disc {
 
-// Resolve the class and the two field offsets. Retried at most once a second while the class is
-// not loaded (Blueprint classes load on demand), so a caller on a hot path cannot turn a miss into
-// a stream of object-array walks.
+// The class and the two field offsets, resolved by class_ready when the class loads (Blueprint classes load on demand)
+// and again when it loads again. A miss is a flag read, so a caller on a hot path pays nothing.
 bool EnsureResolved();
 
 // Any prop_floppyDisc_C variant (the base class or a descendant).
@@ -40,9 +39,9 @@ struct DiscContent {
 
 bool ReadDiscContent(void* discActor, DiscContent& out);
 
-// A disc class's default `readWrites` (its default object: the most a disc of it holds, as it only counts down), read once
-// per class. Each colour sets its own: the plain floppy 32, the zip drive (prop_floppyDisc_Wh_C) 1024, the blue disc 512,
-// the black 16. False until the class loads, or for a class that is not a disc. Game thread.
+// A disc class's default `readWrites` (its default object: the most a disc of it holds, as it only counts down). Each colour
+// sets its own: the plain floppy 32, the zip drive (prop_floppyDisc_Wh_C) 1024, the blue disc 512, the black 16. False
+// until the class loads, or for a class that is not a disc. Walks the class's instances to the default one. Game thread.
 bool ReadDefaultReadWrites(void* discClass, int32_t& out);
 
 // Pure: a disc record's leaf values are ones a game disc can hold: `readWrites` (ints[0][0]) within 0..`maxReadWrites` (the
@@ -52,8 +51,5 @@ bool ReadDefaultReadWrites(void* discClass, int32_t& out);
 bool DiscLeafOk(const ue_wrap::save_record::SaveRecord& r, int32_t maxReadWrites, const char** why);
 
 bool WriteDiscContent(void* discActor, const DiscContent& in);
-
-// Drop the resolved class and offsets (level change).
-void ResetCache();
 
 }  // namespace ue_wrap::floppy_disc

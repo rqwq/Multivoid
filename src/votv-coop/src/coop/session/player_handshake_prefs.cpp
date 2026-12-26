@@ -2,12 +2,13 @@
 // player_handshake module: SkinChange, NameplateChange and NickColorChange. One shared shape
 // per family member: AnnounceLocal* for the local player's mid-session change (client to host,
 // host to all), plus Handle* -- on the host a forgery guard, then a changed value applied (stored
-// and re-sent to the other clients) at the kind's pace, the newest kept past it and applied by
+// and re-sent to the other clients; for a plate the ask is stored and ConformPlate, here too, decides
+// what is drawn) at the kind's pace, the newest kept past it and applied by
 // TickPrefs; on a client a host-only sender and a store. The AT-JOIN state of each pref rides
 // the Join and PlayerJoined payloads built by player_handshake.cpp; this file is the
 // LIVE-CHANGE wire only.
 //
-// The shared internals -- the skin side-table store and the skin field parser -- come through
+// The shared internals -- the skin record's store -- come through
 // player_handshake_detail.h, and the public API stays in
 // include/coop/session/player_handshake.h: one namespace, two translation units.
 
@@ -16,39 +17,49 @@
 #include "player_handshake_detail.h"  // co-located private header (src tree, not include/)
 
 #include "coop/comms/chat_feed.h"
+#include "coop/notice/hint_feed.h"
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
+#include "coop/net/intent_bucket.h"
 #include "coop/net/latest_wins.h"
 #include "coop/net/net_clock.h"
 #include "coop/net/refusal_tally.h"
 #include "coop/net/session.h"
+#include "coop/net/skin_record.h"
+#include "coop/permissions/grants_core.h"
+#include "coop/permissions/permission_host.h"
 #include "coop/player/nameplate.h"
 #include "coop/player/nick_color.h"
+#include "coop/player/nickname_arbiter.h"
 #include "coop/player/players_registry.h"
+#include "coop/player/remote_player.h"
 #include "coop/player/roster_ledger.h"
+#include "coop/text/utf8_codec.h"
+#include "coop/player/skin_label.h"
 #include "coop/player/skin_registry.h"
+#include "coop/session/player_prefs_wire.h"
 #include "l10n/l10n.h"
 #include "ue_wrap/core/hot_path_guard.h"
 #include "ue_wrap/core/log.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace coop::player_handshake {
 
-namespace {
+namespace pw = coop::player_prefs_wire;
 
-// [u8 slot][u8 len][name ASCII] -- the SkinChange wire form; the host re-emits the same form
+// The three builders are shared through player_handshake_detail.h: the boot selftest runs each one's bytes through its
+// receive check.
+
+// [u8 slot][skin record] -- the SkinChange wire form; the host re-emits the same form
 // after its forgery guard.
-std::vector<uint8_t> BuildSkinChangePayload(uint8_t slot, const std::string& name) {
-    std::vector<uint8_t> out;
-    const uint8_t len = static_cast<uint8_t>(name.size() > 48 ? 48 : name.size());
-    out.reserve(2 + len);
-    out.push_back(slot);
-    out.push_back(len);
-    out.insert(out.end(), name.begin(), name.begin() + len);
+std::vector<uint8_t> BuildSkinChangePayload(uint8_t slot, const net::SkinRecord& record) {
+    std::vector<uint8_t> out{slot};
+    net::AppendSkinRecord(out, record);
     return out;
 }
 
@@ -65,33 +76,38 @@ std::vector<uint8_t> BuildNickColorChangePayload(uint8_t slot, uint32_t packed) 
              coop::nick_color::B(packed) };
 }
 
-// The "<nick> changed skin to <skin>" line, History: something a PEER did, the same family as a
-// peer-action line. The skin is its registry token, shown as the name it is. Shown only while both the
-// host's chat.skin_changes (for the whole session) and this player's own ui.chat.skin_changes are on
-// (Ghezra/Multivoid issue 56); the skin itself changes either way.
-uint32_t g_devSkinShown = 0;    // [dev] the a1 drill's read: the lines said, and the ones a setting held back
-uint32_t g_devSkinHidden = 0;
+namespace {
 
+// The name a record says its player wears.
+std::string Worn(const net::SkinRecord& record) { return net::WornName(record, &coop::skins::BackupName); }
+
+// The "<nick> changed skin to <skin>" line: something a PEER did. Said when the worn name changed; a new backup behind
+// the same worn name changes bodies alone. The skin is named as a player reads it (coop/player/skin_label). Whether the line
+// shows, and where, is the player's row and the host's chat.skin_changes (coop/notice/hint_feed, Ghezra/Multivoid issue 56);
+// the skin itself changes either way.
 void PushSkinChangedLine(uint8_t describedSlot, const std::string& skin) {
-    const bool session = coop::config::ResolveFlag(::coop::config_registry::rows::chat_skin_changes);
-    // skin_line_filter_off, the a1 drill's red arm (skin): never set; both settings are ignored, as before they existed.
-    static const bool filterOff = coop::config::ResolveFlag(::coop::config_registry::rows::skin_line_filter_off);
-    if (!filterOff && (!session || !coop::config::ResolveFlag(::coop::config_registry::rows::ui_chat_skin_changes))) {
-        ++g_devSkinHidden;
-        UE_LOGI("handshake: slot %u's skin change to '%s' not shown (%s)", static_cast<unsigned>(describedSlot),
-                skin.c_str(), session ? "this player's setting" : "the host's setting");
-        return;
-    }
-    ++g_devSkinShown;
     const std::string nickUtf8 = coop::chat_feed::ToUtf8(NicknameForSlot(describedSlot));
     char line[256];
     if (l10n::Fmt(line, sizeof(line), l10n::T("%1$s changed skin to %2$s"), nickUtf8.c_str(),
-                  skin.c_str()) >= 0)
-        coop::chat_feed::Push(std::string(line), coop::chat_feed::Keep::History);
+                  coop::skin_label::Of(skin).c_str()) >= 0)
+        coop::hint_feed::Say(std::string(line), coop::hint_feed::Kind::Skin);
 }
 
-// Host: the changes of each kind applied for a slot's occupant (PrefApplies); [0] skin, [1] plate, [2] colour.
+// The family's three kinds, in the order of every per-kind column below: [0] skin, [1] plate, [2] colour. The fourth
+// refusal log is the roster row's (RefuseRosterRow).
+enum Fam { kSkin = 0, kPlate = 1, kColor = 2, kRow = 3 };
+constexpr net::ReliableKind kFamKind[3] = {net::ReliableKind::SkinChange, net::ReliableKind::NameplateChange,
+                                           net::ReliableKind::NickColorChange};
+
+// Host: the changes of each kind applied for a slot's occupant (PrefApplies), the sender's changes refused
+// (PrefRefusals) and the refusals answered with the host's value (PrefAnswers).
 coop::roster_ledger::PerSlotState<std::array<uint32_t, 3>> g_prefApplies;
+coop::roster_ledger::PerSlotState<std::array<uint32_t, 3>> g_prefRefused;
+coop::roster_ledger::PerSlotState<std::array<uint32_t, 3>> g_prefAnswered;
+// Host: the pace of the answers, per sender and kind (AnswerSender).
+coop::roster_ledger::PerSlotState<std::array<net::IntentBucket, 3>> g_answerBucket;
+// Host: the renames applied for a slot's occupant (PrefApplies of NickChange).
+coop::roster_ledger::PerSlotState<uint32_t> g_nickApplies;
 
 // Host: re-send a slot's change to every other ready client, the originator excluded.
 void ResendToOthers(net::Session& session, uint8_t slot, net::ReliableKind kind,
@@ -103,18 +119,23 @@ void ResendToOthers(net::Session& session, uint8_t slot, net::ReliableKind kind,
     }
 }
 
-// Host: one client's change applied -- stored, its line said where it has one, and re-sent to the others.
-void ApplySkinChange(net::Session& session, uint8_t slot, const std::string& name) {
-    StoreSkinForSlot(slot, name);
-    PushSkinChangedLine(slot, name);
-    ResendToOthers(session, slot, net::ReliableKind::SkinChange, BuildSkinChangePayload(slot, name));
+// A peer's changed record taken: stored, and its line said when the worn name moved with it.
+void TakeSkinRecord(uint8_t slot, const net::SkinRecord& record) {
+    const bool wornChanged = Worn(coop::roster_ledger::Get(slot).record) != Worn(record);
+    StoreSkinForSlot(slot, record);
+    if (wornChanged) PushSkinChangedLine(slot, Worn(record));
+}
+
+// Host: one client's change applied -- taken, and re-sent to the others as it came.
+void ApplySkinChange(net::Session& session, uint8_t slot, const net::SkinRecord& record) {
+    TakeSkinRecord(slot, record);
+    ResendToOthers(session, slot, net::ReliableKind::SkinChange, BuildSkinChangePayload(slot, record));
     ++g_prefApplies[slot][0];
 }
 
 void ApplyNameplateChange(net::Session& session, uint8_t slot, bool visible) {
-    coop::nameplate::StoreVisibleForSlot(slot, visible);
-    ResendToOthers(session, slot, net::ReliableKind::NameplateChange,
-                   BuildNameplateChangePayload(slot, visible));
+    coop::nameplate::StoreAskedForSlot(slot, visible);
+    ConformPlate(session, slot);
     ++g_prefApplies[slot][1];
 }
 
@@ -123,6 +144,21 @@ void ApplyNickColorChange(net::Session& session, uint8_t slot, uint32_t packed) 
     ResendToOthers(session, slot, net::ReliableKind::NickColorChange,
                    BuildNickColorChangePayload(slot, packed));
     ++g_prefApplies[slot][2];
+}
+
+// Host: a client's rename arbitrated as at its Join, stored on its ledger row (the roster row carries it to every peer,
+// the renamed one included), its puppet's plate and its line. An unchanged answer is no rename.
+void ApplyNickChange(uint8_t slot, const std::wstring& asked) {
+    const std::wstring was = coop::roster_ledger::Get(slot).nick;
+    const std::wstring nick = coop::nickname_arbiter::Assign(slot, asked);
+    if (nick.empty() || nick == was) return;
+    coop::roster_ledger::SetNick(slot, nick);
+    if (RemotePlayer* p = coop::players::Registry::Get().Puppet(slot)) p->SetNickname(nick);
+    if (!was.empty()) PushRenamedLine(was, nick);
+    MarkRosterChanged();
+    ++g_nickApplies[slot];
+    UE_LOGI("player_handshake: slot %u renamed '%s' -> '%s'", static_cast<unsigned>(slot), ue_wrap::log::Name(was).c_str(),
+            ue_wrap::log::Name(nick).c_str());
 }
 
 // The budgets, each above the most an honest player sent in the archived logs. A skin's application puts a persistent
@@ -134,47 +170,117 @@ constexpr net::IntentBudget kSkinBudget{4.0f, 0.1f};
 constexpr net::IntentBudget kPrefBudget{4.0f, 1.0f};
 
 // Host: per slot and kind, the newest changed value and its pace; one struct, so both clear with the occupant.
-struct PendingSkin  { std::string value; net::LatestWins pace; };
+struct PendingSkin  { net::SkinRecord value; net::LatestWins pace; };
 struct PendingPlate { bool value = false; net::LatestWins pace; };
 struct PendingColor { uint32_t value = 0; net::LatestWins pace; };
+struct PendingNick  { std::wstring value; net::LatestWins pace; };
 coop::roster_ledger::PerSlotState<PendingSkin>  g_pendingSkin;
+coop::roster_ledger::PerSlotState<PendingNick>  g_pendingNick;
 coop::roster_ledger::PerSlotState<PendingPlate> g_pendingPlate;
 coop::roster_ledger::PerSlotState<PendingColor> g_pendingColor;
 
-// The family's refusals, said at the first after a quiet spell and summed per window (coop/net/refusal_tally.h), so a
-// sender at the edge's rate cannot make the log the cost.
-net::RefusalTally g_refusals{"player_handshake prefs"};
+// The family's refusals, one log per kind and one for the roster row, each said at the first after a quiet spell and
+// summed per window (coop/net/refusal_tally.h), so a sender at the edge's rate cannot make the log the cost.
+net::RefusalTally g_refusals[4] = {net::RefusalTally{"player_handshake skin"}, net::RefusalTally{"player_handshake plate"},
+                                   net::RefusalTally{"player_handshake colour"}, net::RefusalTally{"player_handshake roster row"}};
 
-void Refuse(int sender, const char* why) {
-    g_refusals.Note(static_cast<uint8_t>(sender), why, net::RefusalTally::Clock::now());
+// What the checks run as: Exact, except the drill's red arm (dev.prefs_check_legacy), latched at the first read.
+pw::Mode CheckMode() {
+    static const bool legacy = coop::config::ResolveFlag(::coop::config_registry::rows::prefs_check_legacy);
+    return legacy ? pw::Mode::Legacy : pw::Mode::Exact;
+}
+
+void Refuse(Fam fam, int sender, const char* why) {
+    if (fam != kRow && sender >= 0 && sender < net::kMaxPeers) ++g_prefRefused[sender][fam];
+    g_refusals[fam].Note(static_cast<uint8_t>(sender), why, net::RefusalTally::Clock::now());
+}
+
+// A refused change is answered to its sender with the host's value (CONTRIBUTING rule 1: a refused request is answered
+// with the host's state): one packet of the same kind for the SENDER's own slot, so a client whose request was refused
+// learns what the host holds. The client drops a packet about its own slot as an echo today; making it read this
+// answer is the player-choice rows' later step, and until then the packet is the host's side of the contract.
+// Paced by the lane's own budget per sender and kind, so a flood of malformed packets cannot make the host answer
+// with a flood. Host only, and only to a client; a refusal on a client is a log line.
+void AnswerSender(net::Session& session, Fam fam, int sender) {
+    if (session.role() != net::Role::Host || sender < 1 || sender >= net::kMaxPeers) return;
+    if (!g_answerBucket[sender][fam].Take(kPrefBudget, net::NowMs())) return;
+    const uint8_t slot = static_cast<uint8_t>(sender);
+    std::vector<uint8_t> p;
+    if (fam == kSkin) {
+        // Always answered with what the host holds: "nothing said" is a sender whose Join named no skin yet, a record
+        // the frame check takes.
+        p = BuildSkinChangePayload(slot, coop::roster_ledger::Get(sender).record);
+    } else if (fam == kPlate) {
+        p = BuildNameplateChangePayload(slot, coop::nameplate::VisibleForSlot(sender));
+    } else {
+        p = BuildNickColorChangePayload(slot, coop::nick_color::PackedForSlot(sender));
+    }
+    if (session.SendReliableToSlot(sender, kFamKind[fam], p.data(), static_cast<int>(p.size())))
+        ++g_prefAnswered[sender][fam];
+}
+
+void RefuseAndAnswer(net::Session& session, Fam fam, int sender, const char* why) {
+    Refuse(fam, sender, why);
+    AnswerSender(session, fam, sender);
 }
 
 }  // namespace
 
+void RefuseRosterRow(const char* why) {
+    Refuse(kRow, 0, why);  // rows come from the host, slot 0
+}
+
+// Divergence: MTA's nametag is set by a server script alone (CStaticFunctionDefinitions.cpp:3527); here the
+// player asks and the host's permission decides what is drawn.
+void ConformPlate(net::Session& session, int slot) {
+    UE_ASSERT_GAME_THREAD("ConformPlate");
+    if (session.role() != net::Role::Host || slot < 1 || slot >= net::kMaxPeers) return;
+    bool visible = coop::nameplate::AskedVisibleForSlot(slot);
+    // [dev] The red arm of coop/dev/mute_drill: the plate is drawn as asked, whatever the permission says.
+    static const bool red = coop::config::ResolveEnum(coop::config_registry::rows::mute_drill_red) == "plate";
+    if (!visible && !red) {
+        namespace grants = coop::permissions::grants;
+        const grants::Entry& right = grants::kProjected[static_cast<size_t>(grants::Projected::PlateHide)];
+        const std::string id = session.ProvedGuidForSlot(slot);
+        visible = id.empty() || !coop::permissions::host::Allows(id, right.node, right.defaultGranted, false);
+    }
+    if (visible == coop::nameplate::VisibleForSlot(slot)) return;
+    coop::nameplate::StoreVisibleForSlot(slot, visible);
+    ResendToOthers(session, static_cast<uint8_t>(slot), net::ReliableKind::NameplateChange,
+                   BuildNameplateChangePayload(static_cast<uint8_t>(slot), visible));
+}
+
 void TickPrefs(net::Session& session) {
-    g_refusals.Flush(net::RefusalTally::Clock::now());
+    for (net::RefusalTally& log : g_refusals) log.Flush(net::RefusalTally::Clock::now());
     if (session.role() != net::Role::Host) return;
     uint64_t now = 0;  // read once, and only when a value is owed
     for (int slot = 1; slot < net::kMaxPeers; ++slot) {
         PendingSkin& skin = g_pendingSkin[slot];
         PendingPlate& plate = g_pendingPlate[slot];
         PendingColor& color = g_pendingColor[slot];
-        if (!skin.pace.Owed() && !plate.pace.Owed() && !color.pace.Owed()) continue;
+        PendingNick& nick = g_pendingNick[slot];
+        if (!skin.pace.Owed() && !plate.pace.Owed() && !color.pace.Owed() && !nick.pace.Owed()) continue;
         if (now == 0) now = net::NowMs();
         const uint8_t s = static_cast<uint8_t>(slot);
         if (skin.pace.Due(kSkinBudget, now)) ApplySkinChange(session, s, skin.value);
         if (plate.pace.Due(kPrefBudget, now)) ApplyNameplateChange(session, s, plate.value);
         if (color.pace.Due(kPrefBudget, now)) ApplyNickColorChange(session, s, color.value);
+        if (nick.pace.Due(kSkinBudget, now)) ApplyNickChange(s, nick.value);
     }
 }
 
-void ClearPrefRefusals() { g_refusals.Clear(); }
+void ResetPrefs() {
+    for (net::RefusalTally& log : g_refusals) log.Clear();
+}
+
+pw::Mode PrefsCheckMode() { return CheckMode(); }
 
 void WithdrawOwedPrefs(int slot) {
     if (slot < 1 || slot >= net::kMaxPeers) return;
     g_pendingSkin[slot].pace.Withdraw();
     g_pendingPlate[slot].pace.Withdraw();
     g_pendingColor[slot].pace.Withdraw();
+    g_pendingNick[slot].pace.Withdraw();
 }
 
 uint32_t PrefApplies(int slot, net::ReliableKind kind) {
@@ -183,18 +289,39 @@ uint32_t PrefApplies(int slot, net::ReliableKind kind) {
     case net::ReliableKind::SkinChange:      return g_prefApplies[slot][0];
     case net::ReliableKind::NameplateChange: return g_prefApplies[slot][1];
     case net::ReliableKind::NickColorChange: return g_prefApplies[slot][2];
+    case net::ReliableKind::NickChange:      return g_nickApplies[slot];
     default:                                 return 0;
     }
 }
 
-SkinLineCounts DevSkinLines() { return {g_devSkinShown, g_devSkinHidden}; }
+namespace {
+int FamOf(net::ReliableKind kind) {
+    switch (kind) {
+    case net::ReliableKind::SkinChange:      return kSkin;
+    case net::ReliableKind::NameplateChange: return kPlate;
+    case net::ReliableKind::NickColorChange: return kColor;
+    default:                                 return -1;
+    }
+}
+}  // namespace
 
-void AnnounceLocalSkin(net::Session& session, const std::string& name) {
+uint32_t PrefRefusals(int slot, net::ReliableKind kind) {
+    const int fam = FamOf(kind);
+    return fam < 0 || slot < 0 || slot >= net::kMaxPeers ? 0 : g_prefRefused[slot][fam];
+}
+
+uint32_t PrefAnswers(int slot, net::ReliableKind kind) {
+    const int fam = FamOf(kind);
+    return fam < 0 || slot < 0 || slot >= net::kMaxPeers ? 0 : g_prefAnswered[slot][fam];
+}
+
+
+void AnnounceLocalSkin(net::Session& session, const net::SkinRecord& record) {
     UE_ASSERT_GAME_THREAD("AnnounceLocalSkin");
-    if (!coop::skins::IsValidSkinName(name)) return;
+    if (record == net::SkinRecord{}) return;
     const uint8_t selfSlot = coop::players::Registry::Get().LocalPeerId();
     if (selfSlot >= net::kMaxPeers) return;  // not in a session yet -- the Join will carry it
-    const std::vector<uint8_t> p = BuildSkinChangePayload(selfSlot, name);
+    const std::vector<uint8_t> p = BuildSkinChangePayload(selfSlot, record);
     if (session.role() == net::Role::Host) {
         for (int x = 1; x < net::kMaxPeers; ++x) {
             if (!session.IsSlotReady(x)) continue;
@@ -205,40 +332,42 @@ void AnnounceLocalSkin(net::Session& session, const std::string& name) {
         session.SendReliableToSlot(0, net::ReliableKind::SkinChange,
                                    p.data(), static_cast<int>(p.size()));
     }
-    UE_LOGI("player_handshake: announced local skin '%s' (slot %u)", name.c_str(),
-            static_cast<unsigned>(selfSlot));
+    UE_LOGI("player_handshake: announced local skin '%s' (backup %u, slot %u)", Worn(record).c_str(),
+            static_cast<unsigned>(record.backup), static_cast<unsigned>(selfSlot));
 }
 
 bool HandleSkinChange(net::Session& session,
                       const net::Session::ReliableMessage& msg) {
     UE_ASSERT_GAME_THREAD("ledger row skin (HandleSkinChange)");
-    if (msg.payloadLen < 2) {
-        Refuse(msg.senderPeerSlot, "a SkinChange too short");
+    if (const char* why = pw::CheckSkin(msg.payload, msg.payloadLen, CheckMode())) {
+        RefuseAndAnswer(session, kSkin, msg.senderPeerSlot, why);
         return true;
     }
     const uint8_t describedSlot = msg.payload[0];
-    std::string name;
-    if (ParseSkinField(msg.payload + 1, static_cast<size_t>(msg.payloadLen) - 1, &name) == 0 ||
-        name.empty()) {
-        Refuse(msg.senderPeerSlot, "a SkinChange whose name is malformed or not a skin name");
+    net::SkinRecord record;
+    size_t used = 0;
+    const pw::SkinVerdict verdict =
+        pw::JudgeSkinRecord(msg.payload + 1, static_cast<size_t>(msg.payloadLen) - 1, &record, &used);
+    if (verdict != pw::SkinVerdict::Good || record == net::SkinRecord{}) {
+        RefuseAndAnswer(session, kSkin, msg.senderPeerSlot,
+                        verdict == pw::SkinVerdict::FalseLayout ? "record malformed" : "record names no skin");
         return true;
     }
-    if (describedSlot >= net::kMaxPeers) return true;
 
     if (session.role() == net::Role::Host) {
         // Forgery guard: a client may only change ITS OWN skin.
         if (msg.senderPeerSlot != describedSlot || describedSlot == 0) {
-            Refuse(msg.senderPeerSlot, "a SkinChange for a slot not its own");
+            RefuseAndAnswer(session, kSkin, msg.senderPeerSlot, "a slot not its own");
             return true;
         }
         // The newest value kept, applied at the budget's pace (coop/net/latest_wins.h); an unchanged one costs a compare.
         PendingSkin& pend = g_pendingSkin[describedSlot];
-        if (name == coop::roster_ledger::Get(describedSlot).skin) {
+        if (record == coop::roster_ledger::Get(describedSlot).record) {
             pend.pace.Withdraw();
             return true;
         }
-        pend.value = name;
-        if (pend.pace.Offer(kSkinBudget, net::NowMs())) ApplySkinChange(session, describedSlot, name);
+        pend.value = record;
+        if (pend.pace.Offer(kSkinBudget, net::NowMs())) ApplySkinChange(session, describedSlot, record);
         return true;
     }
 
@@ -249,8 +378,7 @@ bool HandleSkinChange(net::Session& session,
         return true;
     }
     if (describedSlot == coop::players::Registry::Get().LocalPeerId()) return true;  // our own echo
-    StoreSkinForSlot(describedSlot, name);
-    PushSkinChangedLine(describedSlot, name);
+    TakeSkinRecord(describedSlot, record);
     return true;
 }
 
@@ -276,22 +404,21 @@ void AnnounceLocalNameplate(net::Session& session, bool visible) {
 bool HandleNameplateChange(net::Session& session,
                            const net::Session::ReliableMessage& msg) {
     UE_ASSERT_GAME_THREAD("HandleNameplateChange");
-    if (msg.payloadLen < 2) {
-        Refuse(msg.senderPeerSlot, "a NameplateChange too short");
+    if (const char* why = pw::CheckNameplate(msg.payload, msg.payloadLen, CheckMode())) {
+        RefuseAndAnswer(session, kPlate, msg.senderPeerSlot, why);
         return true;
     }
     const uint8_t describedSlot = msg.payload[0];
     const bool visible = msg.payload[1] != 0;
-    if (describedSlot >= net::kMaxPeers) return true;
 
     if (session.role() == net::Role::Host) {
         // Forgery guard: a client may only toggle ITS OWN plate.
         if (msg.senderPeerSlot != describedSlot || describedSlot == 0) {
-            Refuse(msg.senderPeerSlot, "a NameplateChange for a slot not its own");
+            RefuseAndAnswer(session, kPlate, msg.senderPeerSlot, "a slot not its own");
             return true;
         }
         PendingPlate& pend = g_pendingPlate[describedSlot];
-        if (visible == coop::nameplate::VisibleForSlot(describedSlot)) {
+        if (visible == coop::nameplate::AskedVisibleForSlot(describedSlot)) {
             pend.pace.Withdraw();
             return true;
         }
@@ -334,20 +461,19 @@ void AnnounceLocalNickColor(net::Session& session, uint32_t packed) {
 bool HandleNickColorChange(net::Session& session,
                            const net::Session::ReliableMessage& msg) {
     UE_ASSERT_GAME_THREAD("HandleNickColorChange");
-    if (msg.payloadLen < 5) {
-        Refuse(msg.senderPeerSlot, "a NickColorChange too short");
+    if (const char* why = pw::CheckNickColor(msg.payload, msg.payloadLen, CheckMode())) {
+        RefuseAndAnswer(session, kColor, msg.senderPeerSlot, why);
         return true;
     }
     const uint8_t describedSlot = msg.payload[0];
     const uint32_t packed = msg.payload[1] != 0
         ? coop::nick_color::Pack(msg.payload[2], msg.payload[3], msg.payload[4])
         : 0u;
-    if (describedSlot >= net::kMaxPeers) return true;
 
     if (session.role() == net::Role::Host) {
         // Forgery guard: a client may only color ITS OWN nick.
         if (msg.senderPeerSlot != describedSlot || describedSlot == 0) {
-            Refuse(msg.senderPeerSlot, "a NickColorChange for a slot not its own");
+            RefuseAndAnswer(session, kColor, msg.senderPeerSlot, "a slot not its own");
             return true;
         }
         PendingColor& pend = g_pendingColor[describedSlot];
@@ -368,6 +494,78 @@ bool HandleNickColorChange(net::Session& session,
     }
     if (describedSlot == coop::players::Registry::Get().LocalPeerId()) return true;  // our own echo
     coop::nick_color::StoreForSlot(describedSlot, packed);
+    return true;
+}
+
+namespace {
+
+std::atomic<net::Session*> g_nickSession{nullptr};
+
+// The net.nick row changed: the Settings name field, the browser's, or the host's handback (AdoptCanonicalNickname, which
+// writes the name it already asks for, so it ends at the first compare). Outside a session the next Join carries it.
+void OnNickRowChanged() {
+    const std::string text = coop::config::ResolveString(::coop::config_registry::rows::net_nick);
+    const std::wstring asked = SanitizeNickname(coop::text::FromUtf8Lossy(text.data(), text.size()));
+    if (asked.empty() || asked == RequestedNickname()) return;
+    net::Session* const s = g_nickSession.load(std::memory_order_acquire);
+    const uint8_t self = coop::players::Registry::Get().LocalPeerId();
+    if (!s || !s->running() || !s->connected() || self >= net::kMaxPeers) return;
+    // nick_live_off, the rename drill's red: the name waits for the next join, as before this lane.
+    static const bool off = coop::config::ResolveFlag(::coop::config_registry::rows::nick_live_off);
+    if (off) return;
+    const std::wstring was = LocalNickname();
+    SetLocalNickname(asked);
+    if (s->role() == net::Role::Host) {
+        const std::wstring nick = coop::nickname_arbiter::Assign(0, RequestedNickname());
+        AdoptCanonicalNickname(nick);
+        coop::roster_ledger::SetNick(0, LocalNickname());
+        if (LocalNickname() != was) PushRenamedLine(was, LocalNickname());
+        MarkRosterChanged();
+        return;
+    }
+    const std::string u8 = coop::text::ToUtf8(RequestedNickname());
+    if (u8.size() > 255) return;
+    std::vector<uint8_t> p{self, static_cast<uint8_t>(u8.size())};
+    p.insert(p.end(), u8.begin(), u8.end());
+    s->SendReliableToSlot(0, net::ReliableKind::NickChange, p.data(), static_cast<int>(p.size()));
+    UE_LOGI("player_handshake: asked the host to rename slot %u to '%ls'", static_cast<unsigned>(self), asked.c_str());
+}
+
+}  // namespace
+
+void InstallNickRow(net::Session* session) {
+    g_nickSession.store(session, std::memory_order_release);
+    coop::config::Subscribe(::coop::config_registry::rows::net_nick, &OnNickRowChanged);
+}
+
+void PushRenamedLine(const std::wstring& was, const std::wstring& now) {
+    char line[256];
+    if (l10n::Fmt(line, sizeof(line), l10n::T("%1$s is now known as %2$s"), coop::chat_feed::ToUtf8(was).c_str(),
+                  coop::chat_feed::ToUtf8(now).c_str()) >= 0)
+        coop::chat_feed::Push(std::string(line), coop::chat_feed::Keep::History);
+}
+
+bool HandleNickChange(net::Session& session, const net::Session::ReliableMessage& msg) {
+    UE_ASSERT_GAME_THREAD("ledger row nick (HandleNickChange)");
+    if (session.role() != net::Role::Host) return true;  // the host answers on the roster row; a client takes none
+    if (msg.payloadLen < 2 || static_cast<size_t>(msg.payloadLen) != 2u + msg.payload[1]) {
+        Refuse(kRow, msg.senderPeerSlot, "a NickChange of the wrong length");
+        return true;
+    }
+    const uint8_t describedSlot = msg.payload[0];
+    if (describedSlot >= net::kMaxPeers || msg.senderPeerSlot != describedSlot || describedSlot == 0) {
+        Refuse(kRow, msg.senderPeerSlot, "a NickChange for a slot not its own");
+        return true;
+    }
+    // The trust boundary, as at the Join: the name lands in plates and the chat feed.
+    const std::wstring asked = SanitizeNickname(FromUtf8(msg.payload + 2, msg.payload[1]));
+    PendingNick& pend = g_pendingNick[describedSlot];
+    if (asked.empty() || asked == coop::roster_ledger::Get(describedSlot).nick) {
+        pend.pace.Withdraw();
+        return true;
+    }
+    pend.value = asked;
+    if (pend.pace.Offer(kSkinBudget, net::NowMs())) ApplyNickChange(describedSlot, asked);
     return true;
 }
 

@@ -21,6 +21,7 @@
 #include "coop/net/protocol.h"
 #include "coop/player/hand_item.h"  // CollectHandAxisActors / IsHandAxisActor: what the sweep spares
 #include "coop/player/players_registry.h"  // Registry::Local: the player whose grab the sweep releases
+#include "coop/props/named_child.h"  // the base computer's parts, which join the universe
 #include "coop/props/pile_spawn_bind.h"
 #include "coop/props/prop_element_tracker.h"
 #include "coop/props/prop_lifecycle.h"
@@ -28,7 +29,6 @@
 #include "coop/props/save_identity_bind.h"
 #include "coop/props/snapshot_census.h"
 #include "coop/props/trash_native_hold.h"  // IsHeld: a body the join's load froze and no row bound
-#include "coop/props/trash_pile_sync.h"
 #include "coop/shots/shot_show.h"  // IsCopy: what the sweep spares
 #include "coop/element/mirror_defer.h"
 #include "ue_wrap/engine/engine.h"
@@ -151,6 +151,14 @@ void BeginClaimTracking() {
             "unclaimed in-universe locals will be destroyed at SnapshotComplete");
 }
 
+void TakeComputerParts() {
+    UE_ASSERT_GAME_THREAD("join_membership_sweep::TakeComputerParts");
+    coop::named_child::NameLocal([](void* part) {
+        coop::prop_element_tracker::MarkPropElement(part, ue_wrap::prop::GetInteractableKeyString(part), R::ClassNameOf(part),
+                                                    coop::prop_element_tracker::EnrollSource::kPassiveCensus);
+    });
+}
+
 // The one sweep, driven by TickClientReconcile once the load tail has quiesced.
 static void RunDivergenceSweep_(void* localPlayer) {
     if (!g_claimTrackingActive) {
@@ -159,6 +167,7 @@ static void RunDivergenceSweep_(void* localPlayer) {
         UE_LOGW("join_membership_sweep: claim sweep requested but tracking is not armed -- skipping");
         return;
     }
+    TakeComputerParts();
     coop::dev::pile_orphan_drill::NoteSweepBegin();  // [dev] the orphan drill's precondition (a latched bool read when off)
     // The universe is what the host snapshot can express a binding for: keyed interactables and the
     // keyless trash lineage (a chip pile or a garbage clump at rest, eid-expressed). Any other
@@ -271,13 +280,6 @@ static void RunDivergenceSweep_(void* localPlayer) {
                 continue;
             }
         }
-        // A swept trashBitsPile is unwatched from the counter channel before it dies: the sweep
-        // runs after join_progress::Complete in the same drain, and the next tick's death-watch
-        // would otherwise see a near-camera vanish and broadcast a keyed PropDestroy for a pile the
-        // host still has.
-        if (ue_wrap::prop::IsTrashBitsPile(a)) {
-            coop::trash_pile_sync::NotifyWireDestroy(key);
-        }
         doomed.push_back(a);
         doomedClass.push_back(acls);
         ++doomedByClass[acls];
@@ -335,9 +337,6 @@ static void RunDivergenceSweep_(void* localPlayer) {
                     ++claimedByClass[acls];
                     continue;
                 }
-            }
-            if (ue_wrap::prop::IsTrashBitsPile(ke.actor)) {
-                coop::trash_pile_sync::NotifyWireDestroy(liveKey);      // unwatch before the death, as above
             }
             doomed.push_back(ke.actor);
             doomedClass.push_back(acls);

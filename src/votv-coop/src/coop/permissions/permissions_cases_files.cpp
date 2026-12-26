@@ -370,8 +370,8 @@ void DiskCases(CheckSink& sink, const std::filesystem::path& scratch) {
                "disk: a write creates the folder and the file");
     std::vector<HolderText> texts;
     LoadReport read;
-    sink.Check(ReadStoreTexts(scratch, &texts, &read) && read.problems.empty() && texts.size() == 1 &&
-                   texts[0].stem == "staff" && texts[0].group && texts[0].text == text,
+    sink.Check(ReadStoreTexts(scratch, &texts, &read) && read.problems.empty() &&
+                   texts.size() == 1 && texts[0].stem == "staff" && texts[0].group && texts[0].text == text,
                "disk: ReadStoreTexts returns the file written");
     Model m;
     const LoadReport loaded = LoadStore(scratch, m);
@@ -381,8 +381,9 @@ void DiskCases(CheckSink& sink, const std::filesystem::path& scratch) {
     const std::string second = R"({"permissions":["staff.use","staff.more"]})";
     std::vector<HolderText> again;
     LoadReport readAgain;
-    sink.Check(WriteHolderFile(scratch, true, "staff", &second).ok() && ReadStoreTexts(scratch, &again, &readAgain) &&
-                   again.size() == 1 && again[0].text == second,
+    sink.Check(WriteHolderFile(scratch, true, "staff", &second).ok() &&
+                   ReadStoreTexts(scratch, &again, &readAgain) && again.size() == 1 &&
+                   again[0].text == second,
                "disk: a second write replaces the file whole");
 
     sink.Check(WriteHolderFile(scratch, true, "staff", nullptr).ok() && !fs::exists(file, ec) && !ec &&
@@ -392,7 +393,8 @@ void DiskCases(CheckSink& sink, const std::filesystem::path& scratch) {
 
     std::vector<HolderText> none;
     LoadReport missing;
-    sink.Check(ReadStoreTexts(scratch / "nowhere", &none, &missing) && none.empty() && missing.problems.empty(),
+    sink.Check(ReadStoreTexts(scratch / "nowhere", &none, &missing) && none.empty() &&
+                   missing.problems.empty(),
                "disk: a missing folder is read as an empty store");
 
     sink.Check(WriteByHand(scratch / "groups" / "Bad Name.json", "{}") && WriteByHand(scratch / "users" / "abc.json", "{}"),

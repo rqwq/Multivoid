@@ -9,11 +9,13 @@
 
 #include "coop/player/death_revive.h"
 #include "coop/player/players_registry.h"
+#include "coop/world/weather_badsun.h"
 #include "ue_wrap/actors/sleep.h"
 #include "ue_wrap/actors/vitals.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
+#include "ue_wrap/engine/world_identity.h"
 #include "ue_wrap/core/sdk_profile_names.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/world/game_mode.h"
@@ -549,11 +551,10 @@ DeathSnapshot ReadDeathState() {
             break;
         }
     }
-    // The gameplay world's leaf name contains "ntitled" (untitled_1.Untitled_1); the menu and
-    // loading worlds do not.
-    if (void* w = R::FindObjectByClass(P::name::WorldClass)) {
+    // A gameplay world is one whose own game mode says so (world_identity); the menu and a world still loading are not.
+    if (R::FindObjectByClass(P::name::WorldClass)) {
         s.haveWorld = true;
-        s.inGameplay = R::ToString(R::NameOf(w)).find(L"ntitled") != std::wstring::npos;
+        s.inGameplay = ue_wrap::world_identity::CurrentWorldKind() == ue_wrap::world_identity::WorldKind::Gameplay;
     }
     return s;
 }
@@ -570,9 +571,15 @@ LandingJudgement JudgeRevivedLanding(const DeathSnapshot& s, float toleranceCm) 
     j.distCm = std::sqrt(dx * dx + dy * dy + dz * dz);
     // Cold path (once per verdict): the lookup is the one the revive itself ran.
     const bool bedExists = ue_wrap::sleep::NearestBed({P::name::kKPPSpawnX, P::name::kKPPSpawnY, P::name::kKPPSpawnZ}) != nullptr;
-    const coop::shelter_spot::Kind want = (bedExists && !coop::shelter_spot::BedLookupDisabled())
-                                               ? coop::shelter_spot::Kind::Bed
-                                               : coop::shelter_spot::Kind::KppFallback;
+    // A death wakes beside the bed; an ending at the gate, or beside the bed under a Bad Sun (or the KPP when there is
+    // no bed).
+    bool badSun = false;
+    coop::weather_badsun::ReadLocalBadSun(badSun);
+    const bool atGate = coop::death_revive::LastReviveWasEnding() && !badSun;
+    const coop::shelter_spot::Kind want = atGate ? coop::shelter_spot::Kind::Gate
+                                          : (bedExists && !coop::shelter_spot::BedLookupDisabled())
+                                              ? coop::shelter_spot::Kind::Bed
+                                              : coop::shelter_spot::Kind::KppFallback;
     j.pass = j.distCm <= toleranceCm && t.kind == want;
     std::snprintf(j.detail, sizeof(j.detail),
                   "target=%s (want %s; bed in world=%d) at (%.0f,%.0f,%.0f), the pawn %.0f cm from it (tol %.0f) -- "

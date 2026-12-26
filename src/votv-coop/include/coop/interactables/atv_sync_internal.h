@@ -30,6 +30,9 @@ struct AtvEntry {
     int32_t idx   = -1;
     uint64_t lastSentMs   = 0;
     uint64_t lastPktMs    = 0;     // arrival of the last correcting packet -- the corrector's dt
+    ue_wrap::FVector restPos{};    // where the author stood when it last moved: whether it crawls at a speed that reads as rest
+    bool    axleSet       = false; // the copy's rear axle was put at its brake's angle since the author last moved at a speed
+    bool    stepping      = false; // the copy stalled near its author and is stepped until the nudge can hold it again
     // ---- the host's table: what the host decided, on every peer (the host writes it by its judgement,
     // a client by the host's stamp and answers). Three concepts, never aliased: the seat, the syncer, the
     // local body's own sit and carry below. ----
@@ -41,8 +44,8 @@ struct AtvEntry {
                                    // the host applies and re-sends, whose copy owns the tick
     uint32_t seatRider    = 0;     // the riding kerfur's element id (0 = none)
     void*    seatRiderActor = nullptr;  // host only: the riding kerfur's actor, compared and never dereferenced
-    uint8_t  seatPassenger = 0xFF; // the peer slot in the passenger spot behind the driver (0xFF = free). A passenger
-                                   // neither syncs the ATV nor holds the driver's seat; a riding kerfur gives it way.
+    uint8_t  seatPassenger[3] = {0xFF, 0xFF, 0xFF};  // the peer slot in passenger seat 1..3 (0xFF = free); a rider stays
+                                   // when the driver leaves, so no driver-seat write touches these
     std::wstring key;              // the game Key this entry is filed under (set where the entry is created)
     // Host only: the judgement's clocks. A block, a grant or a pass moves them (atv_authority.cpp).
     uint8_t  prevSyncerSlot = 0xFF; // the client a hand-back just replaced, for the late-block count
@@ -162,7 +165,9 @@ inline constexpr uint64_t kRetryMs = 1000;
 // atv_body.cpp's surface for atv_sync.cpp's Tick: this machine's own body against the host's table. The host judges
 // its own player (leave, then sit, then carry, then its yields, each step over every entry); a client reads its body
 // for one entry, asks the host for what it did once `gateOpen` (its own world is ready) and yields to what the host
-// decided. ResetRequestSeq restarts the client's request counter for a new session. Game thread.
+// decided. NextRequestSeq is the client's one request counter (1..255, wrapping to 1), shared by its driver and passenger
+// requests; ResetRequestSeq restarts it for a new session. Game thread.
+uint8_t NextRequestSeq();
 void JudgeHostBody(void* localPlayer);
 void TickClientBody(coop::net::Session& s, AtvEntry& e, const std::wstring& key, void* localPlayer,
                     uint8_t localSlot, bool gateOpen);
@@ -224,11 +229,10 @@ void TakeControls(AtvEntry& e, uint8_t stateBits);
 // atv_engine.cpp: the engine's sound on a copy another peer drives (the seat table's announced changes and the game's own
 // dismount settle it; the driver's throttle and the brake steer its drive sound). TakeThrottle takes the throttle of a block
 // (driveBits). SteerDriveSound re-decides the drive sound after the brake bit changed. InstallEngineSound subscribes and
-// watches, once; SettleEngineWatch says once if the watch settled dead. Game thread.
+// watches, once, and says if the watch is dead. Game thread.
 void TakeThrottle(AtvEntry& e, uint8_t driveBits);
 void SteerDriveSound(AtvEntry& e);
 void InstallEngineSound();
-void SettleEngineWatch();
 // atv_body.cpp: the local player sits in `actor` per the engine's own fields (never the entry's last read).
 bool IsLocalOccupant(void* actor, void* localPlayer);
 uint8_t BlockControlBits(AtvEntry& e, bool host);

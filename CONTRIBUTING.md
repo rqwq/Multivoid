@@ -55,6 +55,10 @@ a listen server's host beside a dedicated server. When the two disagree, the one
 multiplayer added to a single-player game wins, and the comment cites both. Its licence covers
 Source-engine games only, so its shapes are used and none of its code.
 
+What Unreal Engine itself does is read in its own source at the game's version, 4.27.2
+(`reference/UnrealEngine-4.27.2/`), before it is guessed or measured. That source is under Epic's
+EULA: it is read only, and no line of it enters this repository, a comment included.
+
 The rules on this page are not a one-off cleanup. The repository was once hard for a person to
 read -- half its lines were prose, much of it stale, and its own history was the only way to tell
 a working note from a document -- and it was rewritten to fix that. Everything below holds for
@@ -68,14 +72,14 @@ script that checks it, because a rule nothing enforces is a rule that decays.
 |---|---|
 | `src/votv-coop/src/ue_wrap/` | engine wrapper: reflection, signatures, hooks, the game-thread pump |
 | `src/votv-coop/src/coop/` | gameplay and network: elements, sync lanes, sessions, players |
-| `src/votv-coop/src/ui/` | the in-game UI: native UMG screens and the ImGui overlay |
+| `src/votv-coop/src/ui/` | the in-game UI: native UMG screens and widgets, and the window's keys |
 | `src/votv-coop/src/harness/` | boot glue and the scripted test scenarios |
 | `src/votv-coop/src/loader/` | the UE4SS `start_mod()` entry |
 | `src/votv-coop/include/` | the headers, same split |
 | `server/` | the master server and the signaling relay, in Rust |
 | `.github/ci/` | the scripts the workflows run: the public-surface gates, the release predicates |
 | `docs/` | the documentation; [docs/README.md](docs/README.md) is the index |
-| `reference/` | the reading room: upstream trees we read and never build (MTA:SA, RE-UE4SS, the Source SDK, LuckPerms, ENet). Cloned locally, not carried by this repository -- [reference/README.md](reference/README.md) lists each one, its licence and the commit our citations were read at |
+| `reference/` | the reading room: upstream trees we read and never build (MTA:SA, RE-UE4SS, the Source SDK, the Unreal Engine source, LuckPerms, ENet). Cloned locally, not carried by this repository -- [reference/README.md](reference/README.md) lists each one, its licence and the commit our citations were read at |
 
 Each source folder maps to one domain concept and is named after it. There are no catch-all
 folders (`utils`, `misc`, `helpers`), on purpose.
@@ -98,7 +102,7 @@ A change is not done when it compiles. Before a pull request:
    path, no allocation in the pose tick, engine functions only on the game thread.
 
 Every push and pull request runs the source gates (`.github/workflows/repo-gates.yml`): the
-config-registry gate, the peer-slot generation gate, the atlas gate, the master-contact and
+config-registry gate, the peer-slot generation gate, the master-contact and
 reliable-kind gates, the MinHook free-call and GC-pin rules, the workflow-expression gate (a
 workflow script reads its values through `env:`), the public-leak gate, and the
 commit-message and public-prose checks described below. The Windows build is run by hand
@@ -139,6 +143,12 @@ git config core.hooksPath .github/ci/hooks
 
 The hook refuses a message that breaks the shape and says why. CI runs the same check over
 every commit of a push.
+
+The same setting installs a `pre-push` hook. It uses local check tools that the repository does
+not carry: in a clone without them it says so and lets the push through, and CI is the gate. Where
+they are present, the checks that judge the commits run on every push to `main`, and the rest must
+have passed on the pushed tree; the hook runs a missing check on the pushing worktree and refuses
+when it cannot.
 
 ## What we add
 
@@ -251,6 +261,16 @@ the script gate watches needs a row in the bytecode fingerprint table
 
 ## Pull requests
 
+**Before you open one,** read the list in "What a review most often changes" above and check your
+change against each item. That list is what most of our review time goes to. Then:
+
+- **One concept per request.** Two unrelated fixes are two requests; a change that needs another
+  one first says so and names it.
+- **Say how to test it.** The body names the repro or the drill arm that shows the change, and its
+  red.
+- **Say what it touches.** One line: does it change the wire (a message kind, a payload, the build
+  number), who decides (host or client), or only the UI, docs or tools.
+
 Fork, branch, open a pull request against `main`. Members of the **Contributors** team push
 their branch to this repository instead of a fork. A review checks the three rules, the
 principles, the build, the smoke, and the commit and doc shape above. What it changes is added as
@@ -263,6 +283,6 @@ the same terms (GitHub's inbound = outbound convention). Commits adopted before 
 file existed (2026-08-29) are covered by the same convention; if you authored one and object,
 say so in an issue and it will be honoured.
 
-Bug reports and questions: [GitHub issues](https://github.com/VOTV-MP/Multivoid/issues) or the
+Bug reports: [GitHub issues](https://github.com/VOTV-MP/Multivoid/issues). Chat and questions:
 [Discord](https://discord.gg/bA6tGBvGMN). Every report and review that changed the mod is
 credited in [docs/credits.md](docs/credits.md).

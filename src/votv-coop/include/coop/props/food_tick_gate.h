@@ -10,9 +10,9 @@
 // A Declared row covers a class and the subclasses that inherit its ReceiveTick, not one that overrides it: each food
 // subclass that declares its own tick has a row, and of the snacks the beer alone does (the wine inherits it).
 //
-// Refused: on an active client session, every food and beer except the one in the LOCAL player's hand (its holder's,
-// which keeps its tick); on any session, the copy shown in another slot's hand (hand_item's mirror), whose own tick
-// could burn it. A single-player game and the host's world foods run. Game thread.
+// Refused: on an active client session, every food and beer except the one in the LOCAL player's hand (its holder's, which keeps
+// its tick), and the blue brain cheese in that hand too, whose tick births a gore slither and destroys the cheese; on any session,
+// the copy shown in another slot's hand (hand_item's mirror), whose own tick could burn it. Solo and the host's foods run. Game thread.
 
 #pragma once
 
@@ -22,8 +22,8 @@ namespace coop::food_tick_gate {
 
 // Register the watches, once for the process, ahead of a joining client's world load: its foods tick from that world's
 // first frame. A watch that did not register is said in one ERROR line. The refusal reads the session
-// spawn_authority holds, so spawn_authority::Install runs first, at the same call site. Each watch is live once the
-// game thread resolves its names (script_gate::ResolvePendingNames, driven by the lanes' ticks). Any thread.
+// spawn_authority holds, so spawn_authority::Install runs first, at the same call site. Each watch is live at its
+// registration (script_gate::WatchName). Any thread.
 void Install();
 
 // Session end: say what the gate did this session and start the counts again from zero (the watches stay registered).

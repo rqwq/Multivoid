@@ -2,6 +2,8 @@
 
 #include "coop/props/verb_birth.h"
 
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/element/registry.h"
 #include "coop/net/session.h"
 #include "coop/props/prop_act_request.h"
@@ -35,7 +37,11 @@ UE_FACT_FN(kRowFuel, "verb_birth", nullptr, L"gascanFuel", AnyClass);
 UE_FACT_FN(kRowGrab, "verb_birth", nullptr, L"playerGrabbed", AnyClass);
 // A plank's cut by a held saw: its two halves.
 UE_FACT_FN(kRowPlankCut, "verb_birth", L"customPlank_C", L"Cut", Declared);
+// The forest's drop (pinecones, sticks, crystals, wood) by this machine's own camera: no prop's verb, but each player's
+// own ambient roll, which the host makes so every player sees what fell.
+UE_FACT_FN(kRowPinecones, "verb_birth", L"pineconeSpawner_C", L"ReceiveTick", Declared);
 constexpr int kTag = 0x56424930;   // 'VBI0'
+constexpr int kTagAmbient = 0x56424931;
 const ue_wrap::facts::Function* const kRows[] = {&kRowBroken, &kRowMinedCoal, &kRowMinedRad, &kRowMinedQuartz, &kRowShapedDough, &kRowAction, &kRowUsedOn, &kRowSlice, &kRowFuel, &kRowGrab, &kRowPlankCut};
 
 coop::net::Session* g_session = nullptr;
@@ -60,12 +66,28 @@ sg::Verdict OnVerbPre(const sg::Call& c) {
     return sg::Verdict::Run;
 }
 
+sg::Verdict OnAmbientPre(const sg::Call& c) {
+    if (c.tag != kTagAmbient || !g_bit || !g_session || !g_session->connected() || g_session->role() != coop::net::Role::Client)
+        return sg::Verdict::Run;
+    // [dev] the ghost birth drill's red: the forest's drop stays this client's alone.
+    static const bool red = coop::config::ResolveString(::coop::config_registry::rows::ghost_birth_drill) == "pinecone_red";
+    if (red) return sg::Verdict::Run;
+    sg::MarkScope(c, g_bit);
+    g_marked.insert(c.function);
+    return sg::Verdict::Run;
+}
+
 }  // namespace
 
 void Install(coop::net::Session* session) {
     g_session = session;
     if (g_watched) return;
     g_watched = true;
+    // [dev] the break-birth drill's red: no watch, so a client's verb leaves its births on that client alone.
+    if (coop::config::ResolveFlag(::coop::config_registry::rows::verb_birth_off)) {
+        UE_LOGI("verb_birth: red arm -- the watches are left out");
+        return;
+    }
     g_bit = sg::ScopeBitFor(&g_marked);
     if (!g_bit) {
         UE_LOGE("verb_birth: no scope bit -- a client's verb on a shared prop makes its births there alone");
@@ -74,6 +96,8 @@ void Install(coop::net::Session* session) {
     for (const ue_wrap::facts::Function* row : kRows)
         if (!sg::WatchName(*row, kTag, &OnVerbPre, nullptr))
             UE_LOGE("verb_birth: the watch on %ls was refused", row->Name());
+    if (!sg::WatchName(kRowPinecones, kTagAmbient, &OnAmbientPre, nullptr))
+        UE_LOGE("verb_birth: the watch on the forest's drop was refused");
 }
 
 bool InVerb() {

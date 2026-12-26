@@ -111,10 +111,11 @@ inline Lane LaneForKind(ReliableKind k) {
     case ReliableKind::BulkEnd:           return Lane::Transfer;
     case ReliableKind::DevLoadFiller:     return Lane::Transfer;
     // These four rode High and now name an element, so they ride Default behind its spawn: a player
-    // (ItemActivate, TeleportClient), a creature's Npc eid (PlayerHit) and an ignoreId (ExplosionSpawn).
+    // (ItemActivate, TeleportClient), a creature's Npc eid (PlayerHit, WispTouch) and an ignoreId (ExplosionSpawn).
     case ReliableKind::TeleportClient: return Lane::Default;
     case ReliableKind::ItemActivate:   return Lane::Default;
     case ReliableKind::PlayerHit:      return Lane::Default;
+    case ReliableKind::WispTouch:      return Lane::Default;
     case ReliableKind::ExplosionSpawn: return Lane::Default;
     // A mound's row, its end and its pull-out are one ordered stream: an end must not pass its row, nor a prop's birth on
     // this lane pass the row that names its eid.
@@ -167,7 +168,6 @@ constexpr bool IsClientRelayableReliableKind(ReliableKind k) {
     // BuryState is not relayable: the host holds the mounds and the holes and sends every row itself; a client authors none.
     // BuryAsk is not relayable either: a dig, a use or a throw is an ask the host judges and runs itself; BuryAnswer is the host's, and
     // BuryCarry (the held item of a use) is a client's word for the host alone.
-    case ReliableKind::TrashPileState:    // symmetric
     case ReliableKind::FireflySpawn:      // each peer spawns near its own camera and shares
     case ReliableKind::OwnerEntitySpawn:  // each peer owns its stalker; every peer must see it
     case ReliableKind::OwnerEntityPose:
@@ -183,8 +183,8 @@ constexpr bool IsClientRelayableReliableKind(ReliableKind k) {
     // peer a record the arbiter has not validated yet, and two of them would build the hook.
     case ReliableKind::InventoryPickup:   // peer-symmetric
     // ChatMessage is not relayable: chat is host-authored. A client's line reaches the host as an intent; the host
-    // commits it with a sequence number and broadcasts an authored line to everyone. The relay fires on the net
-    // thread at receive time, before a sequence number can exist, so a relayed copy would have no position in the
+    // decides who hears it and sends them an authored line, numbered when everyone does. The relay fires on the net
+    // thread at receive time, before either exists, so a relayed copy would reach everyone and have no place in the
     // order. EmailAppend is not relayable either: emails are host-authored, and a client's append is refused at the
     // host's receive edge (client_authorship.h). CommandRequest likewise: the host answers the sender alone.
     case ReliableKind::EmailDelete:       // player-symmetric
@@ -194,10 +194,16 @@ constexpr bool IsClientRelayableReliableKind(ReliableKind k) {
     // SoundAt is not relayable: a client's sound is an ask the host judges (sound_judge), and the host sends the sound
     // itself to every client but the asker.
     // PictureId is not relayable: the host's picture table is the host's alone, and a client's copy is refused at the host's
-    // receive edge. PictureWant likewise: it is addressed to the host, which answers the sender's slot alone.
-    // PictureDeny likewise: the host's answer to one slot's Want, refused at a client's receive edge as an authored kind.
+    // receive edge. FileWant likewise: it is addressed to the host, which answers the sender's slot alone.
+    // FileDeny likewise: the host's answer to one slot's Want, refused at a client's receive edge as an authored kind.
+    // ContentListEnd likewise: the host's word to one joiner that its list of files is whole.
+    // PrinterModelRow likewise: the host's own table of the files it made, refused at the host's receive edge.
     // WindowDraw likewise: the host's numbered draw of its window, refused at a client's receive edge as an authored kind.
     // WindowWant likewise: it is addressed to the host, which answers the sender's slot alone.
+    // PortablePcLidState is not relayable: the host applies a client's lid line and sends it on itself, the author included.
+    // Nor is LaptopPowerIntent (a request to the host alone) or LaptopPowerState (the host's own). Both ride Default, and
+    // the state is not pre-world: a joiner gets it at its world-ready.
+    // PcPartsResetIntent is a request to the host alone too: not relayed, on Default, not pre-world.
     case ReliableKind::DeskLogLine:     // producer-symmetric
     case ReliableKind::ReelSlot:          // presser-authored
     case ReliableKind::MeadowAppend:      // presser-symmetric
@@ -215,11 +221,13 @@ constexpr bool IsClientRelayableReliableKind(ReliableKind k) {
 inline bool IsPreWorldSendableKind(ReliableKind k) {
     switch (k) {
     case ReliableKind::Join:
+    case ReliableKind::BuildSignature:  // goes ahead of the Join, on its lane
     case ReliableKind::AssignPeerSlot:
-    case ReliableKind::RosterRow:        // roster identity -- engine-free on the receiver
-    // SkinChange is the same roster-identity family, and its receiver only caches the name (the
-    // puppet reads it when it spawns); gated, a skin changed during a joiner's load window would be
-    // dropped, and the joiner would render the old skin all session.
+    case ReliableKind::RosterRow:        // roster identity; its receiver needs no world
+    // SkinChange is the same roster-identity family; its receiver stores the record and asks the skin resolver,
+    // which needs no world either, whether a pak can be worn here (the puppet reads the result when it spawns); gated,
+    // a skin changed during a joiner's load window would be dropped, and the joiner would render the old skin all
+    // session.
     case ReliableKind::SkinChange:
     // The nameplate preference: the same family, a plain per-slot flag store.
     case ReliableKind::NameplateChange:
@@ -230,10 +238,6 @@ inline bool IsPreWorldSendableKind(ReliableKind k) {
     case ReliableKind::BulkBegin:
     case ReliableKind::BulkChunk:
     case ReliableKind::BulkEnd:
-    // The per-player inventory blob is pre-world by design: the joiner must hold it before the save
-    // object is ready, the one window to substitute the inventory. The receiver only deserialises
-    // and stores it.
-    case ReliableKind::PlayerInventoryBlob:
     // EventFire's receiver is engine-free pre-world: it policy-checks and queues until the eventer
     // resolves, so a story row fired during a joiner's load window is replayed rather than
     // swallowed; the client's dedupe makes the overlap with the snapshot idempotent.
@@ -254,14 +258,18 @@ inline bool IsPreWorldSendableKind(ReliableKind k) {
     case ReliableKind::PermissionGrants:
     // A command's answer is a private text line; the receiver touches no world.
     case ReliableKind::CommandReply:
+    // The answer to a chat line: stateless, one line on the screen, and a loading guest may talk.
+    case ReliableKind::ChatAnswer:
     // PropDriveEnd stays gated: it names a prop by eid, which a joiner has only after its world is up,
     // and the world-ready replay re-sends every driven prop's pose in any case. The syncer pair likewise.
     // BuryState stays gated: its rows name mounds and holes of a world the joiner has only once it is up, and the slot's drain starts at
     // its world-ready edge.
     // PictureId stays gated: a joiner is sent the host's rows at its world-ready, never while it loads (a row names pieces
-    // of a world that is not there yet). PictureWant needs the rows, so it is gated the same way, and PictureDeny answers it.
+    // of a world that is not there yet). FileWant needs the rows, so it is gated the same way, and FileDeny answers it.
+    // ContentListEnd stays gated too: it follows those rows. PrinterModelRow stays gated as PictureId does.
     // WindowDraw stays gated: a draw lands on a window the joiner has only once its world is up, and the window's picture, which
     // carries the stream position the draws are held against, is sent to the slot at its world-ready edge.
+    // MuteNotice stays gated: a muted joiner is told once its world is up.
         return true;
     default:
         return false;

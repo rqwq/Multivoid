@@ -5,9 +5,10 @@
 #include "coop/building/building_apply.h"
 #include "coop/building/building_lifecycle.h"
 #include "coop/building/building_watch.h"
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/dev/building_state_drill.h"
-#include "coop/player/players_registry.h"
-#include "coop/text/utf8_codec.h"
+#include "coop/notice/hint_feed.h"
 #include "l10n/l10n.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
@@ -15,11 +16,9 @@
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/facts/function_row.h"
-#include "ue_wrap/world/votv_lib.h"
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <string>
 
 namespace coop::building_inert {
@@ -42,6 +41,7 @@ UE_FACT_FN(kRowBuilderAdd, "building_inert", L"prop_wallbuilder_C", L"addWall", 
 UE_FACT_FN(kRowPosterPut, "building_inert", L"prop_poster_C", L"put", Declared);
 UE_FACT_FN(kRowNailUse, "building_inert", L"prop_nail_C", L"playerHandUse_LMB", Declared);
 UE_FACT_FN(kRowTryGetNail, "building_inert", L"mainPlayer_C", L"tryGetNail", Declared);
+UE_FACT_FN(kRowPinUse, "building_inert", L"prop_pin_C", L"playerHandUse_RMB", Declared);
 UE_FACT_FN(kRowFixing, "building_inert", L"prop_wallfixer_C", L"fixing", Declared);
 
 constexpr int kTagDamage = 0x42494E30;  // 'BIN0'
@@ -56,6 +56,7 @@ constexpr int kTagPosterPut = 0x42494E38;
 constexpr int kTagNailUse = 0x42494E39;
 constexpr int kTagTryGetNail = 0x42494E3A;
 constexpr int kTagFixing = 0x42494E3B;
+constexpr int kTagPinUse = 0x42494E3C;
 // The poster's take and its change action (the picker): the two a client may not run.
 constexpr uint8_t kActionTake = 7;
 constexpr uint8_t kActionPicker = 4;
@@ -67,6 +68,7 @@ float    g_lastHintAt = 0.f;
 bool     g_haveHint = false;
 uint32_t g_cancelled[kActCount];
 uint32_t g_requested[kActCount];
+uint32_t g_hintsAsked = 0;  // every row's requests, counted or not
 
 // The display gate: one hint per kHintGapS of the world's own clock, read where the cancel runs.
 void SayHint(const char* row) {
@@ -74,12 +76,9 @@ void SayHint(const char* row) {
     if (!ue_wrap::engine::TryGetWorldTimeSeconds(now)) return;
     // A world's clock starting over (a new world, a rejoin) opens a new window.
     if (g_haveHint && now >= g_lastHintAt && now - g_lastHintAt < kHintGapS) return;
-    void* const local = coop::players::Registry::Get().Local();
-    const char* const line = l10n::T("Building is done by the host for now.");
-    std::wstring text;
-    if (!local || !coop::text::FromUtf8Strict(line, std::strlen(line), &text) ||
-        !ue_wrap::votv_lib::AddHint(text, 0, local))
-        return;
+    coop::hint_feed::Style style;
+    style.level = 0;
+    if (!coop::hint_feed::Say(l10n::T("Building is done by the host for now."), coop::hint_feed::Kind::Refusal, style)) return;
     g_haveHint = true;
     g_lastHintAt = now;
     UE_LOGI("building_inert: hint said (%s)", row);
@@ -90,6 +89,7 @@ void SayHint(const char* row) {
 void RequestHint(const char* row, uint32_t* counter) {
     if (BSD::CurrentArm() == BSD::Arm::BuildHintOff) return;
     if (counter) ++*counter;
+    ++g_hintsAsked;
     SayHint(row);
 }
 
@@ -148,13 +148,9 @@ SG::Verdict OnFixPre(const SG::Call& c) {
     return SG::Verdict::Cancel;
 }
 
-R::ParamOffset g_actionOff{L"action"};
 SG::Verdict OnPosterActionPre(const SG::Call& c) {
-    const int32_t off = g_actionOff.Of(c.function);
-    if (off < 0 || !c.locals) return SG::Verdict::Run;
-    const uint8_t action = c.locals[off];
-    if (action != kActionTake && action != kActionPicker) return SG::Verdict::Run;
-    if (!ClientMustCancel()) return SG::Verdict::Run;
+    const uint8_t action = TakeOrPickerAction(c);
+    if (action == 0 || !ClientMustCancel()) return SG::Verdict::Run;
     switch (Ask(action == kActionTake ? AskAct::PosterTake : AskAct::PosterPicker, c)) {
     case AskAnswer::Run: return SG::Verdict::Run;
     case AskAnswer::Cancel: return SG::Verdict::Cancel;
@@ -192,6 +188,13 @@ SG::Verdict OnPosterPutPre(const SG::Call& c) {
 }
 SG::Verdict OnNailUsePre(const SG::Call& c) {
     return CancelBuild(dev::Act::NailUse, "prop_nail_C::playerHandUse_LMB", AskAct::NailUse, c);
+}
+// The pin's right use spawns a pinned nail (nail_pin_C) at the hit with no pocket nail: the nail item's ask, so the
+// pin this player made goes to the host. Dev red of the sibling drill (pin_ask_off, never set): it stays here alone.
+SG::Verdict OnPinUsePre(const SG::Call& c) {
+    static const bool off = coop::config::ResolveFlag(::coop::config_registry::rows::pin_ask_off);
+    if (off) return SG::Verdict::Run;
+    return CancelBuild(dev::Act::NailUse, "prop_pin_C::playerHandUse_RMB", AskAct::NailUse, c);
 }
 
 // The one nail source of the nailgun and the hammer: `success` is written false, as `isFine` is written above, so the
@@ -250,12 +253,13 @@ BW::Row g_rows[] = {
     {&kRowNailUse, kTagNailUse, &OnNailUsePre, nullptr},
     {&kRowTryGetNail, kTagTryGetNail, &OnTryGetNailPre, nullptr},
     {&kRowFixing, kTagFixing, &OnFixingPre, nullptr},
+    {&kRowPinUse, kTagPinUse, &OnPinUsePre, nullptr},
 };
 BW::Set g_set{g_rows, sizeof(g_rows) / sizeof(g_rows[0]), "building_inert"};
 
 }  // namespace
 
-void TickWatches() { BW::Drive(g_set); }
+void InstallWatches() { BW::Register(g_set); }
 
 void SetAskHook(AskFn fn) { g_ask = fn; }
 
@@ -267,7 +271,18 @@ AskAnswer Ask(AskAct act, const SG::Call& call) {
 namespace dev {
 uint32_t Cancelled(Act a) { return g_cancelled[static_cast<size_t>(a)]; }
 uint32_t HintRequested(Act a) { return g_requested[static_cast<size_t>(a)]; }
+uint32_t HintsAsked() { return g_hintsAsked; }
 }  // namespace dev
+
+uint8_t TakeOrPickerAction(const SG::Call& c) {
+    static R::ParamOffset sActionOff{L"action"};
+    const int32_t off = sActionOff.Of(c.function);
+    if (off < 0 || !c.locals) return 0;
+    const uint8_t action = c.locals[off];
+    return action == kActionTake || action == kActionPicker ? action : 0;
+}
+
+void AskHint(const char* row) { RequestHint(row, nullptr); }
 
 bool ClientMustCancel() {
     if (!coop::building_lifecycle::ActiveSession(coop::net::Role::Client)) return false;

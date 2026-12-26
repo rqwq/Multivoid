@@ -5,14 +5,20 @@
 
 #include "ue_wrap/engine/engine.h"
 
+#include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/call.h"
+#include "ue_wrap/core/ftext_utils.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
+#include "ue_wrap/engine/object_spawn.h"
 #include "ue_wrap/engine/umg_build.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <intrin.h>  // _ReturnAddress: the sink observer names the screen that wrote a text
 #include <string>
 
 namespace ue_wrap::engine {
@@ -20,6 +26,10 @@ namespace {
 
 namespace P = profile;
 namespace R = reflection;
+
+// The observer of every text a native screen writes (SetTextSinkObserver); null unless a dev knob
+// installed one, so a write costs one relaxed load.
+std::atomic<TextSinkObserver> g_sinkObserver{nullptr};
 
 // The identity transform. FTransform is the quaternion, then the translation, then the scale,
 // which as floats puts Quat.W at index 3 and Scale3D at 8..10.
@@ -35,12 +45,11 @@ void MakeIdentityTransform(uint8_t (&xform)[0x30]) {
 void* g_npActorClass = nullptr, *g_npCompClass = nullptr;
 void* g_npAddFn = nullptr, *g_npFinishFn = nullptr, *g_npTintFn = nullptr;
 void* g_npRedrawFn = nullptr, *g_npRenderUpdateFn = nullptr, *g_npTickFn = nullptr, *g_npSetWidgetFn = nullptr;
-void* g_npTransMat = nullptr, *g_npTransMatOneSided = nullptr;
 void* g_npKtlCdo = nullptr, *g_npConvFn = nullptr;
-// Own-widget construction: NewObject through the gameplay statics' SpawnObject.
-void* g_npGsCdo = nullptr, *g_npSpawnObjFn = nullptr;
+// Own-widget construction: the classes NewObject is asked for (object_spawn::SpawnObject mints them).
 void* g_npUserWidgetClass = nullptr, *g_npWidgetTreeClass = nullptr, *g_npTbClass = nullptr;
-void* g_npTbSetTextFn = nullptr, *g_npFont = nullptr;
+void* g_npTbSetTextFn = nullptr;
+CachedObjRef g_npFont;
 // The vertical box class and its add-child function.
 void* g_npVBoxClass = nullptr, *g_npAddChildVBoxFn = nullptr;
 
@@ -58,15 +67,14 @@ bool ResolveNameplateFns() {
     if (void* acc = R::FindClass(P::name::ActorComponentClass)) {
         if (!g_npTickFn) g_npTickFn = R::FindFunction(acc, P::name::SetComponentTickEnabledFn);
     }
-    if (!g_npTransMat)
-        g_npTransMat = R::FindObject(P::name::Widget3DTranslucentMatName, P::name::MaterialInstanceConstantClass);
-    if (!g_npTransMatOneSided)
-        g_npTransMatOneSided = R::FindObject(P::name::Widget3DTranslucentOneSidedMatName, P::name::MaterialInstanceConstantClass);
-    // The NewObject path, the UMG classes and the font.
-    if (!g_npGsCdo) g_npGsCdo = R::FindClassDefaultObject(P::name::GameplayStaticsClass);
-    if (g_npGsCdo && !g_npSpawnObjFn) {
-        if (void* c = R::ClassOf(g_npGsCdo)) g_npSpawnObjFn = R::FindFunction(c, P::name::SpawnObjectFn);
+    // An object find that no return value waits on: a name search of the whole object array, so a miss is not asked again.
+    // A font found and later taken by the collector is.
+    static bool fontMissed = false;
+    if (!fontMissed && !g_npFont.Alive()) {
+        g_npFont.Set(R::FindObject(P::name::FontName, P::name::FontClassName));
+        fontMissed = !g_npFont.Alive();
     }
+    // The UMG classes and the font.
     if (!g_npUserWidgetClass) g_npUserWidgetClass = R::FindClass(P::name::UserWidgetClass);
     if (!g_npWidgetTreeClass) g_npWidgetTreeClass = R::FindClass(P::name::WidgetTreeClass);
     if (!g_npTbClass) g_npTbClass = R::FindClass(P::name::TextBlockClass);
@@ -75,29 +83,23 @@ bool ResolveNameplateFns() {
     if (!g_npVBoxClass) g_npVBoxClass = R::FindClass(P::name::VerticalBoxClass);
     if (g_npVBoxClass && !g_npAddChildVBoxFn)
         g_npAddChildVBoxFn = R::FindFunction(g_npVBoxClass, P::name::AddChildToVerticalBoxFn);
-    if (!g_npFont) g_npFont = R::FindObject(P::name::FontName, P::name::FontClassName);
     if (!g_npKtlCdo) g_npKtlCdo = R::FindClassDefaultObject(P::name::KismetTextLibraryClass);
     if (g_npKtlCdo && !g_npConvFn) {
         if (void* c = R::ClassOf(g_npKtlCdo)) g_npConvFn = R::FindFunction(c, P::name::ConvStringToTextFn);
     }
     return g_npActorClass && g_npCompClass && g_npAddFn && g_npFinishFn &&
-           g_npGsCdo && g_npSpawnObjFn && g_npUserWidgetClass && g_npWidgetTreeClass && g_npTbClass;
-}
-
-// NewObject by class, through the reflected SpawnObject.
-void* SpawnObject(void* objectClass, void* outer) {
-    if (!g_npGsCdo || !g_npSpawnObjFn || !objectClass || !outer) return nullptr;
-    ParamFrame f(g_npSpawnObjFn);
-    f.Set<void*>(L"objectClass", objectClass);
-    f.Set<void*>(L"Outer", outer);
-    if (!Call(g_npGsCdo, f)) return nullptr;
-    return f.Get<void*>(L"ReturnValue");
+           g_npUserWidgetClass && g_npWidgetTreeClass && g_npTbClass;
 }
 
 // Set a text block's text through the string-to-text conversion and SetText; requires the
-// resolve above.
-void SetTextOnBlock(void* txt, const wchar_t* text) {
+// resolve above. The one choke every UMG text write passes: `caller` is the return address of the
+// public entry the write came through, handed to the sink observer. `ownInput` marks text the
+// player typed (a field's value and caret), which the observer never sees.
+void SetTextOnBlock(void* txt, const wchar_t* text, void* caller, bool ownInput = false) {
     if (!txt || !g_npConvFn || !g_npTbSetTextFn || !g_npKtlCdo) return;
+    if (!ownInput && text && *text) {
+        if (TextSinkObserver obs = g_sinkObserver.load(std::memory_order_relaxed)) obs(text, caller);
+    }
     uint8_t ftext[0x18] = {};
     std::wstring b(text);
     R::FString fs{b.data(), static_cast<int32_t>(b.size()) + 1, static_cast<int32_t>(b.size()) + 1};
@@ -113,7 +115,7 @@ void SetTextOnBlock(void* txt, const wchar_t* text) {
 void ConfigureTextBlock(void* txt, const wchar_t* text, const FLinearColor& color,
                         int32_t fontSize, uint8_t justification) {
     auto tU8 = reinterpret_cast<uint8_t*>(txt);
-    if (g_npFont) *reinterpret_cast<void**>(tU8 + P::off::UTextBlock_Font) = g_npFont;
+    if (void* const face = g_npFont.Get()) *reinterpret_cast<void**>(tU8 + P::off::UTextBlock_Font) = face;
     *reinterpret_cast<int32_t*>(tU8 + P::off::UTextBlock_Font + P::off::FSlateFontInfo_Size) = fontSize;
     *reinterpret_cast<FLinearColor*>(tU8 + P::off::UTextBlock_ColorAndOpacity) = color;
     *reinterpret_cast<uint8_t*>(tU8 + P::off::UTextBlock_ColorAndOpacity + P::off::FSlateColor_ColorUseRule) = 0;
@@ -128,7 +130,7 @@ void ConfigureTextBlock(void* txt, const wchar_t* text, const FLinearColor& colo
     *reinterpret_cast<FVector2D*>(tU8 + P::off::UTextBlock_ShadowOffset) = FVector2D{1.f, 1.f};
     FLinearColor shadowCol{0.f, 0.f, 0.f, 0.5f};
     *reinterpret_cast<FLinearColor*>(tU8 + P::off::UTextBlock_ShadowColorAndOpacity) = shadowCol;
-    SetTextOnBlock(txt, text);
+    SetTextOnBlock(txt, text, nullptr);   // its only caller passes the empty initial text
 }
 
 // A user widget with a widget tree and a text block as its root: a single block, one colour,
@@ -136,9 +138,9 @@ void ConfigureTextBlock(void* txt, const wchar_t* text, const FLinearColor& colo
 struct BuiltText { void* root; void* txt; };
 BuiltText BuildTextWidget(void* outer, const wchar_t* text, const FLinearColor& color,
                           int32_t fontSize, uint8_t justification) {
-    void* root = SpawnObject(g_npUserWidgetClass, outer);
-    void* tree = root ? SpawnObject(g_npWidgetTreeClass, root) : nullptr;
-    void* txt  = tree ? SpawnObject(g_npTbClass, tree) : nullptr;
+    void* root = ue_wrap::object_spawn::SpawnObject(g_npUserWidgetClass, outer);
+    void* tree = root ? ue_wrap::object_spawn::SpawnObject(g_npWidgetTreeClass, root) : nullptr;
+    void* txt  = tree ? ue_wrap::object_spawn::SpawnObject(g_npTbClass, tree) : nullptr;
     if (!root || !tree || !txt) {
         UE_LOGE("engine: BuildTextWidget SpawnObject failed (root=%p tree=%p txt=%p)", root, tree, txt);
         return {nullptr, nullptr};
@@ -154,7 +156,7 @@ void* g_addToVpFn = nullptr, *g_removeFromVpFn = nullptr, *g_widgetSetVisFn = nu
 void* g_setPosVpFn = nullptr, *g_setAlignVpFn = nullptr;
 void* g_widgetSetOpacityFn = nullptr;  // UWidget::SetRenderOpacity (resolved lazily)
 bool ResolveScreenWidgetFns() {
-    if (!ResolveNameplateFns()) return false;  // UMG classes + SpawnObject + text fns
+    if (!ResolveNameplateFns()) return false;  // UMG classes + text fns
     if (g_npUserWidgetClass) {
         if (!g_addToVpFn) g_addToVpFn = R::FindFunction(g_npUserWidgetClass, P::name::AddToViewportFn);
         if (!g_removeFromVpFn) g_removeFromVpFn = R::FindFunction(g_npUserWidgetClass, P::name::RemoveFromViewportFn);
@@ -171,17 +173,17 @@ bool ResolveScreenWidgetFns() {
 }
 
 // The runtime button injection: the classes and functions for inserting a button into a
-// vertical box, resolved lazily on the first inject or hover query.
+// vertical box, resolved lazily on the first inject or visibility write.
 void* g_biButtonClass = nullptr, *g_biContentWidgetClass = nullptr;
-void* g_biSetContentFn = nullptr, *g_biIsHoveredFn = nullptr;
+void* g_biSetContentFn = nullptr;
 void* g_biClearChildrenFn = nullptr;  // UPanelWidget::ClearChildren (insert-at-top reorder)
-void* g_votvMenuFont = nullptr;       // font_ui (Share Tech Mono) -- VOTV's native menu label font
+CachedObjRef g_votvMenuFont;          // font_ui (Share Tech Mono) -- VOTV's native menu label font
 
 bool ResolveButtonInjectFns() {
-    if (!ResolveNameplateFns()) return false;  // SpawnObject + UMG text classes + text fns + AddChildToVerticalBox
+    if (!ResolveNameplateFns()) return false;  // UMG text classes + text fns + AddChildToVerticalBox
     // The game's menu-label font, resolved so the injected label matches; loaded whenever the menu
     // is up.
-    if (!g_votvMenuFont) g_votvMenuFont = R::FindObject(P::name::MenuFontName, P::name::FontClassName);
+    if (!g_votvMenuFont.Alive()) g_votvMenuFont.Set(R::FindObject(P::name::MenuFontName, P::name::FontClassName));
     if (!g_biButtonClass) g_biButtonClass = R::FindClass(P::name::ButtonClass);
     if (!g_biContentWidgetClass) g_biContentWidgetClass = R::FindClass(P::name::ContentWidgetClass);
     if (g_biContentWidgetClass && !g_biSetContentFn)
@@ -189,21 +191,20 @@ bool ResolveButtonInjectFns() {
     if (void* pwc = R::FindClass(P::name::PanelWidgetClass)) {
         if (!g_biClearChildrenFn) g_biClearChildrenFn = R::FindFunction(pwc, P::name::ClearChildrenFn);
     }
-    // IsHovered and SetVisibility are owned by the widget base class.
+    // SetVisibility is owned by the widget base class.
     if (void* wc = R::FindClass(P::name::WidgetClass)) {
-        if (!g_biIsHoveredFn) g_biIsHoveredFn = R::FindFunction(wc, P::name::WidgetIsHoveredFn);
         if (!g_widgetSetVisFn) g_widgetSetVisFn = R::FindFunction(wc, P::name::WidgetSetVisibilityFn);
     }
-    return g_biButtonClass && g_biSetContentFn && g_biIsHoveredFn;
+    return g_biButtonClass && g_biSetContentFn;
 }
 
-// Insert `child` at the top of a vertical box. UMG has no insert-at-index, so the reorder is:
+// Insert `child` into a vertical box at `index` (0 is the top; past the end appends). UMG has no insert-at-index, so the reorder is:
 // snapshot the children, clear (which detaches them; the objects survive, referenced by their
-// owner's fields), then re-add the child first and the originals after. If the snapshot fails
+// owner's fields), then re-add the originals with the child among them. If the snapshot fails
 // or the list exceeds the buffer, a plain append at the bottom, so the panel is never cleared
 // without being fully restorable. Shared by the button inject and the text-row inject. Game
 // thread.
-bool InsertAtTopOfVBox(void* vbox, void* child) {
+bool InsertIntoVBox(void* vbox, void* child, int index) {
     if (!vbox || !child || !g_npAddChildVBoxFn) return false;
     constexpr int kMaxList = 128;  // VOTV's menu VBoxes have <= ~13 children; generous headroom
     // Each child is snapshotted with its slot layout region: the clear destroys the slots and the
@@ -228,7 +229,7 @@ bool InsertAtTopOfVBox(void* vbox, void* child) {
                 }
             }
         } else if (n > kMaxList) {
-            UE_LOGW("engine: InsertAtTopOfVBox -- VerticalBox has %d children (> cap %d); "
+            UE_LOGW("engine: InsertIntoVBox -- VerticalBox has %d children (> cap %d); "
                     "appending at bottom instead (no ClearChildren)", n, kMaxList);
         }
     }
@@ -245,31 +246,31 @@ bool InsertAtTopOfVBox(void* vbox, void* child) {
     };
     if (prevN > 0 && g_biClearChildrenFn) {
         { ParamFrame cf(g_biClearChildrenFn); Call(vbox, cf); }
-        addToVBox(child);                                    // ours -> index 0 (top)
-        for (int i = 0; i < prevN; ++i) {                    // originals re-added below,
-            addToVBox(prev[i]);                              // each with its layout restored
+        const int at = index < 0 ? 0 : (index > prevN ? prevN : index);
+        for (int i = 0; i <= prevN; ++i) {
+            if (i == at) addToVBox(child);                   // ours takes its index among the originals,
+            if (i == prevN) break;
+            addToVBox(prev[i]);                              // each original re-added with its layout restored
             restoreLayout(prev[i], prevLayout[i]);
         }
-        UE_LOGI("engine: InsertAtTopOfVBox inserted at TOP (%d items re-added below, layouts restored)", prevN);
+        UE_LOGI("engine: InsertIntoVBox inserted at index %d (%d items re-added around it, layouts restored)", at, prevN);
     } else {
         addToVBox(child);
-        UE_LOGW("engine: InsertAtTopOfVBox -- list snapshot empty (n=%d); appended at bottom", prevN);
+        UE_LOGW("engine: InsertIntoVBox -- list snapshot empty (n=%d); appended at bottom", prevN);
     }
     return true;
 }
 
 }  // namespace
 
-void* SpawnUObject(void* objectClass, void* outer) {
-    // The resolve above owns the gameplay-statics CDO and the SpawnObject function every widget
-    // build goes through; reused rather than resolved twice.
-    if (!ResolveNameplateFns()) return nullptr;
-    return SpawnObject(objectClass, outer);
+void SetTextSinkObserver(TextSinkObserver observer) {
+    g_sinkObserver.store(observer, std::memory_order_relaxed);
 }
 
-bool SetWidgetText(void* textBlock, const wchar_t* text) {
+bool SetWidgetText(void* textBlock, const wchar_t* text, bool ownInput) {
+    void* const caller = _ReturnAddress();
     if (!textBlock || !ResolveNameplateFns()) return false;
-    SetTextOnBlock(textBlock, text);
+    SetTextOnBlock(textBlock, text, caller, ownInput);
     return true;
 }
 
@@ -283,15 +284,16 @@ bool SetTextBlockColor(void* textBlock, const FLinearColor& color) {
     return true;
 }
 
-bool SetTextBlockColorDispatch(void* textBlock, const FLinearColor& color) {
+bool SetTextBlockColorDispatch(void* textBlock, const FLinearColor& color, uint8_t useRule) {
     if (!textBlock || !ResolveNameplateFns() || !g_npTbClass) return false;
     static void* s_setColorFn = nullptr;  // UTextBlock::SetColorAndOpacity (never moves)
     if (!s_setColorFn) s_setColorFn = R::FindFunction(g_npTbClass, P::name::TextBlockSetColorFn);
     if (!s_setColorFn) return false;
-    // The slate colour: the specified colour at 0, the use rule at 0x10 (0 is specified), the
+    // The slate colour: the specified colour at 0, the use rule at 0x10 (0 is specified; a caller's), the
     // trailing bytes zeroed.
     uint8_t sc[0x28] = {};
     std::memcpy(sc, &color, sizeof(FLinearColor));
+    sc[P::off::FSlateColor_ColorUseRule] = useRule;
     ParamFrame f(s_setColorFn);
     f.SetRaw(L"InColorAndOpacity", sc, sizeof(sc));
     return Call(textBlock, f);
@@ -342,20 +344,20 @@ bool SpawnScreenTextWidget(void* outer, int zOrder, FVector2D alignment, FVector
     return true;
 }
 
-bool InjectCanvasButton(void* refButton, const wchar_t* label, void** outButton) {
+bool InjectCanvasButton(void* refButton, const wchar_t* label, void** outButton, int index) {
+    void* const caller = _ReturnAddress();
     if (outButton) *outButton = nullptr;
     if (!refButton || !label) return false;
     if (!ResolveButtonInjectFns()) {
-        UE_LOGE("engine: InjectCanvasButton unresolved (btnCls=%p setContentFn=%p hoverFn=%p "
+        UE_LOGE("engine: InjectCanvasButton unresolved (btnCls=%p setContentFn=%p "
                 "clearChildrenFn=%p addVBoxFn=%p)",
-                g_biButtonClass, g_biSetContentFn, g_biIsHoveredFn, g_biClearChildrenFn,
-                g_npAddChildVBoxFn);
+                g_biButtonClass, g_biSetContentFn, g_biClearChildrenFn, g_npAddChildVBoxFn);
         return false;
     }
 
     // The reference button lives in a list panel, a vertical box; our button goes into that box,
     // so it auto-positions like the other items with no canvas-anchor arithmetic, then is
-    // reordered to the top.
+    // reordered to `index`.
     void* refSlot = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(refButton) + P::off::UWidget_Slot);
     void* listBox = refSlot ? *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(refSlot) + P::off::UPanelSlot_Parent) : nullptr;
     if (!listBox || !g_npAddChildVBoxFn) {
@@ -364,8 +366,8 @@ bool InjectCanvasButton(void* refButton, const wchar_t* label, void** outButton)
         return false;
     }
 
-    void* button = SpawnObject(g_biButtonClass, listBox);
-    void* txt = button ? SpawnObject(g_npTbClass, button) : nullptr;
+    void* button = ue_wrap::object_spawn::SpawnObject(g_biButtonClass, listBox);
+    void* txt = button ? ue_wrap::object_spawn::SpawnObject(g_npTbClass, button) : nullptr;
     if (!button || !txt) {
         UE_LOGE("engine: InjectCanvasButton SpawnObject failed (button=%p txt=%p)", button, txt);
         return false;
@@ -382,7 +384,8 @@ bool InjectCanvasButton(void* refButton, const wchar_t* label, void** outButton)
         auto* font = d + P::off::UTextBlock_Font;
         // The native menu font, with the engine's default as a fallback so the label is always
         // readable.
-        void* chosenFont = g_votvMenuFont ? g_votvMenuFont : g_npFont;
+        void* chosenFont = g_votvMenuFont.Get();
+        if (!chosenFont) chosenFont = g_npFont.Get();
         if (chosenFont) *reinterpret_cast<void**>(font) = chosenFont;
         *reinterpret_cast<int32_t*>(font + P::off::FSlateFontInfo_Size) = 16;
         // No outline; the native labels have none.
@@ -398,7 +401,7 @@ bool InjectCanvasButton(void* refButton, const wchar_t* label, void** outButton)
         *reinterpret_cast<FVector2D*>(d + P::off::UTextBlock_ShadowOffset) = FVector2D{2.f, 2.f};
         *reinterpret_cast<FLinearColor*>(d + P::off::UTextBlock_ShadowColorAndOpacity) =
             FLinearColor{0.f, 0.f, 0.f, 1.f};
-        SetTextOnBlock(txt, label);
+        SetTextOnBlock(txt, label, caller);
     }
 
     // The label goes inside the button through SetContent.
@@ -421,9 +424,9 @@ bool InjectCanvasButton(void* refButton, const wchar_t* label, void** outButton)
     // identical one and its correctness turns on which trailing bytes are zeroed.
     ue_wrap::umg::CloneButtonStyle(button, refButton);
 
-    // Insert at the top of the box, above NEW GAME, through the shared reorder, which falls back to
+    // Insert at `index` of the box (0 is above NEW GAME), through the shared reorder, which falls back to
     // a bottom append rather than leave the menu unrestorable.
-    InsertAtTopOfVBox(listBox, button);
+    InsertIntoVBox(listBox, button, index);
 
     // Match the reference item's slot layout (padding, alignment, size) so our button sits
     // exactly like NEW GAME. The slot was created fresh with defaults; the reference's layout
@@ -438,7 +441,7 @@ bool InjectCanvasButton(void* refButton, const wchar_t* label, void** outButton)
         }
     }
 
-    // Forced visible and input-receiving, so the hover and click poll sees it.
+    // Forced visible and input-receiving, so Slate hit-tests it.
     if (g_widgetSetVisFn) {
         ParamFrame f(g_widgetSetVisFn); f.Set<uint8_t>(L"InVisibility", 0); Call(button, f);
     }
@@ -450,13 +453,13 @@ bool InjectCanvasButton(void* refButton, const wchar_t* label, void** outButton)
 
 bool InjectTextRowAbove(void* refText, const wchar_t* initial,
                         void** outText, FLinearColor* outColor) {
+    void* const caller = _ReturnAddress();
     if (outText) *outText = nullptr;
     if (!refText) return false;
-    // The button-inject resolve gives SpawnObject, the text-block class, the text setters and the
-    // reorder's dependencies.
+    // The button-inject resolve gives the text-block class, the text setters and the reorder's
+    // dependencies.
     if (!ResolveButtonInjectFns()) {
-        UE_LOGE("engine: InjectTextRowAbove unresolved base (tbCls=%p spawn=%p)",
-                g_npTbClass, g_npSpawnObjFn);
+        UE_LOGE("engine: InjectTextRowAbove unresolved base (tbCls=%p)", g_npTbClass);
         return false;
     }
 
@@ -474,7 +477,7 @@ bool InjectTextRowAbove(void* refText, const wchar_t* initial,
         return false;
     }
 
-    void* txt = SpawnObject(g_npTbClass, vbox);
+    void* txt = ue_wrap::object_spawn::SpawnObject(g_npTbClass, vbox);
     if (!txt) { UE_LOGE("engine: InjectTextRowAbove SpawnObject(TextBlock) failed"); return false; }
 
     // Clone the reference label's text style so ours is visually identical. The font info is
@@ -495,13 +498,13 @@ bool InjectTextRowAbove(void* refText, const wchar_t* initial,
         *reinterpret_cast<FLinearColor*>(d + P::off::UTextBlock_ShadowColorAndOpacity) =
             *reinterpret_cast<FLinearColor*>(s + P::off::UTextBlock_ShadowColorAndOpacity);
         *(d + P::off::UTextLayoutWidget_Justification) = *(s + P::off::UTextLayoutWidget_Justification);
-        SetTextOnBlock(txt, initial);
+        SetTextOnBlock(txt, initial, caller);
     }
 
     // Insert as the top row of the container, above every label row, then clone the reference
     // row's slot layout into our fresh slot, so our line carries the same indent and spacing.
-    if (!InsertAtTopOfVBox(vbox, txt)) {
-        UE_LOGE("engine: InjectTextRowAbove -- InsertAtTopOfVBox failed");
+    if (!InsertIntoVBox(vbox, txt, 0)) {
+        UE_LOGE("engine: InjectTextRowAbove -- InsertIntoVBox failed");
         return false;
     }
     {
@@ -524,13 +527,6 @@ bool InjectTextRowAbove(void* refText, const wchar_t* initial,
     return true;
 }
 
-bool WidgetIsHovered(void* widget) {
-    if (!widget || !ResolveButtonInjectFns() || !g_biIsHoveredFn) return false;
-    ParamFrame f(g_biIsHoveredFn);
-    if (!Call(widget, f)) return false;
-    return f.Get<bool>(L"ReturnValue");
-}
-
 bool SetWidgetVisibility(void* widget, uint8_t slateVis) {
     // The button-inject resolve already resolves SetVisibility; reused.
     if (!widget || !ResolveButtonInjectFns() || !g_widgetSetVisFn) return false;
@@ -549,6 +545,44 @@ bool SetWidgetRenderOpacity(void* widget, float opacity) {
     ParamFrame f(g_widgetSetOpacityFn);
     f.Set<float>(L"InOpacity", opacity);
     return Call(widget, f);
+}
+
+bool SetWidgetToolTip(void* widget, const wchar_t* text) {
+    static void* fn = nullptr;
+    if (!widget || !text) return false;
+    if (!fn) {
+        if (void* wc = R::FindClass(P::name::WidgetClass)) fn = R::FindFunction(wc, P::name::WidgetSetToolTipTextFn);
+    }
+    if (!fn) return false;
+    ParamFrame f(fn);
+    uint8_t ft[ftext_utils::kFTextSize] = {};
+    return f.valid() && ftext_utils::MintFText(text, ft) && f.SetRaw(L"InToolTipText", ft, ftext_utils::kFTextSize) &&
+           Call(widget, f);
+}
+
+bool GetViewportSize(FVector2D& out) {
+    void* ctx = GetWorldContext();
+    if (!ctx) return false;
+    // The plate asks every tick: the object and the function are kept once found, and a miss is asked again after a
+    // second at the soonest. A default object never moves.
+    static void* cdo = nullptr;
+    static void* fn = nullptr;
+    static uint64_t retryAtMs = 0;
+    if (!fn) {
+        const uint64_t now = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (now < retryAtMs) return false;
+        retryAtMs = now + 1000;
+        cdo = R::FindClassDefaultObject(L"WidgetLayoutLibrary");
+        fn = cdo ? R::FindDispatchFunction(R::ClassOf(cdo), L"GetViewportSize", nullptr) : nullptr;
+        if (!fn) return false;
+    }
+    ParamFrame f(fn);
+    if (f.ParamOffset(L"WorldContextObject") < 0 || f.ParamOffset(L"ReturnValue") < 0) return false;
+    f.Set<void*>(L"WorldContextObject", ctx);
+    if (!Call(cdo, f)) return false;
+    out = f.Get<FVector2D>(L"ReturnValue");
+    return true;
 }
 
 }  // namespace ue_wrap::engine

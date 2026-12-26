@@ -17,9 +17,8 @@ namespace coop::net { class Session; struct WeatherStatePayload; }
 
 namespace coop::weather_rain {
 
-// Session pointer for the Debug* host-role checks (the weather_lightning
-// SetSession shape). Set from weather_sync::Install every re-entry; atomic
-// inside.
+// Session pointer for the Debug* host-role checks. Set from
+// weather_sync::Install every re-entry; atomic inside.
 void SetSession(coop::net::Session* session);
 
 // Idempotent install. Resolves the 5 mutator UFunctions off daynightCycle_C
@@ -58,8 +57,9 @@ void ApplyFromHost(void* cycle, const coop::net::WeatherStatePayload& payload,
 // not live or the mutators are unresolved. Game thread only.
 bool DebugForceRain(bool isRaining, float rainStrength);
 
-// Test entrypoint (host only): intComs_triggerSnow(isSnow), the visually unambiguous signal, which
-// is why it is the one a person can check by looking. Game thread only.
+// intComs_triggerSnow(isSnow), the visually unambiguous signal, which is why it is the one a person
+// can check by looking. In a solo game or on a session's host; the caller asks coop::dev_gate. Game
+// thread only.
 bool DebugForceSnow(bool isSnow);
 
 // Diagnostic: read the local cycle's isRaining bool. `outFound` distinguishes

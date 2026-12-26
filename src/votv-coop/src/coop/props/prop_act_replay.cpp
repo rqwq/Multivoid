@@ -27,6 +27,7 @@
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_mainplayer.h"
 
 #include <algorithm>
 #include <cstring>
@@ -194,6 +195,14 @@ void Replay() {
         return;
     }
     void* const local = coop::players::Registry::Get().Local();
+    bool ragdoll = false, dead = false;
+    if (E::ReadMainPlayerRagdollState(local, ragdoll, dead) && dead) {
+        UE_LOGI("prop_act: the local player is dead -- the granted verb of row %u is not replayed",
+                static_cast<unsigned>(g_rec.row));
+        SendCommit(0);
+        Close();
+        return;
+    }
     bool destroyed = false;
     bool ran = false;
     ue_wrap::FVector unpackAt{};   // an unpack's place, read while it stands: its opening is heard there after the destroy
@@ -250,6 +259,7 @@ void NoteStale(const coop::net::PropActReplyPayload& p) {
     const auto* const fam = coop::prop_act_families::Find(late.family);
     if (fam && fam->apply == coop::prop_act_families::Apply::HostRun) {
         if (fam->onReply) fam->onReply(late.eid, late.verb, granted);
+        if (fam->onReplyBytes) fam->onReplyBytes(late.eid, late.verb, granted, static_cast<uint8_t>(granted ? p.detail : 0), static_cast<uint8_t>(granted ? p.count : 0));
     } else if (granted) {
         QueueCommit(coop::net::PropActCommitPayload{late.id, 0, 0, late.eid});
         ++g_lateGrantsAborted;
@@ -296,16 +306,18 @@ const char* ReplyActionName(ReplyAction a) {
 namespace {
 
 // The family's own word on the answer to its ask (a HostRun family's onReply): the ask is closed, granted or not.
-void NotifyFamily(const Pending& rec, bool granted) {
+void NotifyFamily(const Pending& rec, bool granted, const coop::net::PropActReplyPayload& p) {
     const auto* const fam = coop::prop_act_families::Find(rec.family);
-    if (fam && fam->apply == coop::prop_act_families::Apply::HostRun && fam->onReply) fam->onReply(rec.eid, rec.verb, granted);
+    if (!fam || fam->apply != coop::prop_act_families::Apply::HostRun) return;
+    if (fam->onReply) fam->onReply(rec.eid, rec.verb, granted);
+    if (fam->onReplyBytes) fam->onReplyBytes(rec.eid, rec.verb, granted, static_cast<uint8_t>(granted ? p.detail : 0), static_cast<uint8_t>(granted ? p.count : 0));
 }
 
 // A refusal's line: the host's hint carries it when it came ahead of the reply (the same request number), and the asker's own
 // line says it when it did not.
 void ShowRefusalUnlessHinted(const coop::net::PropActReplyPayload& p) {
     if (p.reason < coop::net::kPropActReasons) ++g_refused[p.reason];
-    if (!coop::requester_feedback::HintShownFor(coop::prop_act_lines::RefusalSeq(p.id))) ShowRefusal(p.reason);
+    if (!coop::requester_feedback::HintToldFor(coop::prop_act_lines::RefusalSeq(p.id))) ShowRefusal(p.reason);
 }
 
 // The reply to a wanted-state ask, matched by its own id: only the newest ask for a target is in the table (a superseded id is
@@ -319,7 +331,7 @@ void OnWantedReply(std::vector<Pending>& wanted, std::vector<Pending>::iterator 
     wanted.erase(w);
     if (action == internal::ReplyAction::BadReason) ShowBadReason();
     else if (action == internal::ReplyAction::Refused) ShowRefusalUnlessHinted(p);
-    NotifyFamily(rec, action == internal::ReplyAction::Granted);
+    NotifyFamily(rec, action == internal::ReplyAction::Granted, p);
 }
 
 }  // namespace
@@ -342,12 +354,12 @@ void OnReply(const coop::net::PropActReplyPayload& p) {
         return;
     case internal::ReplyAction::BadReason:
         ShowBadReason();
-        NotifyFamily(g_rec, false);
+        NotifyFamily(g_rec, false, p);
         Close();
         return;
     case internal::ReplyAction::Refused:
         ShowRefusalUnlessHinted(p);
-        NotifyFamily(g_rec, false);
+        NotifyFamily(g_rec, false, p);
         Close();
         return;
     case internal::ReplyAction::Granted:
@@ -358,7 +370,7 @@ void OnReply(const coop::net::PropActReplyPayload& p) {
         // The host applied at the grant, or ran the verb itself: no replay, no commit.
         if (const auto* fam = coop::prop_act_families::Find(g_rec.family);
             g_rec.row == kFamily && fam && fam->apply != coop::prop_act_families::Apply::AtCommit) {
-            NotifyFamily(g_rec, true);
+            NotifyFamily(g_rec, true, p);
             Close();
             return;
         }

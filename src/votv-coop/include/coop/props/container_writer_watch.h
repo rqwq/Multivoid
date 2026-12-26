@@ -14,19 +14,15 @@ namespace coop::net { class Session; }
 
 namespace coop::props::container_writer_watch {
 
-// Hands the watch the session its callbacks read the role and the connection from.
+// Hands the watch the session its callbacks read the role and the connection from, and registers the watches once.
 void Install(coop::net::Session* session);
-
-// Registers the watches until the gate has taken them; one failure line per process. The name
-// resolve itself (script_gate::ResolvePendingNames) belongs to the caller's tick. Game thread.
-void Tick();
 
 // Session end: the first-entry latch is per session.
 void OnDisconnect();
 
 // Read and clear the takeObj-in-flight latch, armed at the dispatch edge.
 // prop_drop_intent::OnClientFinishSpawn consumes it to mark the extracted item's spawn as a
-// container extraction. One-shot by exchange; also reached on a task-graph worker.
+// container extraction. One-shot by exchange.
 bool TakeObjInFlight();
 
 // Has the addObject/takeObj watch fired on this peer at least once? A dev instrument's verdict

@@ -16,13 +16,13 @@ entities are named, and how a join works. Each subsystem has its own page for th
 
 ```
 coop/          gameplay and network: elements, sync lanes, sessions, players, the wire protocol
-ui/            what the player sees: the menus, the server browser, the HUD, the F1 overlay
+ui/            what the player sees: the menus, the server browser, the HUD, the Tools window
 harness/       boot glue and the scripted test scenarios
 -------------- the API boundary: headers in include/ ---------------------------------------
 ue_wrap/       the engine wrapper: reflection, signatures, hooks, the game-thread pump, and one
                wrapper per engine or game class. No network, gameplay or co-op state
 loader/        start_mod() and uninstall_mod(), the two functions UE4SS calls
-third_party/   MinHook (the detour), GameNetworkingSockets (transport), Dear ImGui, Opus
+third_party/   MinHook (the detour), GameNetworkingSockets (transport), Opus
                Unreal Engine 4.27 + Voices of the Void, unmodified
 ```
 
@@ -44,8 +44,8 @@ binary loads on every version that honours the `start_mod()` contract.
 |---|---|
 | Reflection: `GUObjectArray`, `GNames`, `ProcessEvent` | resolved by the mod's own signature scan (`ue_wrap/core/sig_scan`, `ue_wrap/core/reflection`); the algorithms are ported from UE4SS with attribution |
 | Function hooking | a MinHook detour on `ProcessEvent` (`ue_wrap/core/pe_detour`, `ue_wrap/core/hook`) with a relay that composes with UE4SS's own detour; a second detour on the VM's script loop, the one function every Blueprint body runs through (`ue_wrap/core/script_gate`); per-function native hooks (`ue_wrap/core/ufunction_hook`) |
-| Game-thread context | a posted-task pump (`ue_wrap/core/game_thread`); engine calls happen only there |
-| UI | the mod's own vendored Dear ImGui for the overlay; native UMG widgets built through reflection for the menus |
+| Game-thread context | the mod's frame, after the game world's tick (a detour of `UWorld::Tick`, `ue_wrap/core/world_tick`): a posted-task queue and the frame's callback (`ue_wrap/core/game_thread`); engine calls happen on the game thread only `[?]` |
+| UI | native UMG widgets built through reflection for what the mod draws; the engine's present is hooked only for a developer's frame counters (`coop/dev/presented_frame`) `[?]` |
 | The SDK | a header dump of the game's classes per game version; the offsets the mod relies on live in `ue_wrap/core/sdk_profile` |
 
 A DLL in the game's process can reach everything. The reflected surface covers most of it: every
@@ -58,8 +58,8 @@ explored during development; none of it ships.
 ## Who owns what: the authority model
 
 Three concepts, taken from MTA:SA. An **element** is a synced thing with a stable id. Its
-**syncer** is the one peer allowed to author changes to it. The **arbiter** assigns syncers and
-validates every inbound write; today the arbiter is the host's game process. The invariant that
+**syncer** is the one peer allowed to author changes to it. The **host's game process** assigns syncers and
+validates every inbound write. The invariant that
 everything else follows from:
 
 > An inbound write is applied only if its sender is the element's current syncer. Authority is
@@ -77,15 +77,15 @@ Which peer owns a piece of state is decided by the first matching row:
 
 Four rules ride on that table. The side that is suppressed is always the client-side producer,
 never the receiver: a receive-side gate turns a cheat fix into a loss defect, because the client's
-legitimate action then produces state the arbiter never learns of. An intent names what, never
-what it costs. If the arbiter cannot hook the trigger, the intent points at an artifact the
-arbiter can resolve (a shop purchase leaves an order row; the host prices the row). And the host
+legitimate action then produces state the host never learns of. An intent names what, never
+what it costs. If the host cannot hook the trigger, the intent points at an artifact the
+host can resolve (a shop purchase leaves an order row; the host prices the row). And the host
 may cheat: it is the definition of truth for its own world, so every bound, clamp and
 plausibility check is client-scoped, and a check applied to the host is a bug.
 
 Where the intent rule stops: continuous, locally predicted state (a round trip through the
-arbiter feels wrong, so the syncer is the acting peer and the arbiter validates); outcomes the
-arbiter cannot reproduce (the intent carries the outcome and the arbiter validates it instead of
+host feels wrong, so the syncer is the acting peer and the host validates); outcomes the
+host cannot reproduce (the intent carries the outcome and the host validates it instead of
 re-simulating); replays that would double an effect another lane already carries (every lane says
 what the client re-applies and what it must not); and per-peer state that is not shared at all.
 
@@ -102,15 +102,16 @@ pawn, so animation, IK, footsteps and the held item come from the engine's own s
 Peer traffic runs on GameNetworkingSockets (Valve's UDP library, vendored), encrypted end to end.
 Two topologies share one session code path, chosen in `coop/net/session_start`: a direct listen
 on a port (a LAN, or a forwarded port), and NAT traversal brokered by the master server's
-signaling, with TURN as the fallback. A session is a host plus up to fifteen clients (`kMaxPeers`, sixteen
-players, in `coop/player/slot_count.h`); clients talk only to the host, and the host relays what
+signaling, with TURN as the fallback. A session seats up to fifty players, the host included (`kMaxPeers`, in
+`coop/player/slot_count.h`; the host's limit is a slider from 2 to 50); clients talk only to the host, and the host relays what
 the other clients need. A dedicated net thread drives the sockets; the game thread sees pose
 slots and a reliable inbox.
 
 One connection carries two kinds of traffic, split by reliability rather than by transport:
 
 - **Unreliable streams**, sent with no delay and freely dropped: the pose snapshot and the other
-  per-tick state streams (`MsgType`, fifteen kinds), plus voice. State streams keep the newest value.
+  per-tick state streams (`MsgType`, fifteen kinds), plus voice. State streams keep the newest value
+  ([motion.md](motion.md)).
 - **The reliable ordered channel**: every discrete event and state change, routed by
   `ReliableKind` (over a hundred kinds, from Join and Chat to the prop, container, workstation
   and vehicle lanes). Routing is `coop/dispatch/`: one drain and eleven family routers, each owning
@@ -127,8 +128,8 @@ refuses, and the packet header is the backstop.
 
 ## Identity
 
-**Peers.** Every install holds an Ed25519 keypair in a key file in the mod's own folder,
-bound to the machine it was made on and under a private access list
+**Peers.** Every mod folder holds an Ed25519 keypair in a key file
+sealed to the Windows install it was made on and under a private access list
 (`coop/net/peer_identity`); the public key *is*
 the peer's network identity, and the id the master server and the per-player inventory store
 use is derived from it. A name proves nothing by itself, so before a host spends
@@ -177,7 +178,7 @@ explicitly:
    (`coop/session/subsystems`): the snapshot bracket of every synced element, a true-up for
    whatever moved since the save was written; then each state lane's current state; then the
    per-lane seeds for the lines broadcast during the load window (`coop/session/join_seed`).
-6. **Ready.** The joiner is placed, the loading screen lifts, and the per-tick streams take over.
+6. **Ready.** The joiner is placed, the join's cover lifts, and the per-tick streams take over.
 
 Mid-activity join is always handled (principle 8): a peer joining mid-event, mid-download,
 mid-drive or mid-anything converges to the host's current state, and a lane is not done until its
@@ -235,6 +236,10 @@ through (in 59.0.3071.15, the `+0x241D8` call, then the `+0x241E0` store), so a 
 between calls a null pointer: the crash at game start that the dumps show in the boot thread's hook
 installs `[V]`. That the lock ends it is `[RD]` until enough boots have run without it.
 
+So a detour every player runs with is installed at the loader's call, never in a world. The save detour used to go in with the first world, and
+in 1,448 logged installs it took ten seconds or more four times, 26 at most, on a loaded PC; in two of those a joining
+client had lost its host by the end of it `[V]`.
+
 Three targets need more: `ProcessEvent`, the VM's script loop and `AActor::EndPlay`, which UE4SS
 detours as well. Two things make that safe.
 
@@ -262,20 +267,6 @@ absolute pointer slot — a follower resolves it onto that slot and clobbers it.
 shared target is therefore rewritten to a non-branching `MOV RAX, imm64 ; JMP RAX` form before it
 is enabled: the follower stops at the MOV and hooks the relay itself, absolute-jump semantics are
 unchanged, and the two detours compose.
-
-## Where the authority is going
-
-The arbiter is the host's game process today, so it can read the engine whenever it wants, and
-the lanes that derive their canonical state by reading the engine are the ones that cannot leave
-that process. The destination ([roadmap.md](roadmap.md), phase 2) is an arbiter in its own
-process: spawned as a child when hosting from in-game, launched by hand for a dedicated box,
-physically the same binary, never reading the engine. The rule it is built around: **the arbiter
-holds values and anchors; the engine holds only what has a world-dependent rate.** An accumulator
-is never streamed, it is anchored: store the start stamp once and let every peer compute the
-value, which is how MTA's clock works. That makes divergence impossible and late join free, and it
-is valid only while the accumulator's rate is constant. The blob-then-overlay join already exists;
-the arbiter becomes the party holding both halves, and how often the save must be re-donated by a
-live game is the inverse of how much of the world the arbiter's own record covers.
 
 ## The principles, and why
 

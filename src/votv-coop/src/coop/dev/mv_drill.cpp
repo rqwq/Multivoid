@@ -136,8 +136,7 @@ constexpr Step kC3[] = {{Kind::Send, "mv user " MVD_HOST " permission set multiv
 constexpr Step kC4[] = {{Kind::Send, "mv user " MVD_HOST " permission set mvdrill.delegate true",
                          "Done: /mv user " MVD_HOST " permission set mvdrill.delegate true", false}};
 constexpr Step kC5[] = {{Kind::Send, "mv group staff permission set x.y true",
-                         "You do not have permission for /mv group permission set "
-                         "(multivoid.mv.group.permission.set).", false}};
+                         "The host has not given you this: /mv group permission set.", false}};
 constexpr Item kClientItems[] = {MVD_ITEM(kC1), MVD_ITEM(kC2), MVD_ITEM(kC3), MVD_ITEM(kC4), MVD_ITEM(kC5)};
 
 enum class Phase : uint8_t { Init, Waiting, Running, Done };
@@ -171,7 +170,7 @@ void Observe(std::string_view line) {
 
 void Finish() {
     g_phase = Phase::Done;
-    if (g_installed) CS::SetReplyObserver(nullptr);
+    if (g_installed) CS::RemoveReplyObserver(&Observe);
     g_installed = false;
 }
 
@@ -336,14 +335,8 @@ void WaitHost(coop::net::Session* s) {
         FailPlain("net.server is empty");
         return;
     }
-    g_dir = std::filesystem::path(coop::server_profile::ServersDir()) /
-            std::wstring(server.begin(), server.end()) / L"permissions";
+    g_dir = std::filesystem::path(coop::server_profile::ServerDir(server)) / L"permissions";
     StartScript();
-}
-
-bool OtherDrillOn() {
-    return coop::config::ResolveEnum(::coop::config_registry::rows::command_drill) != "off" ||
-           coop::config::ResolveEnum(::coop::config_registry::rows::settings_drill) != "off";
 }
 
 void ClearLists() {
@@ -364,12 +357,8 @@ void Tick(coop::net::Session* session) {
     switch (g_phase) {
     case Phase::Init:
         SetRole(session->role() == coop::net::Role::Host);
-        if (OtherDrillOn()) {
-            FailPlain("another drill holds the reply observer");
-            return;
-        }
         ClearLists();
-        CS::SetReplyObserver(&Observe);
+        CS::AddReplyObserver(&Observe);
         g_installed = true;
         g_phase = Phase::Waiting;
         return;
@@ -391,7 +380,7 @@ void Tick(coop::net::Session* session) {
 }
 
 void OnDisconnect() {
-    if (g_installed) CS::SetReplyObserver(nullptr);
+    if (g_installed) CS::RemoveReplyObserver(&Observe);
     g_installed = false;
     g_phase = Phase::Init;
     ClearLists();

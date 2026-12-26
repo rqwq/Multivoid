@@ -11,6 +11,7 @@
 #pragma once
 
 #include "coop/net/session.h"
+#include "coop/net/skin_record.h"
 
 #include <cstdint>
 #include <string>
@@ -23,9 +24,13 @@ namespace coop::player_handshake {
 // would accept.
 inline constexpr size_t kNickMaxChars = 20;
 
-// SanitizeNickname's own trims, asserted at boot: a non-idempotent sanitizer shows one name on the
-// host and another on every client.
+// SanitizeNickname's composing and trims, asserted at boot: a non-idempotent sanitizer shows one
+// name on the host and another on every client.
 bool RunNicknameSanitizerSelftest();
+
+// Each real builder's bytes of the player-choice packets, the roster row and the Join run through their own receive
+// check at boot: a check stricter than its builder would refuse an honest packet.
+bool RunBuilderRoundTripSelftest();
 
 // Set the local player's requested display name, what the person typed in the browser or the
 // ini, sanitized on the way in by the sanitizer that also runs on inbound peer names. Also sets
@@ -59,28 +64,15 @@ const std::string& GuidForSlot(int slot);
 // directory. Used at the wire boundary and in the path builder. Pure; any thread.
 bool IsValidGuid(const std::string& guid);
 
-// The skin name peer `slot` announced (a Join field or a SkinChange); empty until known, in
-// which case the puppet spawns with the native body and is re-skinned when the name lands.
+// Announce the local player's skin record mid-session: client to host, host to every ready
+// client. The at-join announce needs no call; the Join builder reads local_body::LocalSkinRecord.
 // Game thread only.
-const std::string& SkinForSlot(int slot);
+void AnnounceLocalSkin(coop::net::Session& session, const coop::net::SkinRecord& record);
 
-// [dev], for the a1 drill alone (game thread): the "<nick> changed skin to <skin>" lines this peer has said, and the ones the
-// host's chat.skin_changes or this player's own ui.chat.skin_changes held back.
-struct SkinLineCounts {
-    uint32_t shown;
-    uint32_t hidden;
-};
-SkinLineCounts DevSkinLines();
-
-// Announce the local player's skin change mid-session: client to host, host to every ready
-// client. The at-join announce needs no call; the Join builder reads local_body::LocalSkinName.
-// Game thread only.
-void AnnounceLocalSkin(coop::net::Session& session, const std::string& name);
-
-// Handle a delivered SkinChange ([u8 slot][u8 len][name]). Host: the sender must match the
-// slot; an unchanged name costs a compare, and a changed one is stored, applied to the slot's
-// puppet and re-sent to the other clients at the kind's pace, the newest kept past it (TickPrefs).
-// Client: host-only sender, stored, applied. True when recognised.
+// Handle a delivered SkinChange ([u8 slot][skin record]). Host: the sender must match the
+// slot; an unchanged record costs a compare, and a changed one is stored (coop/player/skin_shown puts
+// what it shows on the puppet) and re-sent to the other clients at the kind's pace, the newest kept
+// past it (TickPrefs). Client: host-only sender, stored. True when recognised.
 bool HandleSkinChange(coop::net::Session& session,
                       const coop::net::Session::ReliableMessage& msg);
 
@@ -89,10 +81,15 @@ bool HandleSkinChange(coop::net::Session& session,
 void AnnounceLocalNameplate(coop::net::Session& session, bool visible);
 
 // Handle a delivered NameplateChange ([u8 slot][u8 visible]). Host: sender-checked, then as the
-// skin: a changed value stored and re-sent at the kind's pace; client: host-only sender, stored.
+// skin: a changed ask stored and conformed at the kind's pace; client: host-only sender, stored.
 // True when recognised.
 bool HandleNameplateChange(coop::net::Session& session,
                            const coop::net::Session::ReliableMessage& msg);
+
+// Host: `slot`'s plate is drawn hidden only while its player asked for that and holds multivoid.plate.hide
+// (no proved id yet: shown). A drawn value that changes is stored and sent to the others; else nothing
+// happens. Called where the ask arrives and where the player's rights are computed again. Game thread.
+void ConformPlate(coop::net::Session& session, int slot);
 
 // Announce the local nick colour mid-session, the same shape; packed 0 resets to the default.
 // The at-join state rides the [has][r][g][b] field of the Join. Game thread only.
@@ -102,6 +99,19 @@ void AnnounceLocalNickColor(coop::net::Session& session, uint32_t packed);
 // when recognised.
 bool HandleNickColorChange(coop::net::Session& session,
                            const coop::net::Session::ReliableMessage& msg);
+
+// The net.nick row changed: a rename in a session applies now (Ghezra/Multivoid issue 94). The host arbitrates its own
+// name and the roster row carries it; a client asks the host with a NickChange. Install stores the session and subscribes
+// the row once. Game thread.
+void InstallNickRow(coop::net::Session* session);
+
+// Handle a delivered NickChange ([u8 slot][u8 len][name]): on the host the forgery guard, then the name arbitrated, stored
+// on the ledger row and its line said, at the skin's pace. A client never takes one. True when recognised.
+bool HandleNickChange(coop::net::Session& session, const coop::net::Session::ReliableMessage& msg);
+
+// The "<old> is now known as <new>" chat line, said by the host on a rename it applied and by a client when a roster row
+// changes a known name. Game thread.
+void PushRenamedLine(const std::wstring& was, const std::wstring& now);
 
 // Reset the per-slot caches; called from event_feed's session start, so a stop and start in one
 // process sees clean state.
@@ -127,6 +137,12 @@ uint32_t JoinsAnswered(int slot);
 // Host: the SkinChange, NameplateChange or NickColorChange values applied for `slot`'s occupant (stored and
 // re-sent); cleared with the occupant. The hostile drill's keep_latest arm reads it. Game thread.
 uint32_t PrefApplies(int slot, net::ReliableKind kind);
+
+// Host: the SkinChange, NameplateChange or NickColorChange packets of `slot`'s occupant refused (a size, a slot, a flag,
+// a name length, a name, a slot not its own), and the answers sent it with the host's value; cleared with the occupant.
+// The hostile drill's prefs_malformed arm reads them. Game thread.
+uint32_t PrefRefusals(int slot, net::ReliableKind kind);
+uint32_t PrefAnswers(int slot, net::ReliableKind kind);
 
 // Each tick after the roster reconcile and before the drain (event_feed::Update): the display prefs' refusal log
 // is flushed, and on the host a client's newest skin, nameplate or nick colour change that arrived past its budget
@@ -199,8 +215,8 @@ void BroadcastRosterFromHost(coop::net::Session& session,
 bool HandleRosterRow(coop::net::Session& session,
                         const coop::net::Session::ReliableMessage& msg);
 
-// Re-assert every live puppet's ledger skin on a 2 s throttle. ApplySkin early-outs when
-// already applied, so a converged slot costs one string compare, and a puppet whose apply
+// Re-decide what each slot shows (coop/player/skin_shown) on a 2 s throttle. ApplySkin early-outs when
+// already applied, so a converged slot costs a few string compares, and a puppet whose apply
 // deferred (the pak still mounting during the join window) heals instead of wearing the wrong
 // body all session. Game thread.
 void TickSkinConverge();

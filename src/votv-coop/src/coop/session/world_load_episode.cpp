@@ -9,7 +9,7 @@
 #include "coop/net/session.h"
 #include "coop/session/save_replay_watch.h"
 
-#include "coop/creatures/npc_sync.h"          // IsAllowlistedClass (the NPC load tail)
+#include "coop/creatures/creature_class.h"    // IsCreature (the NPC load tail)
 #include "coop/props/prop_element_tracker.h"  // HasSeededOnce / InPurgeEpisode (purge-aware progress)
 #include "coop/props/prop_lifecycle.h"        // IsPerPlayerPropClass
 #include "ue_wrap/core/cached_obj_ref.h"
@@ -31,9 +31,8 @@ namespace R = ue_wrap::reflection;
 
 namespace {
 
-// g_inEpisode is atomic: Arm() runs on the harness timeline thread, the destroy seam reads on the
-// game thread, and the roll census tags records from ProcessEvent worker threads. Advisory, so
-// staleness is fine.
+// g_inEpisode is atomic: Arm() runs on the harness timeline thread and the destroy seam reads on the
+// game thread. Advisory, so staleness is fine.
 std::atomic<bool> g_inEpisode{false};
 
 // A world change's replay must return within this. MTA's constants bound the connect and the
@@ -164,14 +163,14 @@ struct TailWalk_ {
 int CountLoadTailUnsettled_() {
     // The object index lists each class's instances, so the census reads the two populations' own classes: a
     // few thousand objects, where the array holds a couple of hundred thousand (about 35 ms a walk, and the
-    // probe needs ten in a row: the stutter a joiner felt once its loading screen dropped). While the index
+    // probe needs ten in a row: the stutter a joiner felt once its join cover dropped). While the index
     // trails the engine its membership is not the array's, and the array is walked as before.
     if (ue_wrap::object_index::IsSeeded() && ue_wrap::object_index::Backlog() == 0) {
         TailWalk_ walk{0, 0, TailKind::Keyed};
         ue_wrap::object_index::ForEachClass([](void* ctx, void* cls, void* /*anyInstance*/) {
             TailWalk_* w = static_cast<TailWalk_*>(ctx);
             // (a) before (b), as the array walk tests them: an unresolved allowlist degrades to prop-only.
-            if (coop::npc_sync::IsAllowlistedClass(cls)) w->kind = TailKind::Npc;
+            if (coop::creature_class::IsCreature(cls)) w->kind = TailKind::Npc;
             else if (ue_wrap::prop::IsClassKeyedInteractable(cls)) w->kind = TailKind::Keyed;
             else if (ue_wrap::prop::IsClassBuildPiece(cls)) w->kind = TailKind::Piece;
             else return;
@@ -193,7 +192,7 @@ int CountLoadTailUnsettled_() {
         void* cls = R::ClassOf(obj);
         // (a) The allowlisted-NPC load tail, then (b) the keyless-prop load tail, then (c) the building pieces.
         // Lineage tests first, so the name and liveness reads run only for the few that pass.
-        if (coop::npc_sync::IsAllowlistedClass(cls)) unsettled += TailTerm_(obj, TailKind::Npc);
+        if (coop::creature_class::IsCreature(cls)) unsettled += TailTerm_(obj, TailKind::Npc);
         else if (ue_wrap::prop::IsClassKeyedInteractable(cls)) unsettled += TailTerm_(obj, TailKind::Keyed);
         else if (ue_wrap::prop::IsClassBuildPiece(cls)) {
             const int term = TailTerm_(obj, TailKind::Piece);
@@ -271,7 +270,7 @@ void ArmQuiesceProbe(const char* reason) {
 }
 
 void InstallReplayWatch(coop::net::Session& session) {
-    save_replay_watch::Drive(session, AwaitingSaveReplay());
+    save_replay_watch::Install(session);
 }
 
 bool RequestWorldChangeProbe() {

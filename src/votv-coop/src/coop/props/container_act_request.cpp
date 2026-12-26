@@ -3,7 +3,7 @@
 #include "coop/props/container_act_request.h"
 #include "coop/props/container_act_request_internal.h"
 
-#include "coop/comms/chat_feed.h"
+#include "coop/notice/hint_feed.h"
 #include "coop/element/registry.h"
 #include "coop/net/blob_chunks.h"
 #include "coop/net/net_clock.h"
@@ -76,6 +76,7 @@ Latch g_latch;
 uint32_t g_takeDoneUnread = 0;   // takes committed done although the press's count could not be read back
 uint32_t g_staleGrantAborts = 0; // grants aborted for their age instead of replayed
 uint8_t g_lastRefusal = 0;       // the reason of the refusal of the open or last ask, 0 when none
+void (*g_equipGranted)() = nullptr;
 bool g_holdReplay = false;       // dev (dev:: below): a take's or a put's grant parks its replay
 bool g_doubleAbort = false;      // dev: a take's abort commit is sent twice
 dev::Take g_lastTake;            // the last take's commit as it was sent; the drills read it
@@ -89,6 +90,7 @@ struct Expired {
     uint16_t id = 0;
     uint32_t eid = 0;
     uint64_t atMs = 0;
+    uint8_t family = 0;   // an Equip holds nothing on the host: its late grant takes no abort
 };
 
 // A commit the transport refused stays at the head and is sent again, so the host's hold is always ended. The order of
@@ -112,10 +114,11 @@ std::deque<QueuedCommit> g_commits;
 
 // ---- the lines ------------------------------------------------------------------------------------------------
 
-// A line is shown at most once per kind per window.
+// A line is shown at most once per kind per window: the hint feed's own dedupe holds only while its row stands, and a player whose
+// popups are off reads these in the chat, which has none.
 enum Line : size_t { kLineGone, kLineReach, kLineNoSpace, kLineLocked, kLineRefused, kLineQueueFull, kLineCantNow,
                      kLineNotAsked, kLineNotReady, kLineLapsed, kLineBusy,
-                     kLineEmptyFirst, kLineCount };
+                     kLineEmptyFirst, kLineCannotCarry, kLineNotNow, kLineDead, kLineCount };
 constexpr uint64_t kShowEveryMs = 5000;
 uint64_t g_shownAt[kLineCount] = {};
 bool g_shown[kLineCount] = {};
@@ -125,7 +128,7 @@ void Show(Line which, const char* line) {
     if (g_shown[which] && now - g_shownAt[which] < kShowEveryMs) return;
     g_shown[which] = true;
     g_shownAt[which] = now;
-    coop::chat_feed::Push(std::string(line), coop::chat_feed::Keep::Transient);
+    coop::hint_feed::Say(std::string(line), coop::hint_feed::Kind::Refusal);
 }
 
 // The reply refused the open act: when it is a put, dev::LastPut says so.
@@ -166,6 +169,15 @@ void ShowRefusal(uint8_t reason) {
         return;
     case ContainerActReason::Lapsed:
         Show(kLineLapsed, l10n::T("Try again in a moment."));
+        return;
+    case ContainerActReason::CannotCarry:
+        Show(kLineCannotCarry, l10n::T("That backpack can't be carried over; it stays where it is."));
+        return;
+    case ContainerActReason::NotNow:
+        Show(kLineNotNow, l10n::T("That backpack can't be taken right now; try again in a moment."));
+        return;
+    case ContainerActReason::Dead:
+        Show(kLineDead, l10n::T("You can't do that while you are down."));
         return;
     case ContainerActReason::WrongFamily:
     case ContainerActReason::Granted:
@@ -290,7 +302,10 @@ namespace {
 void NoteStale(const coop::net::ContainerActReplyPayload& p) {
     const auto it = std::find_if(g_expired.begin(), g_expired.end(), [&](const Expired& e) { return e.id == p.id; });
     if (it == g_expired.end()) return;
-    if (p.granted == 1 && p.reason == 0) SendCommit(it->id, it->eid, 0);
+    if (p.granted == 1 && p.reason == 0 && static_cast<ContainerActFamily>(it->family) != ContainerActFamily::Equip)
+        SendCommit(it->id, it->eid, 0);
+    // The expiry of an equip said nothing, so a refusal that comes later is shown.
+    if (p.granted == 0 && static_cast<ContainerActFamily>(it->family) == ContainerActFamily::Equip) ShowRefusal(p.reason);
     g_expired.erase(it);
 }
 
@@ -484,12 +499,11 @@ struct Watch {
 std::vector<Watch> g_watches;   // the take's, then the put seats': filled by the first Install
 bool g_watchesSettled = false;
 
-// Says once per watch whether the gate took it. The names resolve on the game thread, so a tick drives them.
+// Says once per watch whether the gate took it. A refusal is final: nothing asks again.
 void SettleWatches() {
     if (g_watchesSettled || g_watches.empty()) return;
     bool registered = false;
     for (const Watch& w : g_watches) registered = registered || w.state == WatchState::Registered;
-    if (registered) sg::ResolvePendingNames();
     bool open = false;
     for (Watch& w : g_watches) {
         if (w.state == WatchState::Settled) continue;
@@ -498,12 +512,10 @@ void SettleWatches() {
         } else if (w.state == WatchState::Registered && sg::NameWatchLive(w.row, w.tag)) {
             w.state = WatchState::Settled;
             UE_LOGI("container_act: watch %ls.%ls live", w.row.Class(), w.row.Name());
-        } else if (w.state == WatchState::Refused || sg::NameWatchSettled(w.row, w.tag)) {
+        } else {
             w.state = WatchState::Settled;
             UE_LOGE("container_act: the %ls.%ls watch did not register -- a client's act on a shared container runs "
                     "unasked", w.row.Class(), w.row.Name());
-        } else {
-            open = true;
         }
     }
     g_watchesSettled = !open;
@@ -549,9 +561,10 @@ void Tick() {
     if (waited < container_act_state::kReplyWaitMs) return;
     UE_LOGI("container_act: request id %u eid %u expired after %llu ms", static_cast<unsigned>(g_rec.id),
             static_cast<unsigned>(g_rec.eid), static_cast<unsigned long long>(waited));
-    g_expired.push_back(Expired{g_rec.id, g_rec.eid, now});
+    g_expired.push_back(Expired{g_rec.id, g_rec.eid, now, g_rec.family});
     coop::props::container_contents_sync::ForgetApplied(g_rec.eid);
-    ShowNotAsked();
+    // An equip takes no commit: the host may still grant it, and the pack then comes all the same.
+    if (static_cast<ContainerActFamily>(g_rec.family) != ContainerActFamily::Equip) ShowNotAsked();
     Close();
 }
 
@@ -583,8 +596,9 @@ void OnReply(const coop::net::ContainerActReplyPayload& p) {
         Close();
         return;
     case internal::ReplyAction::Granted:
-        // The take and the put-record families replay; any other family has no replay yet, so its grant is answered
-        // with an abort: the host's hold is ended, not kept.
+        // The take and the put-record families replay. An equip's grant opened no hold and takes no commit: the pack comes
+        // by the profile stream. Any other family has no replay yet, so its grant is answered with an abort: the host's
+        // hold is ended, not kept.
         switch (static_cast<ContainerActFamily>(g_rec.family)) {
         case ContainerActFamily::Take:
             g_rec.grantedMs = coop::net::NowMs();
@@ -601,6 +615,9 @@ void OnReply(const coop::net::ContainerActReplyPayload& p) {
             }
             ReplayPut();
             break;
+        case ContainerActFamily::Equip:
+            if (g_equipGranted) g_equipGranted();
+            break;
         default:
             SendCommit(g_rec.id, g_rec.eid, 0);
             break;
@@ -609,6 +626,8 @@ void OnReply(const coop::net::ContainerActReplyPayload& p) {
         return;
     }
 }
+
+void SetEquipGranted(void (*granted)()) { g_equipGranted = granted; }
 
 void OnDisconnect() {
     Close();

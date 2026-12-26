@@ -26,8 +26,8 @@
 namespace coop::prop_key_index {
 
 // The watches and the object-index listener, registered once: harness::Start posts it as the first
-// game-thread task, and the frame tail and a session's seed call it again to drive the watches' names to
-// resolve. A latched read after that.
+// game-thread task, and the frame tail and a session's seed call it again until the watches are taken.
+// A latched read after that.
 void Install();
 
 // The session's edges. Begin when the session takes the script gate: the store is seeded from the object
@@ -46,7 +46,7 @@ void Tick();
 enum class Read : uint8_t { Hit, Miss, Pending };
 
 // The family of keyed actors a holder belongs to. Prop is the index's own: a prop_C and the trash pile, each
-// with its key field. Building is a lane registered with RegisterLane: the nail, wall, unfinished wall and poster,
+// with its key field. Building is a lane registered with RegisterLane: the nail, wall, unfinished wall, poster and rug,
 // which keep their key in actor_save's field. Resolve and Find read the Prop lane; ResolveIn and FindIn read the
 // lane named; AnotherHolder reads every lane.
 // Count is the number of lanes, never a lane itself.
@@ -59,7 +59,8 @@ enum class Lane : uint8_t { Prop, Building, Count };
 void RegisterLane(Lane lane, bool (*isClass)(void* cls), uint64_t (*epoch)());
 
 // The live actor of the current world that holds `key` in the Prop lane, the lowest slot of those that do; a
-// child actor and a player's hand are never one. `out` is set on Hit only.
+// player's hand is never one, nor a child actor the prop lanes leave out (coop/props/named_child). `out` is set on
+// Hit only.
 Read Resolve(const std::wstring& key, void** out);
 
 // Resolve for a lane named.

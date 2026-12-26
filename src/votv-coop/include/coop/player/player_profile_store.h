@@ -1,18 +1,16 @@
 // coop/player/player_profile_store.h -- where the HOST keeps each player's profile blob: the newest
 // one in memory, and a copy on disk that is cut only when the host's world is saved.
 //
-// A profile and the world are two halves of one state. An item a player pockets leaves the world
-// and enters the profile, so a disk profile NEWER than the saved world holds that item twice after
-// a host restart, and an OLDER one loses what the player dropped. So a profile goes to disk as it
-// stood when the saved world was GATHERED, and at no other moment: not on a disconnect, not on
-// shutdown, not on a timer. A host that quits without saving reverts its world to the last save,
-// and the profiles revert with it. docs/players.md has the whole account.
+// A profile and the world are two halves of one state: a disk profile newer than the saved world holds
+// a pocketed item twice after a host restart, an older one loses what the player dropped. So a profile
+// goes to disk as it stood when the saved world was GATHERED, and at no other moment; a host that quits
+// without saving reverts world and profiles together (docs/players.md).
 // MTA saves an account when it changed and 15 s have passed, and at quit (CAccountManager.cpp):
 // its world is not persisted, so its accounts have nothing to stay consistent WITH; ours has.
-// The file is <mod data dir>/coop_players/<save slot>/<guid>.json, keyed per save slot. The blob is
-// opaque here (coop/items/inventory_wire owns its layout); the file wraps it in a magic, an FNV
-// hash, a nick and a last-seen time. A GUID that is not exactly 32 hex characters never becomes a
-// path component. Game thread: the memory half has no lock.
+// The file is coop_players/<save slot>/<guid>.json, keyed per save slot, in the mod's folder. The blob
+// is opaque here (coop/items/inventory_wire owns its layout), wrapped in a magic, an FNV hash, a nick
+// and a last-seen time. A GUID that is not exactly 32 hex characters never becomes a path component.
+// Game thread: the memory half has no lock.
 
 #pragma once
 
@@ -28,7 +26,8 @@ namespace coop::player_profile_store {
 std::string NickForJson(const std::wstring& nick);
 
 // What a Put did with a blob. Stored: `blob` is now the newest profile of the GUID. Same: it was byte-identical to the one held,
-// which costs nothing at the next cut. Quarantined: the GUID's stored profile did not read, so nothing of theirs is held.
+// which costs nothing at the next cut. Quarantined: the GUID's stored profile did not read and
+// could not be moved aside, so nothing of theirs is held.
 // InvalidGuid: the GUID is not 32 hex characters.
 enum class PutOutcome : uint8_t { Stored, Same, Quarantined, InvalidGuid };
 
@@ -67,9 +66,19 @@ enum class Found { Yes, Absent, Unreadable };
 Found Get(const std::string& guid, std::vector<uint8_t>& outBlob);
 
 // This player's stored profile did not read, or was written by a build this one cannot parse.
-// Nothing of theirs is held or written for the rest of this hosted world, so the files stay as
-// they are for recovery: a starter kit streamed back must not overwrite them.
-void Quarantine(const std::string& guid);
+// Its files are renamed to <name>.unread-<epoch seconds> beside the set, for recovery by hand, and the
+// player starts a new profile that is kept as any other. A set-aside file remains in the folder it was found
+// in: the set's copy to another slot and both removals of a set's files never copy it and never delete it.
+// When a file cannot be renamed (another program holds it), both normally keep their names, and nothing of theirs is
+// held or written for the rest of this hosted world: a starter kit streamed back must not overwrite what is
+// there. Returns what the host is told of it, translated: a format whose %1$s is the player's name.
+const char* Quarantine(const std::string& guid);
+
+// Keeps the stored profile of `guid`, as it stands, beside the one about to replace it, as <guid>.v3.json, or, when that
+// name holds another profile or does not read, as <guid>.v3-<8 hex of the blob's hash>.json. A copy is never overwritten,
+// never read back as a profile, removed only by ForgetSlot, and taken along when the set moves to another slot. A world
+// with no file has none to keep: true. False when no copy holds it (said once per guid): nothing may replace the profile.
+bool KeepOriginal(const std::string& guid);
 
 // At a host session start: notes once (coop/mod_data/legacy_note) that a `coop_players` folder an
 // older build left beside the exe is read by nothing now. The store's own first path comes only at
@@ -78,9 +87,15 @@ void NoteLegacyFolder();
 
 // A save was just CREATED under `slot`. Its name was free, which the name of a deleted save is as
 // well, and the profile files such a save left behind belong to no world: they are removed, so a
-// returning player is a first joiner of the new world and not the owner of items it never held.
-// Returns how many files went. Pure file work, any thread.
+// returning player is a first joiner of the new world and not the owner of items it never held. Returns
+// how many files went. File work under the slot's lock, any thread. With the lock held elsewhere
+// (another game hosts the name) nothing is removed: the folder is set aside under another name. When an old file can
+// be neither removed nor set aside, this process neither reads nor writes the inventories under that name.
 size_t ForgetSlot(const std::wstring& slot);
+
+// The folder the profiles of the world under `slot` stand in (what ForgetSlot empties), empty when the slot name or the mod's data
+// folder does not resolve. For a drill that stands a stale file there. Any thread.
+std::wstring ProfileDirOf(const std::wstring& slot);
 
 // Is any profile held that a gather or a save would have to do something with?
 bool AnythingPending();
@@ -99,9 +114,13 @@ void MarkWorldGathered();
 // stays for the next cut; a profile that is on disk and unchanged since is let go of, because Get
 // gives it back from its file. One world is written under more than one name: a quicksave writes
 // a new <main>_SUB_<n> file, and a plain save made after loading a subsave writes the main slot.
-// So a cut to another slot first makes that slot's directory a copy of the set -- every player's
-// file, held or not, and nothing of what it held before -- and the set stands there from then on.
-// Nothing is removed until every copy has landed, and with no slot known nothing is removed.
+// So a cut to another slot first makes that slot's directory a copy of the set -- every player's file,
+// held or not, and nothing of what it held before -- and the set stands there from then on. Nothing is
+// removed until every copy has landed, and with no slot known nothing is removed.
 size_t CutToDisk(const std::wstring& writtenSlot);
+
+// Boot selftest: a set meeting a save name again, on scratch folders of made-up files in the mod's data
+// folder.
+bool RunSetSelftest();
 
 }  // namespace coop::player_profile_store

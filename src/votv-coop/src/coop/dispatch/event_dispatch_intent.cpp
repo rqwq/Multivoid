@@ -5,11 +5,11 @@
 // The intent family is a distinct concept from keyed device-STATE mirrors. MOST cases are
 // CLIENT->HOST and gate on role()==Host plus a client sender slot (1..kMaxPeers-1) at the
 // trust boundary before handing the request to the authoritative module -- but not all of
-// them, so read the case: GrabRefused, RemoverResult and PropActReply are HOST->CLIENT answers,
-// EraserPressIntent, DeskVerb and DeskPingVerdict carry the host's answer as well, and RoachConsumed
+// them, so read the case: GrabRefused, RemoverResult and PropActReply are HOST->CLIENT answers and RoachConsumed
 // defers both gates to roach_sync::OnConsumedIntent. Family contract per coop/dispatch/event_dispatch.h:
 // returns true iff msg.kind is in this family. The economy kinds (orders, coin gun, upgrades, point
-// sacks) live in event_dispatch_economy.cpp.
+// sacks) live in event_dispatch_economy.cpp, the presses on the station's fixed devices in
+// event_dispatch_device_intent.cpp.
 
 #include "event_dispatch.h"  // co-located private header (src tree, not include/)
 
@@ -20,23 +20,20 @@
 #include "coop/creatures/furfur_haunt.h"  // HOST->ONE a haunting Furfur shows or vanishes
 #include "coop/creatures/furfur_sight.h"  // CLIENT->HOST a client saw the Furfur
 #include "coop/world/sleep_events.h"     // the host's waiting dreamer and a client's claim of it
+#include "coop/props/snowball_scale.h"  // a rolling snowball's size, the host's
+#include "coop/props/child_prop_break.h"  // a level building's child prop the host broke
 #include "coop/props/velocity_stick.h"  // a thrown blade's stick, the host's
 #include "coop/world/skullzone_sync.h"  // the skull ritual, the host's
 #include "coop/world/church_state_sync.h"  // the angry church's anger and harvests, the host's
+#include "coop/world/world_speed_sync.h"  // a time clock's world speed, the host's
+#include "coop/comms/ping.h"  // a player's ping
 #include "coop/creatures/nest_feed.h"  // a feed of Wolfgang's egg pile, the host's
 #include "coop/interactables/atv_authority.h"  // CLIENT->HOST an ATV seat or takeover request, judged by the host
-#include "coop/interactables/camera_toggle_intent.h"  // CLIENT->HOST use of a security camera, or its laptop light button
-#include "coop/interactables/door_verb_intent.h"  // CLIENT->HOST press, hit or pry of a base door
+#include "coop/interactables/atv_passenger_judge.h"  // the same for a passenger seat
+#include "coop/interactables/atv_seat_table.h"  // kPassengerSeats
 #include "coop/interactables/sleepingbag_sync.h"  // CLIENT->HOST fold/unfold; HOST runs the source Blueprint
-#include "coop/interactables/keypad_verbs.h"  // CLIENT->HOST digit, submit, cancel, keycard, reset
-#include "coop/interactables/laptop_tab.h"  // CLIENT->HOST the PC user's tab
-#include "coop/interactables/drone_call_intent.h"  // CLIENT->HOST press of the drone console
-#include "coop/interactables/eraser_press_intent.h"  // CLIENT->HOST press of the drive eraser; HOST->CLIENT its show
 #include "coop/creatures/kerfus_intent.h"  // CLIENT->HOST a Kerfus verb (on/off, fix the servers, pat)
-#include "coop/interactables/desk_ping_sync.h"    // a ping's verdict on the main desk, and its answers
-#include "coop/interactables/desk_verb_intent.h"  // a press on the main desk's save family, and its answers
 #include "coop/element/element.h"  // kInvalidId
-#include "coop/interactables/coffee_intent.h"
 #include "coop/props/pack_trash_intent.h"  // CLIENT->HOST bagging of a pile or clump
 #include "coop/props/prop_act_host.h"  // CLIENT->HOST a take or use of a shared prop, and its commit
 #include "coop/props/prop_act_request.h"  // HOST->CLIENT its answer
@@ -44,6 +41,7 @@
 #include "coop/props/prop_tool_flags.h"  // CLIENT->HOST a press of the prop-properties tool; HOST->CLIENT its answer
 #include "coop/props/remover_request.h"  // CLIENT->HOST the tool gun's remover; HOST->CLIENT its answer
 #include "coop/items/broom_stroke.h"
+#include "coop/comms/ping.h"  // CLIENT->HOST mark a spot; HOST->CLIENTS the mark
 #include "coop/world/explosion_request.h"  // CLIENT->HOST a shot and an explosion request, strictly checked and queued
 #include "coop/world/explosion_sync.h"  // CLIENT->HOST a shared prop's explosion, judged and made natively
 #include "coop/props/prop_act_fire_ask.h"  // CLIENT->HOST a light on a salt rocket, judged and performed on the host
@@ -61,42 +59,6 @@ namespace coop::event_feed {
 bool HandleIntentEvent(net::Session& session,
                        const net::Session::ReliableMessage& msg) {
     switch (msg.kind) {
-    case net::ReliableKind::DoorVerbIntent: {
-        // CLIENT->HOST: a client pressed, hit or pried a base door, and the host runs the same entry
-        // verb on its own copy. The door's resolve, the reach and the rate live in the module; the
-        // format lives here. coop::door_verb_intent::OnDoorVerbIntent.
-        if (session.role() != net::Role::Host) {
-            UE_LOGW("event_feed: DoorVerbIntent received on a client -- dropping");
-            break;
-        }
-        if (msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers) {
-            UE_LOGW("event_feed: DoorVerbIntent from invalid senderPeerSlot=%d -- dropping",
-                    msg.senderPeerSlot);
-            break;
-        }
-        if (msg.payloadLen < sizeof(net::DoorVerbIntentPayload)) {
-            UE_LOGW("event_feed: DoorVerbIntent payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::DoorVerbIntentPayload));
-            break;
-        }
-        net::DoorVerbIntentPayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        // The trust boundary: one of the three verbs, and a damage a door's body can take -- finite
-        // and not negative, since it becomes the panels' interpolation speed.
-        if (p.verb > net::door_verb::kPry) {
-            UE_LOGW("event_feed: DoorVerbIntent verb=%u out of range -- dropping",
-                    static_cast<unsigned>(p.verb));
-            break;
-        }
-        if (!std::isfinite(p.damage) || p.damage < 0.f) {
-            UE_LOGW("event_feed: DoorVerbIntent damage=%f unusable -- dropping",
-                    static_cast<double>(p.damage));
-            break;
-        }
-        coop::door_verb_intent::OnDoorVerbIntent(session, p,
-                                                 static_cast<uint8_t>(msg.senderPeerSlot));
-        break;
-    }
     case net::ReliableKind::SleepingbagIntent: {
         if (session.role() != net::Role::Host) {
             UE_LOGW("event_feed: SleepingbagIntent received on a client -- dropping");
@@ -115,91 +77,6 @@ bool HandleIntentEvent(net::Session& session,
         net::SleepingbagIntentPayload p{};
         std::memcpy(&p, msg.payload, sizeof(p));
         coop::sleepingbag_sync::OnIntent(session, p, static_cast<uint8_t>(msg.senderPeerSlot));
-        break;
-    }
-    case net::ReliableKind::CameraToggleIntent: {
-        // CLIENT->HOST: a client used a security camera or pressed the laptop's camera-light button,
-        // and the host sets the bit to the value that client wanted. The camera's resolve, the reach
-        // and the rate live in the module; the format lives here.
-        // coop::camera_toggle_intent::OnCameraToggleIntent.
-        if (session.role() != net::Role::Host) {
-            UE_LOGW("event_feed: CameraToggleIntent received on a client -- dropping");
-            break;
-        }
-        if (msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers) {
-            UE_LOGW("event_feed: CameraToggleIntent from invalid senderPeerSlot=%d -- dropping",
-                    msg.senderPeerSlot);
-            break;
-        }
-        if (msg.payloadLen < sizeof(net::CameraToggleIntentPayload)) {
-            UE_LOGW("event_feed: CameraToggleIntent payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::CameraToggleIntentPayload));
-            break;
-        }
-        net::CameraToggleIntentPayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        // The trust boundary: one of the two bits, and a value that is a bool.
-        if (p.bit > net::camera_toggle::kLight || p.desired > 1) {
-            UE_LOGW("event_feed: CameraToggleIntent bit=%u desired=%u out of range -- dropping",
-                    static_cast<unsigned>(p.bit), static_cast<unsigned>(p.desired));
-            break;
-        }
-        coop::camera_toggle_intent::OnCameraToggleIntent(session, p,
-                                                         static_cast<uint8_t>(msg.senderPeerSlot));
-        break;
-    }
-    case net::ReliableKind::LaptopTabReport: {
-        // CLIENT->HOST: the peer holding the PC's claim switched the laptop widget's tab. Whether the sender holds
-        // the claim, the index against the host's own switcher and the pace live in the module; the format lives
-        // here. coop::laptop_tab::OnReport.
-        if (session.role() != net::Role::Host) {
-            UE_LOGW("event_feed: LaptopTabReport received on a client -- dropping");
-            break;
-        }
-        if (msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers) {
-            UE_LOGW("event_feed: LaptopTabReport from invalid senderPeerSlot=%d -- dropping",
-                    msg.senderPeerSlot);
-            break;
-        }
-        if (msg.payloadLen < sizeof(net::LaptopTabPayload)) {
-            UE_LOGW("event_feed: LaptopTabReport payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::LaptopTabPayload));
-            break;
-        }
-        net::LaptopTabPayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        coop::laptop_tab::OnReport(session, p, static_cast<uint8_t>(msg.senderPeerSlot));
-        break;
-    }
-    case net::ReliableKind::KeypadIntent: {
-        // CLIENT->HOST: a client typed, submitted, cancelled, swiped a keycard or used a pass changer
-        // on a keypad, and the host runs the verb on its own copy. The keypad's resolve, the reach,
-        // the held item and the rate live in the module; the format lives here.
-        // coop::keypad_verbs::OnKeypadIntent.
-        if (session.role() != net::Role::Host) {
-            UE_LOGW("event_feed: KeypadIntent received on a client -- dropping");
-            break;
-        }
-        if (msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers) {
-            UE_LOGW("event_feed: KeypadIntent from invalid senderPeerSlot=%d -- dropping",
-                    msg.senderPeerSlot);
-            break;
-        }
-        if (msg.payloadLen < sizeof(net::KeypadIntentPayload)) {
-            UE_LOGW("event_feed: KeypadIntent payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::KeypadIntentPayload));
-            break;
-        }
-        net::KeypadIntentPayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        // The trust boundary: a known verb, and a digit that is one.
-        if (p.verb > net::keypad_intent::kMax ||
-            (p.verb == net::keypad_intent::kDigit && p.arg > 9)) {
-            UE_LOGW("event_feed: KeypadIntent verb=%u arg=%u out of range -- dropping",
-                    static_cast<unsigned>(p.verb), static_cast<unsigned>(p.arg));
-            break;
-        }
-        coop::keypad_verbs::OnKeypadIntent(session, p, static_cast<uint8_t>(msg.senderPeerSlot));
         break;
     }
     case net::ReliableKind::KerfurConvertRequest: {
@@ -309,18 +186,6 @@ bool HandleIntentEvent(net::Session& session,
                                                    static_cast<uint8_t>(msg.senderPeerSlot));
         break;
     }
-    case net::ReliableKind::CoffeeActionIntent: {
-        if (session.role() != net::Role::Host || msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers) {
-            UE_LOGW("event_feed: CoffeeActionIntent dropped (role or sender slot %d)", msg.senderPeerSlot);
-            break;
-        }
-        net::CoffeeActionIntentPayload p{};
-        if (msg.payloadLen != sizeof(p)) { coop::coffee_intent::CountDropped(coop::coffee_intent::Drop::Size); break; }
-        std::memcpy(&p, msg.payload, sizeof(p));
-        if (p.key.len > sizeof(p.key.data)) { coop::coffee_intent::CountDropped(coop::coffee_intent::Drop::Key); break; }
-        coop::coffee_intent::OnAction(session, p, static_cast<uint8_t>(msg.senderPeerSlot));
-        break;
-    }
     case net::ReliableKind::RemoverRequest: {
         // CLIENT->HOST: a client pressed the tool gun's remover. The host judges the sender's right, the element, who
         // holds it and whether the sender could see it, and removes the prop itself (coop::remover_request). Never
@@ -417,7 +282,9 @@ bool HandleIntentEvent(net::Session& session,
     }
     case net::ReliableKind::PropExplosionRequest: {
         // CLIENT->HOST: a shared prop's explosion its graph made on that client (coop::explosion_sync). Never relayed.
-        if (session.role() != net::Role::Host || msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers) break;
+        if (session.role() != net::Role::Host || msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers ||
+            msg.payloadLen != sizeof(net::PropExplosionRequestPayload))
+            break;
         coop::explosion_sync::OnPropRequest(static_cast<int>(msg.senderPeerSlot), msg.payload, msg.payloadLen);
         break;
     }
@@ -454,8 +321,9 @@ bool HandleIntentEvent(net::Session& session,
         break;
     }
     case net::ReliableKind::AtvSeat: {
-        // CLIENT->HOST: this client's player sat in an ATV's driver seat or left it. The host judges the
-        // request and answers it (coop::atv_authority::OnSeat). Never relayed.
+        // CLIENT->HOST: this client's player sat in an ATV's driver seat or left it, or asks for one of its passenger
+        // seats or leaves it (seat 1..3). The host judges the request and answers it (coop::atv_authority::OnSeat,
+        // coop::atv_passenger_judge::OnSeat). Never relayed.
         if (session.role() != net::Role::Host) {
             UE_LOGW("event_feed: AtvSeat received on a client -- dropping");
             break;
@@ -471,7 +339,9 @@ bool HandleIntentEvent(net::Session& session,
         }
         net::AtvSeatPayload p{};
         std::memcpy(&p, msg.payload, sizeof(p));
-        coop::atv_authority::OnSeat(p, static_cast<uint8_t>(msg.senderPeerSlot));
+        const uint8_t sender = static_cast<uint8_t>(msg.senderPeerSlot);
+        if (p.seat >= 1 && p.seat <= coop::atv_seat_table::kPassengerSeats) coop::atv_passenger_judge::OnSeat(p, sender);
+        else coop::atv_authority::OnSeat(p, sender);
         break;
     }
     case net::ReliableKind::AtvTakeover: {
@@ -556,56 +426,6 @@ bool HandleIntentEvent(net::Session& session,
         coop::prop_act_request::OnReply(p);
         break;
     }
-    case net::ReliableKind::EraserPressIntent: {
-        // CLIENT->HOST: a client pressed the drive eraser's delete button; the host tests the sender's reach, waits for
-        // its slot to hold the named drive and presses it. HOST->CLIENT: what the host's eraser did, for this peer's
-        // eraser to show (coop::eraser_press_intent::OnEraserPressIntent).
-        const bool fromClient = session.role() == net::Role::Host && msg.senderPeerSlot >= 1 &&
-                                msg.senderPeerSlot < net::kMaxPeers;
-        const bool fromHost = session.role() == net::Role::Client && msg.senderPeerSlot == 0;
-        if ((!fromClient && !fromHost) || msg.payloadLen < sizeof(net::EraserPressIntentPayload)) {
-            UE_LOGW("event_feed: EraserPressIntent dropped (role, sender slot %d or length %zu)", msg.senderPeerSlot,
-                    static_cast<size_t>(msg.payloadLen));
-            break;
-        }
-        net::EraserPressIntentPayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        coop::eraser_press_intent::OnEraserPressIntent(session, p, static_cast<uint8_t>(msg.senderPeerSlot));
-        break;
-    }
-    case net::ReliableKind::DroneFlyIntent: {
-        // CLIENT->HOST drone request: a client pressed the keyboard or leave-timer face. The
-        // console is not named -- it is baked into the level and no lane keys it -- so the host
-        // resolves the one the sender stands at from its own world and re-tests the lid there,
-        // then runs the button's own verb. That resolve, the lid and the rate live in the module;
-        // the format lives here.
-        // coop::drone_call_intent::OnDroneFlyIntent.
-        if (session.role() != net::Role::Host) {
-            UE_LOGW("event_feed: DroneFlyIntent received on a client -- dropping");
-            break;
-        }
-        if (msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers) {
-            UE_LOGW("event_feed: DroneFlyIntent from invalid senderPeerSlot=%d -- dropping",
-                    msg.senderPeerSlot);
-            break;
-        }
-        if (msg.payloadLen < sizeof(net::DroneFlyIntentPayload)) {
-            UE_LOGW("event_feed: DroneFlyIntent payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::DroneFlyIntentPayload));
-            break;
-        }
-        net::DroneFlyIntentPayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        if (p.verb > net::drone_verb::kMax) {
-            UE_LOGW("event_feed: DroneFlyIntent verb=%u has no lane -- dropping",
-                    static_cast<unsigned>(p.verb));
-            break;
-        }
-        UE_LOGI("[DRONE-CALL] RECEIVED slot=%d", msg.senderPeerSlot);
-        coop::drone_call_intent::OnDroneFlyIntent(session, p,
-                                                  static_cast<uint8_t>(msg.senderPeerSlot));
-        break;
-    }
     case net::ReliableKind::KerfusIntent: {
         // CLIENT->HOST a Kerfus verb its gate refused: on/off, fix the servers, pat. The host resolves
         // the Kerfus by its prop eid within the sender's reach and runs the same verb on its copy; the
@@ -626,33 +446,6 @@ bool HandleIntentEvent(net::Session& session,
         net::KerfusIntentPayload p{};
         std::memcpy(&p, msg.payload, sizeof(p));
         coop::kerfus_intent::OnIntent(session, p, static_cast<uint8_t>(msg.senderPeerSlot));
-        break;
-    }
-    case net::ReliableKind::DeskVerb: {
-        // CLIENT->HOST a press on the desk's save family its gate refused; HOST->that CLIENT the verdict and a
-        // decode's profile stat. The identity, the reach and the rate live
-        // in the module, the format here. coop::desk_verb_intent.
-        if (msg.payloadLen < sizeof(net::DeskVerbPayload)) {
-            UE_LOGW("event_feed: DeskVerb payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::DeskVerbPayload));
-            break;
-        }
-        net::DeskVerbPayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        coop::desk_verb_intent::OnMessage(session, p, msg.senderPeerSlot);
-        break;
-    }
-    case net::ReliableKind::DeskPingVerdict: {
-        // CLIENT->HOST the verdict of a ping its gate refused; HOST->that CLIENT a refusal or the find. The
-        // priming, the refusals and the answers live in the module, the format here. coop::desk_ping_sync.
-        if (msg.payloadLen < sizeof(net::DeskPingVerdictPayload)) {
-            UE_LOGW("event_feed: DeskPingVerdict payload too short (%zu < %zu)",
-                    static_cast<size_t>(msg.payloadLen), sizeof(net::DeskPingVerdictPayload));
-            break;
-        }
-        net::DeskPingVerdictPayload p{};
-        std::memcpy(&p, msg.payload, sizeof(p));
-        coop::desk_ping_sync::OnMessage(session, p, msg.senderPeerSlot);
         break;
     }
     case net::ReliableKind::BroomStroke: {
@@ -808,6 +601,30 @@ bool HandleIntentEvent(net::Session& session,
         coop::church_state_sync::OnState(p.angry != 0, p.harvests);
         break;
     }
+    case net::ReliableKind::WorldSpeed: {  // HOST->CLIENT -- a time clock's world speed (coop/world/world_speed_sync)
+        if (session.role() != net::Role::Client || msg.senderPeerSlot != 0 ||
+            msg.payloadLen != sizeof(net::WorldSpeedPayload)) {
+            UE_LOGW("event_feed: WorldSpeed dropped (role, sender slot %d or length %zu)", msg.senderPeerSlot,
+                    static_cast<size_t>(msg.payloadLen));
+            break;
+        }
+        net::WorldSpeedPayload p{};
+        std::memcpy(&p, msg.payload, sizeof(p));
+        coop::world_speed_sync::OnState(p.speed);
+        break;
+    }
+    case net::ReliableKind::SnowballScale: {  // HOST->CLIENT -- a rolling snowball's size (coop/props/snowball_scale)
+        if (session.role() != net::Role::Client || msg.senderPeerSlot != 0 ||
+            msg.payloadLen != sizeof(net::SnowballScalePayload)) {
+            UE_LOGW("event_feed: SnowballScale dropped (role, sender slot %d or length %zu)", msg.senderPeerSlot,
+                    static_cast<size_t>(msg.payloadLen));
+            break;
+        }
+        net::SnowballScalePayload p{};
+        std::memcpy(&p, msg.payload, sizeof(p));
+        coop::snowball_scale::OnScale(p);
+        break;
+    }
     case net::ReliableKind::SkullzoneState: {  // HOST->CLIENT -- the skull ritual's state (coop/world/skullzone_sync)
         if (session.role() != net::Role::Client || msg.senderPeerSlot != 0 ||
             msg.payloadLen != sizeof(net::SkullzoneStatePayload)) {
@@ -888,6 +705,23 @@ bool HandleIntentEvent(net::Session& session,
         net::RoachConsumedPayload p{};
         std::memcpy(&p, msg.payload, sizeof(p));
         coop::roach_sync::OnConsumedIntent(p, msg.senderPeerSlot);
+        break;
+    }
+    case net::ReliableKind::PingAsk: {  // CLIENT->HOST -- mark this spot; coop::ping judges the sender, the point and the rate
+        if (msg.payloadLen != sizeof(net::PingAskPayload)) {
+            coop::ping::NoteRefused(msg.senderPeerSlot, coop::ping::Refusal::Size);
+            break;
+        }
+        net::PingAskPayload p{};
+        std::memcpy(&p, msg.payload, sizeof(p));
+        coop::ping::OnAsk(msg.senderPeerSlot, p);
+        break;
+    }
+    case net::ReliableKind::Ping: {  // HOST->CLIENTS -- a player's mark; coop::ping judges its slot and point
+        if (msg.payloadLen != sizeof(net::PingPayload)) break;
+        net::PingPayload p{};
+        std::memcpy(&p, msg.payload, sizeof(p));
+        coop::ping::OnPing(p);
         break;
     }
     default:

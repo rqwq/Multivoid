@@ -12,6 +12,7 @@
 #include "coop/commands/mv_commands.h"
 #include "coop/permissions/action_log.h"
 #include "coop/permissions/permission_edit.h"
+#include "coop/permissions/permission_files.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -374,7 +375,7 @@ void NoChangeAndOwnerRows(Checker& check, const Registry& reg) {
     const DispatchResult refused = Run(reg, bob, "mv user Cy permission set a.b", &OperatorOnly);
     check(!refused.ran && refused.replies.size() == 1 &&
               refused.replies[0] ==
-                  "You do not have permission for /mv user permission set (multivoid.mv.user.permission.set)." &&
+                  "The host has not given you this: /mv user permission set." &&
               F().applyCalls == 0,
           "mv: a client without the leaf's node is refused by the dispatcher");
 }
@@ -556,7 +557,7 @@ void ReadingRows(Checker& check, const Registry& reg) {
     const int asked = F().reloadCalls;
     const DispatchResult refused = Run(reg, Bob(), "mv reload", &OperatorOnly);
     check(!refused.ran && refused.replies.size() == 1 &&
-              refused.replies[0] == "You do not have permission for /mv reload (multivoid.mv.reload)." &&
+              refused.replies[0] == "The host has not given you this: /mv reload." &&
               F().reloadCalls == asked,
           "mv: reload is refused to a client without its node");
 
@@ -572,13 +573,14 @@ void ReadingRows(Checker& check, const Registry& reg) {
 void HelpListCases(Checker& check, const Registry& reg) {
     ResetFake();
     const std::vector<std::string> help = Run(reg, Console(), "help").replies;
-    check(help.size() == 21 && help[2] == "/mv user <who> permission set <node> [value] [contexts...] -- Sets a permission on a player." &&
-              help[8] == "/mv user <who> info -- Shows a player's groups and permissions." &&
-              help[15] == "/mv group <name> setweight <weight> -- Sets a group's weight (the highest wins)." &&
-              help[16] == "/mv group <name> info -- Shows a group's parents, weight and permissions." &&
-              help[19] == "/mv listgroups -- Lists the groups." &&
-              help[20] == "/mv reload -- Reloads the permission files from disk.",
-          "mv: /help lists the nineteen leaves in the tree's depth-first order");
+    check(help.size() == 22 && help[2] == "/mv user <who> permission set <node> [value] [contexts...] -- Sets a permission on a player." &&
+              help[8] == "/mv user <who> rights <right> [answer] -- Gives or takes named rights. Only the host can." &&
+              help[9] == "/mv user <who> info -- Shows a player's groups and permissions." &&
+              help[16] == "/mv group <name> setweight <weight> -- Sets a group's weight (the highest wins)." &&
+              help[17] == "/mv group <name> info -- Shows a group's parents, weight and permissions." &&
+              help[20] == "/mv listgroups -- Lists the groups." &&
+              help[21] == "/mv reload -- Reloads the permission files from disk.",
+          "mv: /help lists the twenty leaves in the tree's depth-first order");
     check(reg.FindNode("multivoid.mv.reload") != nullptr && !reg.FindNode("multivoid.mv.reload")->defaultGranted &&
               reg.FindNode("multivoid.mv.user.info.offline") != nullptr &&
               reg.FindNode("multivoid.mv.group.info.offline") == nullptr &&

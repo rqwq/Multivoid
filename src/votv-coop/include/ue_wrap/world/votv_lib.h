@@ -36,8 +36,21 @@ bool AddGloss(const std::wstring& name, int32_t level, void* worldContext);
 
 // Dispatch lib_C::addHint(text, type, false, worldContext): the hint widget on the machine's own HUD, its sound and
 // icon picked by `type` (enum_notifyType) in ui_hint's begin; the machine's own enablePopups setting decides whether
-// it shows (lib.cpp:1616). False until lib_C resolves, or when the text cannot be minted. Game thread.
+// it shows (lib.cpp:1616). The new row is laid out before the game reads its width (ue_wrap/world/hint_rows.h). False
+// until lib_C resolves, or when the text cannot be minted. Game thread.
 bool AddHint(const std::wstring& text, uint8_t type, void* worldContext);
+
+// Dispatch lib_C::setSettings(worldContext), the game's own settings apply: it runs the console commands and calls
+// intComs_settingsApplied on every actor with the int_coms interface, mainPlayers among them (lib.cpp:659-711). False
+// until lib_C resolves. Game thread.
+bool SetSettings(void* worldContext);
+
+// Dispatch lib_C::progressAdvancement(advancement, disablePopup, worldContext): the machine's own save gains one step
+// of `advancement` (saveSlot.prAdvanc, its row added the first time), with the popup unless disabled. `finished` and
+// `name` are the call's own out values, as a Blueprint caller reads them; outside the story mode the body does nothing
+// and leaves them false and None. False until lib_C resolves, or when the call fails. Game thread (ProcessEvent).
+bool ProgressAdvancement(ue_wrap::reflection::FName advancement, bool disablePopup, void* worldContext, bool& finished,
+                         ue_wrap::reflection::FName& name);
 
 // What lib_C::Prop To Object(name) answers: the class a prop name spawns as (null for a plain prop), whether it is a
 // food, the row's `parseNameToObject` (the spawned actor's name is then stamped and its init() run, as the snack's

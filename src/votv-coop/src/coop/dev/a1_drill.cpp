@@ -8,7 +8,7 @@
 
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
-#include "coop/dev/drill_chat.h"
+#include "coop/notice/hint_feed.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
@@ -58,7 +58,7 @@ constexpr int kDeepCancelDepth = 257;     // the watched body the recursion is c
 constexpr int kDeepTag = 0x41314431;      // 'A1D1'
 constexpr unsigned long kDeepVerdictMs = 2500;   // the verdict reaches the log before the unwinding recursion quits the game
 constexpr const wchar_t* kTripLevel = L"sl_a1drill";        // a sub-level no session may enter, and no map the game has
-constexpr const char* kClosedLine = "closed while playing together";   // the refusal's chat line, as an English UI says it
+constexpr const char* kClosedLine = "closed while playing together";   // the refusal's hint row, as an English UI says it
 
 // The row the recursion's watch stands on: lib_C::end calls itself, then QuitGame.
 UE_FACT_FN(kRowEnd, "dev.a1_drill", L"lib_C", L"end", Declared);
@@ -155,13 +155,16 @@ void RunDeep() {
         RV::Say("a1-deep", RV::Outcome::Invalid, "the watch on lib_C::end was refused");
         return;
     }
-    if (!PS::WaitFor("the watch on lib_C::end settled", 60, [] { return sg::NameWatchSettled(kRowEnd, kDeepTag); })) return;
     if (!sg::NameWatchLive(kRowEnd, kDeepTag)) {
         RV::Say("a1-deep", RV::Outcome::Invalid, "the watch on lib_C::end is dead (see the gate's line)");
         return;
     }
     ue_wrap::game_thread::Post([] { DriveEnd(); });
-    PS::WaitFor("the recursion reaching the cancel depth", 60, [] { return g_deepCut.load(); });
+    // The gate itself breaks a loop at the depth it names it (no body below runs), so the recursion ends there and this
+    // drill's own cancel depth is reached only on the red arm, whose gate never names one.
+    PS::WaitFor("the recursion broken", 60, [] { return g_deepCut.load() || sg::NamedLoop(); });
+    if (!g_deepCut.exchange(true) && sg::NamedLoop())
+        RV::Say("a1-deep", RV::Outcome::Pass, "the gate named the loop and broke it before the stack ran out");
 }
 
 // ---- fog, fogjoin (#266): the client's noise is the host's ----
@@ -248,7 +251,10 @@ bool SetHostSwitch(const char* value) {
 }
 
 void AnnounceSkin() {
-    OnGT([] { PH::AnnounceLocalSkin(harness::session_runtime::Session(), coop::skins::kNativeSkinName); });
+    OnGT([] {
+        const coop::net::SkinRecord stock = coop::skins::RecordOf(coop::skins::kNativeSkinName, {});
+        PH::AnnounceLocalSkin(harness::session_runtime::Session(), stock);
+    });
 }
 
 // HOST: one phase's announce, once the client has armed its read; the client's answer is its mark's first byte.
@@ -274,26 +280,46 @@ void RunSkinHost(const std::string& tag, int lives) {
             return;
         lastReady = ready;
         if (!ClientWorldReady()) return;
-        PS::Mark("go", std::to_string(life));
+        // Named by the client life's own token: a rejoined client reads this run's marks since its first life, and the
+        // life-1 go must not answer it.
+        PS::Mark(("go_" + ready).c_str(), std::to_string(life));
         if (!HostPhase("armed1", "p1", life)) return;            // the host's switch is off: the line is held back
         if (life == 1) {
-            if (!SetHostSwitch("1")) return;                           // switched on live, the client's own switch off
+            if (!SetHostSwitch("1")) return;                           // switched on live, the client's own choice off
             PS::Mark("host_on");
             if (!HostPhase("armed2", "p2", life)) return;
             if (!HostPhase("armed3", "p3", life)) return;         // both on: shown
         }
         if (life < lives && !SetHostSwitch("0")) return;               // the next join meets the switch off again
     }
-    RV::Say(tag.c_str(), RV::Outcome::Pass, "a client's skin line followed the host's switch at its join%s, the host's switch on live, and its own switch",
+    RV::Say(tag.c_str(), RV::Outcome::Pass, "a client's skin line followed the host's switch at its join%s, the host's switch on live, and its own choice",
             lives > 1 ? " and again at a rejoin" : "");
 }
 
+// The skin lines this peer has decided, from the feed's count of the Skin kind: shown (popup or chat) or held (hidden by the
+// player or silenced by the host). Game thread.
+struct SkinLines {
+    uint64_t shown;
+    uint64_t held;
+};
+
+SkinLines ReadSkinLines() {
+    const coop::hint_feed::Totals t = coop::hint_feed::Read();
+    const coop::hint_feed::KindTally& k = t.byKind[static_cast<size_t>(coop::hint_feed::Kind::Skin)];
+    return {k.popup + k.chat, k.hidden + k.silenced};
+}
+
+// The place the feed gives the skin line, waited for after a setting changes: the wiring learns of it on a later tick.
+bool SkinPlaceIs(coop::hint_feed::Place place) {
+    return coop::hint_feed::PlaceNow(coop::hint_feed::Kind::Skin) == place;
+}
+
 // CLIENT: waits for the next decision on a skin line and judges it; its answer marks the phase.
-bool ClientDecide(const std::string& tag, PH::SkinLineCounts& base, bool wantShown, const char* phase, const char* answer, int life) {
-    PH::SkinLineCounts c{};
+bool ClientDecide(const std::string& tag, SkinLines& base, bool wantShown, const char* phase, const char* answer, int life) {
+    SkinLines c{};
     if (!WaitGT("a skin line's decision", kStepSec, [&] {
-            c = PH::DevSkinLines();
-            return c.shown + c.hidden > base.shown + base.hidden;
+            c = ReadSkinLines();
+            return c.shown + c.held > base.shown + base.held;
         })) {
         return false;
     }
@@ -312,33 +338,33 @@ bool ClientDecide(const std::string& tag, PH::SkinLineCounts& base, bool wantSho
 
 void RunSkinClient(const std::string& tag) {
     if (!ClientJoined()) return;
-    PS::Mark("client_ready", std::to_string(::GetTickCount64()));
+    const std::string token = std::to_string(::GetTickCount64());
+    PS::Mark("client_ready", token);
     std::string goText;
-    if (!PS::AwaitText("go", goText, kJoinSec)) return;
+    if (!PS::AwaitText(("go_" + token).c_str(), goText, kJoinSec)) return;
     const int life = std::atoi(goText.c_str());
-    PH::SkinLineCounts base{};
-    OnGT([&] { base = PH::DevSkinLines(); });
+    SkinLines base{};
+    OnGT([&] { base = ReadSkinLines(); });
     PS::Mark(Nm("armed1", life).c_str());
     if (!ClientDecide(tag, base, false, "the host's switch off at the join", "p1", life)) return;
     if (life == 1) {
         // The host's switch comes on live; this player's own goes off.
         std::string ignored;
         if (!PS::AwaitText("host_on", ignored, kStepSec)) return;
-        if (!WaitGT("the host's switch on, arrived", kStepSec,
-                    [] { return coop::config::ResolveFlag(CR::rows::chat_skin_changes); }))
+        if (!WaitGT("the host's switch on, arrived", kStepSec, [] { return SkinPlaceIs(coop::hint_feed::Place::Popup); })) return;
+        OnGT([] { coop::config::SetValue(CR::rows::ui_messages_skins, "off"); });
+        if (!WaitGT("this player's choice off, learnt", kStepSec, [] { return SkinPlaceIs(coop::hint_feed::Place::Hidden); }))
             return;
-        OnGT([&] {
-            coop::config::SetValue(CR::rows::ui_chat_skin_changes, "0");
-            base = PH::DevSkinLines();
-        });
+        OnGT([&] { base = ReadSkinLines(); });
         PS::Mark(Nm("armed2", life).c_str());
-        if (!ClientDecide(tag, base, false, "this player's own switch off", "p2", life)) return;
-        OnGT([&] {
-            coop::config::ResetValue(CR::rows::ui_chat_skin_changes);
-            base = PH::DevSkinLines();
-        });
+        if (!ClientDecide(tag, base, false, "this player's own choice off", "p2", life)) return;
+        OnGT([] { coop::config::ResetValue(CR::rows::ui_messages_skins); });
+        if (!WaitGT("this player's choice a popup again, learnt", kStepSec,
+                    [] { return SkinPlaceIs(coop::hint_feed::Place::Popup); }))
+            return;
+        OnGT([&] { base = ReadSkinLines(); });
         PS::Mark(Nm("armed3", life).c_str());
-        if (!ClientDecide(tag, base, true, "both switches on", "p3", life)) return;
+        if (!ClientDecide(tag, base, true, "both showing", "p3", life)) return;
     }
     UE_LOGI("[A1-DRILL] c1 %s LIFE %d DONE", tag.c_str() + 3, life);
 }
@@ -351,7 +377,9 @@ bool OneTrip(const std::string& tag, const char* who) {
     bool called = false;
     unsigned long long before = 0, after = 0;
     bool standing = false;
+    uint64_t hintsFrom = 0;   // the hint feed's newest row at the start: the closed-way line is one raised after it
     OnGT([&] {
+        hintsFrom = coop::hint_feed::NewestSeq();
         void* const cdo = R::FindClassDefaultObject(L"lib_C");
         void* const fn = cdo ? R::FindFunction(R::ClassOf(cdo), L"loadLevel") : nullptr;
         void* const gm = R::FindObjectByClass(P::name::GamemodeClass);
@@ -380,7 +408,7 @@ bool OneTrip(const std::string& tag, const char* who) {
     }
     UE_LOGI("a1-drill: %s the trip was cancelled and the session stands", who);
     return WaitGT("the player's line about the closed way", kStepSec,
-                  [] { return coop::dev::drill_chat::ChatHasLive(kClosedLine); });
+                  [&] { return coop::hint_feed::CountEmitted(kClosedLine, hintsFrom) > 0; });
 }
 
 void RunTravelHost(const std::string& tag) {

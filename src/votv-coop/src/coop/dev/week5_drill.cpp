@@ -8,6 +8,7 @@
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
+#include "ue_wrap/actors/creature_look.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
@@ -18,6 +19,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -41,6 +43,21 @@ const std::string& Arm() {
 uint64_t g_startAt = 0, g_nextLog = 0;
 int g_step = 0;
 int g_pinFrames = 0;
+
+// The scouts arm counts each ball's chatter here: a start of its talking component, by its own graph on the host and by
+// the host's show on a client's copy.
+uint32_t g_talks = 0;
+std::vector<void*> g_talking;
+
+void CountTalks(const std::vector<void*>& balls) {
+    std::vector<void*> now;
+    for (void* b : balls)
+        if (ue_wrap::creature_look::AudioPlaying(b, L"tentacleballtalk_cue")) {
+            now.push_back(b);
+            if (std::find(g_talking.begin(), g_talking.end(), b) == g_talking.end()) ++g_talks;
+        }
+    g_talking.swap(now);
+}
 
 std::vector<void*> Live(const wchar_t* cls) {
     std::vector<void*> out;
@@ -99,6 +116,13 @@ void TickScouts(bool host, int slot, uint64_t t) {
     }
     void* const me = coop::players::Registry::Get().Local();
     const std::vector<void*> balls = Live(L"tentacleBall_C");
+    CountTalks(balls);
+    static uint64_t s_shotAt = 90000u;
+    if (host && !balls.empty() && t >= s_shotAt && s_shotAt <= 110000u) {
+        s_shotAt += 10000u;
+        ue_wrap::ParamFrame f(R::FindDispatchFunctionCached(R::ClassOf(balls[0]), L"Timeline_0__FinishedFunc"));
+        UE_LOGI("[WEEK5] host: the first scout's shot (ran=%d)", f.valid() && ue_wrap::Call(balls[0], f) ? 1 : 0);
+    }
     // Slot 1 to 15 m off the first scout, at eight bearings, each kept when the player still stands near it 2 s later
     // (inside a wall the game's clip check sends the body below the world).
     static int s_spot = 0;
@@ -135,8 +159,10 @@ void TickScouts(bool host, int slot, uint64_t t) {
         UE_LOGI("[WEEK5] %s: its own player is pinned", host ? "host" : "client");
     if (t < 25000u || t > 240000u || Now() < g_nextLog) return;
     g_nextLog = Now() + 3000u;
-    int hostile = 0, chasing = 0, anim = 0, served = 0;
+    int hostile = 0, chasing = 0, anim = 0, served = 0, onArm = 0, looping = 0;
     for (void* b : balls) {
+        onArm += ue_wrap::creature_look::MeshOnArm(b) ? 1 : 0;
+        looping += ue_wrap::creature_look::AudioPlaying(b, L"loop") ? 1 : 0;
         hostile += Bool(b, L"isHostile") == 1;
         chasing += Bool(b, L"chasing") == 1;
         anim += Bool(b, L"isAnim") == 1;
@@ -149,10 +175,14 @@ void TickScouts(bool host, int slot, uint64_t t) {
         coop::RemotePlayer* const rp = coop::players::Registry::Get().Puppet(1);
         if (rp && rp->TryGetLocation(p1)) Nearest(balls, p1, where, d1);
     }
+    static size_t s_shotPeak = 0;
+    const size_t shots = Live(L"tentacleBallShot_C").size();
+    if (shots > s_shotPeak) s_shotPeak = shots;
     UE_LOGI("[WEEK5] scouts t=%llus: %zu scout(s), %d hostile, %d chasing, %d pinning, %d hunting a client; nearest "
-            "to this player %.0f cm%s, slot 1 %.0f cm; pinned frames here %d",
+            "to this player %.0f cm%s, slot 1 %.0f cm; pinned frames here %d; shots %zu (most %zu); mesh on arm %d, "
+            "loop playing %d, talks %u",
             static_cast<unsigned long long>(t / 1000), balls.size(), hostile, chasing, anim, served, dMe,
-            host ? "" : " (own)", d1, g_pinFrames);
+            host ? "" : " (own)", d1, g_pinFrames, shots, s_shotPeak, onArm, looping, g_talks);
 }
 
 // The garage Soltomia: the host fires its row, walks its own player into its box at 40 s, runs the box's overlap again at

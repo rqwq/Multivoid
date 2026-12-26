@@ -18,8 +18,8 @@ CFG_STRING(hook_retrieve_drill, "hook_retrieve_drill", "dev", "", "VOTVCOOP_HOOK
     "client's copy is the one its save loaded; the client is put beside it and takes it. host / joinhost -- the same "
     "two copies, and the host player walks to its hook and takes it: the host's DONE line, its item in its "
     "inventory with no grant, and the client's copy gone with no item. window -- the host ties the hook before the client joins and takes it between the client's save being cut and its world being ready; the client's join ends with its copy gone.")
-CFG_ENUM(hook_retrieve_red, "hook_retrieve_red", "dev", "off", "off|nocollision|clientruns|nojoingone", "VOTVCOOP_HOOK_RETRIEVE_RED",
-    "Developer (nojoingone: the host; the others: the client): the hook retrieve drill's reds. nocollision -- an anchored mirror's collision stays off, as "
+CFG_ENUM(hook_retrieve_red, "hook_retrieve_red", "dev", "off", "off|nocollision|clientruns|nojoingone|noend", "VOTVCOOP_HOOK_RETRIEVE_RED",
+    "Developer (nojoingone and noend: the host; the others: the client): the hook retrieve drill's reds. nocollision -- an anchored mirror's collision stays off, as "
     "before the lane, so the player's look never takes it (FAIL when the aim fan held every pose); clientruns -- the game's own pickup runs on the client's "
     "copy instead of asking the host (FAIL in the press's tick: nothing was asked, the copy and an item are here); nojoingone -- the host does not name gone, at a joiner's connect, the hooks taken since its save was cut (window mode: the copy stands).")
 CFG_STRING(nametag_drill, "nametag_drill", "dev", "", "VOTVCOOP_NAMETAG_DRILL", false,
@@ -50,9 +50,20 @@ CFG_FLAG(break_request_off, "break_request_off", "dev", false, "VOTVCOOP_BREAK_R
 CFG_FLAG(hacksaw_request_off, "hacksaw_request_off", "dev", false, "VOTVCOOP_HACKSAW_REQUEST_OFF",
     "Developer (a client): a prop its hacksaw cuts is cut there instead of asked of the host (the hacksaw drill's "
     "red).")
+CFG_FLAG(hacksaw_gone_off, "hacksaw_gone_off", "dev", false, "VOTVCOOP_HACKSAW_GONE_OFF",
+    "Developer (a client): a saw whose target is gone before its cut was asked runs its own body, as the game would (the "
+    "hacksaw drill's late red).")
 CFG_FLAG(sawn_refuse_all, "sawn_refuse_all", "dev", false, "VOTVCOOP_SAWN_REFUSE_ALL",
     "Developer (the host): every cut a client asks of the host is refused, with the reason that its call did not run, so "
     "the client's saw answers with the game's own hint and ends its cut (the hacksaw drill's refused arm).")
+CFG_FLAG(coinsale_ask_off, "coinsale_ask_off", "dev", false, "VOTVCOOP_COINSALE_ASK_OFF",
+    "Developer (a client): the coin gun's shot sells on its own machine instead of asking the host (the coinsale "
+    "drill's red).")
+CFG_FLAG(coinsale_held_off, "coinsale_held_off", "dev", false, "VOTVCOOP_COINSALE_HELD_OFF",
+    "Developer (the host): a sale is made of a prop somebody holds (the coinsale drill's heldsale red).")
+CFG_FLAG(coinsale_refuse_all, "coinsale_refuse_all", "dev", false, "VOTVCOOP_COINSALE_REFUSE_ALL",
+    "Developer (the host): every sale a client asks of the host is refused as one the store will not take, until the "
+    "coinsale drill lifts the refusal (its refused arm).")
 CFG_ENUM(glowstick_drill, "glowstick_drill", "dev", "off", "off|static|world|attached|grab|refused|joiner|joiner_window|hostile",
     "VOTVCOOP_GLOWSTICK_DRILL",
     "Drill, a glowstick stuck to a surface is stuck on every peer; set on BOTH peers, and VOTVCOOP_CAN_DIR on both. The "

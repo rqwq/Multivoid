@@ -5,6 +5,7 @@
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
 #include "coop/net/protocol.h"
+#include "coop/net/refusal_tally.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
@@ -15,17 +16,26 @@
 #include "ue_wrap/actors/sleep_event_actors.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_pawn.h"
+#include "ue_wrap/facts/function_row.h"
 
 #include <atomic>
-#include <chrono>
+
+// The gamemode's dreamers list is written by the dreamer alone: its begin play adds it, its destroy takes it out. No kind of
+// dreamer has a body of its own for either, so the base's are every one's.
+UE_FACT_FN(kRowDreamerBegin, "sleep_events", L"dreamer_C", L"ReceiveBeginPlay", Declared);
+UE_FACT_FN(kRowDreamerDestroyed, "sleep_events", L"dreamer_C", L"ReceiveDestroyed", Declared);
 
 namespace coop::sleep_events {
 namespace {
 
 namespace N = coop::net;
 namespace SEA = ue_wrap::sleep_event_actors;
+namespace SG = ue_wrap::script_gate;
+
+constexpr int kTagDreamer = 0x534C4501;   // 'SLE' 1
 
 std::atomic<N::Session*> g_session{nullptr};
 DevCounts g_dev;
@@ -37,6 +47,8 @@ bool Off() {
 
 // ---- the wake events (HOST) ----
 N::SleepPeerState g_last[N::kMaxPeers] = {};
+bool g_claimedThisRest[N::kMaxPeers] = {};   // HOST: the slot's dream claim of its current rest was taken
+N::RefusalTally g_refusals{"sleep_events"};
 
 void* BodyOf(int slot) {
     coop::RemotePlayer* const rp = coop::players::Registry::Get().Puppet(static_cast<uint8_t>(slot));
@@ -80,6 +92,7 @@ void OnPeerRest(int slot, N::SleepPeerState state) {
     if (slot < 0 || slot >= static_cast<int>(N::kMaxPeers)) return;
     const N::SleepPeerState was = g_last[slot];
     g_last[slot] = state;
+    if (was == N::SleepPeerState::Awake && state != N::SleepPeerState::Awake) g_claimedThisRest[slot] = false;
     N::Session* const s = g_session.load(std::memory_order_acquire);
     // A client's wake from its rest; the host's own wake is the game's own handler, which every event binds.
     if (!s || s->role() != N::Role::Host || slot == 0 || Off()) return;
@@ -92,10 +105,6 @@ void OnPeerRest(int slot, N::SleepPeerState state) {
 }
 
 // ---- the dreamer (HOST sends, CLIENT holds) ----
-using Clock = std::chrono::steady_clock;
-Clock::time_point g_nextPoll{};
-int g_sentWaiting = -1;                     // what the clients were last told: -1 nothing yet
-bool g_readySent[N::kMaxPeers] = {};        // the state sent to that slot since it became world-ready
 bool g_waitingHere = false;                 // CLIENT: the host's dreamer waits
 void* g_waitingDream = nullptr;             // CLIENT: its dream class, found by name when needed
 
@@ -103,6 +112,15 @@ void SendState(N::Session& s, bool waiting, int toSlot) {
     N::DreamerPayload p{static_cast<uint8_t>(waiting ? 1 : 0), {0, 0, 0}};
     if (toSlot < 0) s.SendReliable(N::ReliableKind::DreamerState, &p, sizeof(p));
     else s.SendReliableToSlot(toSlot, N::ReliableKind::DreamerState, &p, sizeof(p));
+}
+
+// HOST: the dreamers list just changed: the clients are told whether one waits (a joiner by its own snapshot).
+void OnDreamersChanged(const SG::Call&) {
+    N::Session* const s = g_session.load(std::memory_order_acquire);
+    if (!s || !s->connected() || s->role() != N::Role::Host || Off()) return;
+    const bool waiting = SEA::DreamerCount() > 0;
+    SendState(*s, waiting, -1);
+    UE_LOGI("sleep_events: a dreamer %s in the host's gamemode -- the clients told", waiting ? "waits" : "no longer waits");
 }
 
 }  // namespace
@@ -113,32 +131,22 @@ void Install(N::Session* session) {
     if (!s_subscribed) {
         s_subscribed = true;
         coop::sleep_sync::SubscribePeerRest(&OnPeerRest);
+        const bool born = SG::WatchName(kRowDreamerBegin, kTagDreamer, nullptr, &OnDreamersChanged);
+        if (!SG::WatchName(kRowDreamerDestroyed, kTagDreamer, nullptr, &OnDreamersChanged) || !born)
+            UE_LOGE("sleep_events: a watch on the dreamer's begin play or destroy was refused -- a client dreams its own dream");
     }
 }
 
 void Tick() {
     N::Session* const s = g_session.load(std::memory_order_acquire);
     if (!s || !s->connected() || s->role() != N::Role::Host || Off()) return;
-    const Clock::time_point now = Clock::now();
-    if (now < g_nextPoll) return;
-    g_nextPoll = now + std::chrono::seconds(1);
-    const bool waiting = SEA::DreamerCount() > 0;
-    if (static_cast<int>(waiting) != g_sentWaiting) {
-        g_sentWaiting = waiting ? 1 : 0;
-        SendState(*s, waiting, -1);
-        for (bool& r : g_readySent) r = false;
-        UE_LOGI("sleep_events: a dreamer %s in the host's gamemode -- the clients told", waiting ? "waits" : "no longer waits");
-    }
-    for (int slot = 1; slot < static_cast<int>(N::kMaxPeers); ++slot) {
-        const bool ready = s->IsSlotWorldReady(slot);
-        if (!ready) {
-            g_readySent[slot] = false;
-            continue;
-        }
-        if (g_readySent[slot]) continue;
-        g_readySent[slot] = true;
-        if (waiting) SendState(*s, true, slot);
-    }
+    g_refusals.Flush(N::RefusalTally::Clock::now());
+}
+
+void QueueConnectBroadcastForSlot(int slot) {
+    N::Session* const s = g_session.load(std::memory_order_acquire);
+    if (!s || !s->connected() || s->role() != N::Role::Host || Off() || slot < 1 || slot >= static_cast<int>(N::kMaxPeers)) return;
+    if (SEA::DreamerCount() > 0) SendState(*s, true, slot);
 }
 
 void OnDreamerState(bool waiting) {
@@ -147,6 +155,17 @@ void OnDreamerState(bool waiting) {
 }
 
 void OnDreamerClaim(uint8_t senderSlot) {
+    if (senderSlot < 1 || senderSlot >= N::kMaxPeers) return;
+    // A nightmare is dreamed asleep, once a rest: a claim from a slot the host holds awake, or a second one in one rest,
+    // ends nothing.
+    const char* why = nullptr;
+    if (g_last[senderSlot] == N::SleepPeerState::Awake) why = "the slot is awake";
+    else if (g_claimedThisRest[senderSlot]) why = "the slot claimed a dream this rest already";
+    if (why) {
+        g_refusals.Note(senderSlot, why, N::RefusalTally::Clock::now());
+        return;
+    }
+    g_claimedThisRest[senderSlot] = true;
     void* const d = SEA::FirstDreamer();
     if (!d) {
         UE_LOGI("sleep_events: slot %u claimed the dream, but no dreamer waits here (taken already)", senderSlot);
@@ -179,8 +198,8 @@ DevCounts DevRead() { return g_dev; }
 
 void OnDisconnect() {
     for (auto& st : g_last) st = N::SleepPeerState::Awake;
-    for (bool& r : g_readySent) r = false;
-    g_sentWaiting = -1;
+    for (bool& c : g_claimedThisRest) c = false;
+    g_refusals.Clear();
     g_waitingHere = false;
 }
 

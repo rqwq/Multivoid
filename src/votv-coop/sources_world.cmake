@@ -11,11 +11,14 @@ set(VOTVCOOP_WORLD_SOURCES
     src/coop/world/event_box_authority.cpp
     src/coop/world/flood_sync.cpp
     src/coop/world/soltomia_sync.cpp
+    src/coop/world/cookier_sync.cpp
     src/coop/world/flyover_sync.cpp
     src/coop/world/sirenpost_sync.cpp
     src/coop/world/wanderer_sync.cpp
     src/coop/world/sound_relay.cpp
+    src/coop/world/water_sound.cpp
     src/coop/world/sound_catalog.cpp
+    src/coop/world/act_sounds.cpp
     src/coop/world/sound_judge.cpp
     src/coop/world/host_event_presence.cpp
     src/coop/world/obelisk_sync.cpp
@@ -38,6 +41,7 @@ set(VOTVCOOP_WORLD_SOURCES
     src/coop/world/fuse_tower_stolen.cpp
     src/coop/world/firefly_sync.cpp
     src/coop/world/spawn_authority.cpp
+    src/coop/world/shared_births.cpp
     src/coop/world/plant_gate.cpp
     src/coop/world/explosion_sync.cpp
     src/coop/world/explosion_request.cpp
@@ -83,11 +87,17 @@ set(VOTVCOOP_WORLD_SOURCES
     src/coop/world/spill_mark_bound.cpp
     src/coop/world/spill_poo_step.cpp
     src/coop/world/spill_replay.cpp
+    src/coop/world/spawner_roll_intent.cpp
     src/coop/world/spill_sync.cpp
     src/coop/world/spill_word_match.cpp
-    src/coop/world/sus_hole_intent.cpp
     src/coop/world/weather_fog.cpp
+    src/coop/world/flesh_rain_sync.cpp
+    src/coop/world/madness_sync.cpp
+    src/coop/world/screen_visit_sync.cpp
+    src/coop/world/world_relay_sync.cpp
+    src/coop/world/shared_scare_sync.cpp
     src/coop/world/weather_lightning.cpp
+    src/coop/world/storm_target.cpp
     src/coop/world/weather_rain.cpp
     src/coop/world/weather_event_births.cpp
     src/coop/world/weather_redsky.cpp

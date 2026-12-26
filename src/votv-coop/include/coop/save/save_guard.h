@@ -11,15 +11,37 @@
 // the backup. The caller gates on role.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
 
 namespace coop::save_guard {
 
 // Snapshot the SaveGames directory (the one the engine names, ue_wrap/engine/save_browser's SaveGamesDir) into a timestamped
-// SaveGames\coop_backup\<YYYYMMDD_HHMMSS>\ directory, pruning to the newest few.
+// SaveGames\coop_backup\<YYYYMMDD_HHMMSS>\ directory, pruning to the newest three. The directory is named <stamp>_partial
+// until every entry is in it, and keeps that name when one could not be copied or the process died in the copy; partial
+// backups are pruned apart, the newest three of them too, so they never push a complete one out.
 // Idempotent per process (first call wins). Synchronous filesystem work; call it
 // off the game thread (the harness bringup thread) BEFORE the coop session starts
 // injecting state, so the snapshot reflects the pre-coop save. No-op (logged) if
 // the save dir is absent (e.g. a brand-new game).
 void BackupSaveOnSessionStart();
+
+// The copy itself, from `saves` into the existing folder `into`: every top-level entry but the
+// backups and a folder named `multivoid` (build 397 left the password and the bans in one). No file
+// whose name begins `multivoid_identity` is copied, at any depth and from any folder, so no form of a
+// player key gets into a backup. Best effort per file; `files` and `bytes` count the top-level files
+// copied. False when a file but the key's is missing from the copy; each one is said in the log,
+// unless `quiet`.
+bool CopySaves(const std::filesystem::path& saves, const std::filesystem::path& into, size_t& files,
+               uintmax_t& bytes, bool quiet = false);
+
+// Which of the backup directories `names` go.
+std::vector<std::wstring> ToPrune(std::vector<std::wstring> names);
+
+// Selftest: the prune on fixed names, and CopySaves on a scratch tree of made-up files in the mod's data folder.
+bool RunSelftest();
 
 }  // namespace coop::save_guard

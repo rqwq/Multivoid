@@ -10,9 +10,9 @@ the commit that ships the change.
 | System | What is synced | Who owns it |
 |---|---|---|
 | Players | position and pose, the ragdoll and faint display state, health, food and sleep as fractions, the held item, skins, nameplate visibility, nickname colour; a zombie or fossil hound hit on a peer delivered to that peer `[RD]`; death runs natively and the level travel is refused so the world survives | each peer computes its own vitals and death; the host delivers those hits; every other creature's hit lands by the peer's own copy |
-| Chat and the event feed | text chat; join, leave and error lines | the host relays chat; each machine surfaces its own transport errors |
+| Chat and the event feed | text chat; join, leave and error lines | the host decides who hears a chat line; each machine surfaces its own transport errors |
 | Voice | 3D positional voice | each peer |
-| Master server and browser | an opt-in listing of the host's game, the update check, signaling for NAT traversal | the host opts in per session; the master is external infrastructure |
+| Master server and browser | the listing of the host's game, the update check, signaling for NAT traversal | the host, for each session; the master is external infrastructure |
 | Physics props | pickup, drag, throw and drop; per-grab authority; an identity that survives saves and rejoins; world-to-inventory and inventory-to-world transitions | the holder while held; the host owns everything at rest |
 | Sleeping bags and mattresses | folded/deployed actor replacement; clients send the source id and interaction action, the host runs the Blueprint transition and authors the replacement | host ([props.md](props.md)) |
 | Piles and trash | the whole collection loop: piles, clumps, carrying, depositing | the host |
@@ -25,7 +25,7 @@ the commit that ships the change.
 | Vehicles | the ATV: a peer that is not driving runs the vehicle's physics natively and is steered toward the driver's pose; its condition travels; vitals, configuration and the act-as-host intents are in scope and not all built | the driver authors the pose; the host the rest |
 | Sleep, damage and hazards | sleep state, hazard damage, the resulting vitals | the host for shared effects; each peer for its own vitals |
 | FunGun RPG and rapid RPG | rocket position and rotation throughout flight and the RMB aim point `[RD]` | the firing peer simulates the rocket and aim point; the host judges the shot and blast. Both launchers reached [5000 cm/s](props-buckets.md) `[V]` |
-| Local dev grants | which local dev features (the free camera, the position readout, the overlays, one's own stamina) each client may use | the host decides per player; the client's own dev switch shows them |
+| Local dev grants | which local dev features (the free camera, the position readout, the object labels) each client may use | the host decides per player; the client's own dev switch shows them |
 | An admin's orders on a player | one stat of one player set, an effect given or taken, a player's whole table and effects read | the owner applies and answers; the host's stored profile follows the owner's own |
 
 ## Not synced
@@ -35,7 +35,7 @@ the commit that ships the change.
 | Inventory contents: slot order, stack counts, what is in a pocket | per-peer and private; the UI stays responsive and each player's kit is their own. The world-side effect of a pickup or drop is synced |
 | Unreal's built-in replication | the game's Blueprints are single-player; enabling it means editing assets, which the mod never does |
 | Outdoor lamp posts | driven by the shared day and night cycle on every machine; they toggle in lockstep without traffic |
-| Custom content paks and asset replication | a peer without a skin pak sees the default body, by design; nothing is downloaded from another peer |
+| Custom content paks and asset replication | a peer without a player's skin pak sees that player's backup skin, a shipped one, by design. The files that cross are the host's custom pictures and the models it prints on the 3D printer, to a client that said yes, and a printed object and the printing mesh of the printer there show it. Nothing is downloaded from another client and nothing is uploaded to the host [?] |
 | Anti-cheat | the host is trusted and is the admin; every bound and sanity check applies to clients only |
 | The cremator's fuel and its pour: the fuel the machine makes (`gasAmount`, which the info gauge reads), the valve (`pouring`), the nozzle and the gas can it fills | the host's: each is told as the machine's own functions run (`CrematorFuel`), the can it fills is its own record, and a client's valve press is an ask the host judges |
 | The cremator's fireballs and the Erie plush banging | stay the host's local acts |
@@ -54,8 +54,8 @@ the commit that ships the change.
 5. **Every lane answers the late join.** A peer that joins mid-event, mid-download or mid-drive
    sees the current state; a lane is not done until that answer exists.
 6. **Per-peer things stay per-peer.** Own vitals, own inventory, own view.
-7. **Sixteen players is the ceiling; the host's limit (`net.max_players`: 2, 4, 8 or 16, default 2) is what a session
-   seats, and about a hundred active entities is the scale everything was sized for.** Measured with load peers
-   (dev-only clients with no game behind them) up to all 16 seats: a host at 16 seated a real client with 6 load
-   peers and a real client with 14, each world-ready after the join replay, and at the default limit a third
+7. **Fifty players is today's ceiling; the host's limit (`net.max_players`: any whole number from 2 to 50, default 4) is what
+   a session seats, and about a hundred active entities is the scale everything was sized for.** Measured with load peers
+   (dev-only clients with no game behind them) up to 16 seats, when 16 was the ceiling (more is unmeasured): a host at 16 seated a real client with 6 load
+   peers and a real client with 14, each world-ready after the join replay, and at a limit of 2 a third
    player is refused with `MV-H21` naming the limit. A real 16-player session has not been played.

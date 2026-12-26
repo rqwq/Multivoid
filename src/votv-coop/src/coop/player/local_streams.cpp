@@ -6,6 +6,7 @@
 #include "coop/player/local_streams_ragdoll.h"
 
 #include "coop/dev/perf_probe.h"
+#include "coop/dev/pose_forge.h"    // [dev] a client claiming a place it is not at
 #include "coop/dev/swinger_drill.h"  // NoteReleased
 #include "coop/element/element.h"
 #include "coop/element/quiescence_drain.h"  // SupersedePosCorrection: the own release is the newest pose
@@ -16,6 +17,7 @@
 #include "coop/creatures/kerfur_entity.h"  // GetKerfurMirrorEidForActor, the held kerfur prop's eid
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
+#include "coop/player/away_state.h"    // Away: the pose's away bit
 #include "coop/player/hand_item.h"     // the hotbar hand-item axis
 #include "coop/player/players_registry.h"
 #include "coop/player/pose_bases.h"     // the base a pose names
@@ -24,6 +26,7 @@
 #include "coop/props/prop_element_tracker.h"
 #include "coop/props/prop_drive_host.h"    // Coast: the host's own throw streams to rest
 #include "coop/props/prop_drive_join.h"    // Owe: what a constraint ties to a prop the host takes joins its drive
+#include "coop/props/prop_drive_stream.h"  // IsParked: a parent a stream moves is not claimed
 #include "coop/props/prop_hold_claim.h"    // AdmitLocalGrab, IsOwnHoldRefused: one hold per keyed prop
 #include "coop/props/prop_syncer.h"        // Claim: a dragged swinger's parent prop
 #include "coop/props/prop_throw.h"        // ThrowSeqFor: a release of a prop the game's throw launched
@@ -32,7 +35,6 @@
 #include "coop/props/trash_collect_sync.h"
 
 #include "ue_wrap/devices/atv.h"
-#include "ue_wrap/devices/laptop.h"
 #include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_attach.h"   // IsActorRootBodyAtRest: a released swinger stops coasting
@@ -70,6 +72,7 @@ coop::element::ElementId g_lastHeldEid = coop::element::kInvalidId;
 // the release, so a receiver can tell a late pose of an ended hold from the next hold. Wraps, skips 0.
 uint16_t g_holdGen = 0;
 uint64_t g_propEmitCount = 0;
+bool g_devNoAwayBit = false;   // [dev] the away drill's seam (DevNoAwayBit)
 
 // The release branch below re-enters EVERY pump tick for the whole flight of a thrown clump --
 // it deliberately keeps the held cache so the stream continues -- while its verdict stays
@@ -91,7 +94,7 @@ bool ReadLocalPose(void* local, void* controller, coop::net::PoseSnapshot& out) 
     // Body yaw from the actor (sending the controller yaw made the puppet body face the camera
     // while moving); on foot the actor yaw follows the camera almost immediately, so the receiver
     // synthesises the standing turn-in-place (puppet_body_yaw::State::Update). Head pitch from
-    // the controller (an upright character's actor pitch is 0); net_pump caches the controller.
+    // the controller (an upright character's actor pitch is 0).
     out.x = loc.X;
     out.y = loc.Y;
     // Z is the actor's Z (the capsule centre); the receiver reconstructs the visible body offset
@@ -128,13 +131,18 @@ bool ReadLocalPose(void* local, void* controller, coop::net::PoseSnapshot& out) 
     // [dev red] crouch_bit_off: the bit is never set, so the puppet steps at the standing stride.
     static const bool crouchBitOff = coop::config::ResolveFlag(coop::config_registry::rows::crouch_bit_off);
     if (!crouchBitOff && ue_wrap::puppet::ReadCharacterIsCrouched(local)) out.stateBits |= coop::net::kStateBitCrouched;
+    // The away bit: this player's pause menu is up or another window is in front (coop/player/away_state).
+    if (coop::away_state::Away() && !g_devNoAwayBit) out.stateBits |= coop::net::kStateBitAway;
     // The ragdoll bit: isRagdoll is the AnimBP gate every ragdoll cause flips (the C key, an
-    // exhaustion faint, a KO), synced as a display flag so the puppet flops on the other screens; a
-    // death is excluded by `dead`. One wrapper read.
+    // exhaustion faint, a KO, a death), synced as a display flag so the puppet falls on the other
+    // screens, a dead player's until it wakes: without it the body stood where it died, in the air
+    // after a killer wisp's lift. One wrapper read.
     {
         bool isRagdoll = false, dead = false;
+        // [dev red] dead_stands: a dead player's fall is not said.
+        static const bool deadStands = coop::config::ResolveFlag(coop::config_registry::rows::dead_stands);
         if (ue_wrap::engine::ReadMainPlayerRagdollState(local, isRagdoll, dead) &&
-            isRagdoll && !dead) {
+            isRagdoll && !(dead && deadStands)) {
             out.stateBits |= coop::net::kStateBitRagdoll;
         }
         // The dead bit: the game's own death (`kill`, a fall, the bad sun) sets `dead` and need not take the health to
@@ -250,13 +258,14 @@ int g_coastStill = 0;                  // ticks within tolerance of that pose
 
 // A swinger on a prop (a barrel's cap on its barrel) is joined to it by a constraint, so the drag rolls the parent
 // too, and no channel carries that motion: the dragging peer syncs the parent (prop_syncer.h), claimed every tick of
-// the hold and of the coast. A parent that does not simulate (a static frame) is not claimed.
+// the hold and of the coast. A parent that does not simulate (a static frame) is not claimed, nor one a stream moves.
 void FeedSwingerParent(void* door) {
     static const bool sRedNoClaim =
         ::coop::config::ResolveEnum(::coop::config_registry::rows::swinger_drill_red) == "no_parent_claim";
     if (sRedNoClaim) return;
     void* const parent = ue_wrap::engine::ParentActorOf(door);
     if (!parent || !R::IsLive(parent) || !ue_wrap::engine::IsActorRootSimulatingPhysics(parent)) return;
+    if (coop::prop_drive_stream::IsParked(parent)) return;   // under an open row its copy simulates, held by its lock
     coop::prop_syncer::Claim(parent, coop::net::PropSyncReason::SwingerParent);
 }
 
@@ -402,6 +411,8 @@ void SendHeldRelease(coop::net::Session& session) {
 
 }  // namespace
 
+void DevNoAwayBit(bool on) { g_devNoAwayBit = on; }
+
 void NotifyPropEidRebound(void* actor) {
     // The held-eid cache refreshes when the held actor's identity rebinds mid-carry; otherwise it
     // is resolved only at the held edge.
@@ -426,6 +437,7 @@ void* LastHeldActor() {
 }
 
 void OnSessionStart() {
+    coop::away_state::Reset();
     g_lastHeldProp.Reset();
     g_lastHeldKey = {};
     g_heldSwinger = false;
@@ -448,7 +460,7 @@ void Tick(coop::net::Session& session, void* local, void* controller) {
     coop::net::PoseSnapshot mine;
     { PP::Scope _s{PP::Bucket::LocalSend};
       if (ReadLocalPose(local, controller, mine)) {
-          session.SetLocalPose(mine);
+          session.SetLocalPose(coop::dev::pose_forge::Claimed(mine));  // [dev] helper_pose_forge; else `mine`
           // The skin step FX on the own body: the native stride calls lib_C::step through an
           // EX_CallMath the ProcessEvent hook cannot see, so the coop layer re-strides the pose
           // sample it just read.
@@ -534,8 +546,6 @@ void Tick(coop::net::Session& session, void* local, void* controller) {
         }
     }
     // A grab of a prop another peer's hold drives here is not this player's: it is let go, and nothing streams.
-    // The laptop lane publishes host physics for all five connected parts together.
-    if (ue_wrap::laptop::OwnsEquipmentActor(heldActor)) heldActor = nullptr;
     if (heldActor && heldActor == gs.grabbingActor && heldActor != g_lastHeldProp.Raw() &&
         !coop::prop_hold_claim::AdmitLocalGrab(local, heldActor))
         heldActor = nullptr;

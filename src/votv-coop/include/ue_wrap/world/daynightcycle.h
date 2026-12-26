@@ -20,8 +20,8 @@
 namespace ue_wrap::daynightcycle {
 
 // Resolve the daynightCycle_C UClass + the totalTime / Day / TimeScale field offsets.
-// Idempotent; true once resolved (false while the BP class is not yet loaded -- the
-// caller retries on a later tick). Game thread.
+// Idempotent; true once resolved (false while the BP class is not yet loaded: the first
+// call asks class_ready to resolve it when it loads, so a caller just asks again on a later tick). Game thread.
 bool EnsureResolved();
 
 // The live AdaynightCycle_C singleton (cached; re-resolved if it dies). nullptr until it
@@ -104,6 +104,14 @@ bool ReadRates(Rates& out);
 // deriving from `day`. The gamemode's begin-play call enters the tick body once per world without
 // that write, on the loaded `day`, below maxTime too. The hour pulse still runs, and func_newHour
 // would place the automatic 6 am drone order while dailyDelivery is false, so that is latched too.
+
+// The cycle's own `rewind` event, which the purple wisp's touch calls: the clock runs back for an hour. False while
+// the cycle or the event is unresolved. Game thread.
+bool Rewind();
+
+// The cycle's `sun_height`, which the cycle derives from its two arrows each tick. A coloured wisp that lands while it
+// is above 0.35 fades out again and destroys itself. False while unresolved. Game thread.
+bool ReadSunHeight(float& out);
 
 // Write timeScale alone: 0 to park a client's clock, 1.0f -- the game's own running value, the
 // one its rewind restores after the hour it spends at -1 -- to hand it back. No-op if unresolved.

@@ -4,7 +4,7 @@
 //
 // Read by the remote-player nameplate and the local hand-item measure (both the `head` bone), the
 // puppet's head and neck rotations, the wisp's `playerGrab` bone, skin_effects' `rootKerfur` step
-// burst, the ragdoll bone overlay and the ragdoll acceptance arms.
+// burst, the ragdoll spawn probe and the ragdoll acceptance arms.
 
 #include "ue_wrap/engine/engine.h"
 
@@ -30,9 +30,8 @@ namespace R = reflection;
 void* g_numBonesFn = nullptr, *g_boneNameFn = nullptr, *g_socketLocFn = nullptr;
 
 bool ResolveBoneFns() {
-    // All-resolved latch FIRST: without it every call paid TWO full GUObjectArray FindClass walks
-    // -- 60-120 walks/s with the bone overlay ON, the per-frame-walk pattern that costs frames.
-    // UFunctions are process-lifetime; resolve once.
+    // All-resolved latch FIRST: UFunctions are process-lifetime, so they are resolved once and a later
+    // call looks nothing up.
     if (g_numBonesFn && g_boneNameFn && g_socketLocFn) return true;
     if (void* sk = R::FindClass(P::name::SkinnedMeshComponentClass)) {
         if (!g_numBonesFn) g_numBonesFn = R::FindFunction(sk, P::name::GetNumBonesFn);
@@ -46,7 +45,7 @@ bool ResolveBoneFns() {
 
 // ---- bone-graph cache (CollectSkeletonBonePoints) ---------------------------------
 // The graph (bone FNames + parent links) is constant per skeleton asset; only positions
-// change per frame. Cache it per component so a visualizer refresh pays N GetSocketLocation
+// change per frame. Cache it per component so a repeated read pays N GetSocketLocation
 // calls, not N*(name+parent) enumerations. Keyed by comp pointer + bone count: a recycled
 // pointer with a DIFFERENT skeleton almost surely differs in count and rebuilds; a same-
 // count recycle re-resolves identical names for the only skeleton this is used on (the
@@ -149,7 +148,7 @@ int CollectSkeletonBonePoints(void* skelMeshComp, std::vector<BonePoint>& out) {
 
 bool GetBoneWorldLocationByName(void* skelMeshComp, const wchar_t* boneName, FVector& outLoc) {
     // The HOT-PATH-SAFE by-name variant: ONE GetSocketLocation dispatch per call. The
-    // bone FName comes from the global name table (Conv_StringToName, cached per
+    // bone FName comes from the global name table (the native constructor, cached per
     // distinct name below -- 'head' etc. are single GNames entries shared by every
     // mesh), NOT from a skeleton enumeration, which would walk the whole skeleton
     // per call. NOTE:
@@ -165,7 +164,7 @@ bool GetBoneWorldLocationByName(void* skelMeshComp, const wchar_t* boneName, FVe
         fn = it->second;
     } else {
         fn = ue_wrap::fname_utils::StringToFName(boneName);
-        if (fn.ComparisonIndex == 0 && fn.Number == 0) return false;  // GNames not ready -- retry next call
+        if (fn.ComparisonIndex == 0 && fn.Number == 0) return false;  // the name could not be made
         sNames.emplace(boneName, fn);
     }
     return GetBoneWorldLocation(skelMeshComp, fn, outLoc);

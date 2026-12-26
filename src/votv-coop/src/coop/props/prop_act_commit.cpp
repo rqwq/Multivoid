@@ -7,7 +7,6 @@
 
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
-#include "coop/creatures/kerfur_entity.h"
 #include "coop/element/registry.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
@@ -37,16 +36,15 @@ namespace {
 
 namespace R  = ue_wrap::reflection;
 using coop::net::PropActFamily;
-using coop::net::ReliableKind;
 
 // True when the contents were rolled. A roll that cannot run still lets the destroy proceed, so it is tallied. Each
 // class (an MRE, a first aid kit) has its own `spawn`, which the thunk asks of the actor's class.
 bool RollUnpack(void* actor, uint8_t slot, uint32_t eid) {
     g_rollingUnpack = true;
     // The births of this call are named exactly: the act drill's unpack steps say their contents from them.
-    coop::host_spawn_watcher::dev::CaptureBirths(true);
+    coop::host_spawn_watcher::CaptureBirths(true);
     const bool rolled = ue_wrap::prop_use::CallUnpackSpawn(actor);
-    coop::host_spawn_watcher::dev::CaptureBirths(false);
+    coop::host_spawn_watcher::CaptureBirths(false);
     g_rollingUnpack = false;
     if (!rolled) {
         ++g_tally[static_cast<int>(Tally::UnpackRollFailed)];
@@ -65,10 +63,10 @@ bool Convert(void* actor, uint8_t slot, uint32_t eid) {
     before.Set(actor);
     constexpr uint8_t kConvertAction = 4;   // the action the foods' and the bomb box's bodies switch on; it reads no player
     // The births of this call are named exactly: the act drill's convert steps say what the host made from them.
-    coop::host_spawn_watcher::dev::CaptureBirths(true);
+    coop::host_spawn_watcher::CaptureBirths(true);
     const bool ran = ue_wrap::prop_use::CallActionOptionIndex(actor, coop::players::Registry::Get().Local(), nullptr, {},
                                                              kConvertAction, nullptr);
-    coop::host_spawn_watcher::dev::CaptureBirths(false);
+    coop::host_spawn_watcher::CaptureBirths(false);
     if (!before.Is(actor)) {
         ++g_conversionsRun;
         return true;
@@ -148,7 +146,7 @@ void OnCommit(const coop::net::PropActCommitPayload& p, uint8_t senderSlot) {
     }
     // A conversion ends the host's copy itself, and the destroy seam sends that end to every peer; one that did not end
     // it is destroyed below, as the client's copy already is. The reservation goes first: the host's own watch on the
-    // four bodies refuses a call on a prop another slot holds.
+    // converting bodies refuses a call on a prop another slot holds.
     // The act drill's red arm: the conversion is skipped, so the drill's convert steps must fail.
     static const bool convertOff = coop::config::ResolveFlag(coop::config_registry::rows::prop_act_convert_off);
     if (!convertOff && g_slots[senderSlot].grantedFamily == static_cast<uint8_t>(PropActFamily::Use) &&
@@ -170,13 +168,13 @@ void OnCommit(const coop::net::PropActCommitPayload& p, uint8_t senderSlot) {
     ue_wrap::CachedObjRef before;
     before.Set(actor);
     coop::prop_act_destroyed::Note(senderSlot, p.eid, actor);   // a verb the client asks after the use names the prop gone
-    coop::net::PropDestroyPayload dp{};
-    dp.elementId = p.eid;
-    coop::remote_prop::DestroyJudged(dp, senderSlot, static_cast<PropActFamily>(g_slots[senderSlot].grantedFamily));
-    const bool destroyed = !before.Is(actor);
+    coop::remote_prop::JudgedEnding ending;
+    ending.payload.elementId = p.eid;
+    ending.prop = before;
+    // The sender is left out of the send: its own replay destroyed its copy.
+    const bool destroyed = coop::remote_prop::EndJudged(*g_session, ending, senderSlot,
+                                                    static_cast<PropActFamily>(g_slots[senderSlot].grantedFamily), senderSlot);
     if (internal::AfterDestroy(destroyed) == internal::AfterStep::FanOut) {
-        coop::kerfur_entity::ReleaseKerfurForEid(p.eid);
-        g_session->SendReliable(ReliableKind::PropDestroy, &dp, sizeof(dp), senderSlot);
         if (unpackRolled) coop::prop_sound::PlayMreOpenAt(coop::players::Registry::Get().Local(), unpackAt);
     } else {
         ++g_tally[static_cast<int>(Tally::DestroyFailed)];

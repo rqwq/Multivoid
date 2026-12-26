@@ -3,8 +3,12 @@
 #include "coop/element/intent_authority.h"
 #include "coop/interactables/car_charger_sync.h"
 
-#include "coop/config/dev_refuse.h"
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/element/registry.h"
+#include "coop/net/intent_bucket.h"
+#include "coop/net/net_clock.h"
+#include "coop/net/refusal_tally.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
@@ -39,9 +43,12 @@ namespace sg = ue_wrap::script_gate;
 using ue_wrap::FVector;
 
 UE_FACT_FN(kRowTick, "car_charger_sync", nullptr, L"ReceiveTick", AnyClass);
+// The charger's own changes: setBulb runs after a clip's release (used, through Setup), each cord in or out and a done
+// that flips in its tick; a drag's start (actionOptionIndex) takes a clip off without it.
+UE_FACT_FN(kRowSetBulb, "car_charger_sync", L"prop_carBatteryCharger_C", L"setBulb", Declared);
+UE_FACT_FN(kRowDrag, "car_charger_sync", L"prop_carBatteryCharger_C", L"actionOptionIndex", Declared);
 constexpr int kTag = 0x43434847;   // 'CCHG'
 
-constexpr uint64_t kPollMs = 250;        // the host reads, and a client compares, this often
 constexpr uint64_t kChargeGapMs = 2000;  // a moving charge is told at most this often
 constexpr float kChargeEps = 0.5f;       // once it has moved this much
 constexpr float kChargeJump = 5.f;       // and at once past this
@@ -190,8 +197,11 @@ struct SentBattery {
 };
 std::unordered_map<void*, SentCharger> g_sentCh;
 std::unordered_map<void*, SentBattery> g_sentBat;
-uint64_t g_nextPoll = 0;
 uint32_t g_rowsSent = 0, g_edits = 0, g_refused = 0;
+// HOST: each sender's clip moves at a hand's pace; refusals summed per window.
+constexpr N::IntentBudget kBudget{8.0f, 4.0f};
+N::IntentBucket g_bucket[N::kMaxPeers];
+N::RefusalTally g_refusals{"car_charger_sync"};
 
 void Send(N::Session& s, const std::vector<N::CarChargerRow>& ch, const std::vector<N::CarBatteryRow>& bat, int slot) {
     size_t ci = 0, bi = 0;
@@ -223,42 +233,50 @@ void SetPins() {
     }
 }
 
-void HostTick(N::Session& s, bool force) {
+bool HostReady(N::Session*& s) {
+    s = g_session.load(std::memory_order_acquire);
+    return s && s->running() && s->role() == N::Role::Host && s->connected() && s->AnyWorldReadyPeer();
+}
+
+// HOST: charger `ch`'s row to every client when its clips, done or cord changed since it was told.
+void HostCharger(void* ch) {
+    N::Session* s = nullptr;
+    if (!HostReady(s) || !ChargerReady() || !Of(ch, g_l.charger)) return;
+    const uint32_t eid = EidOf(ch);
+    if (!eid) return;
+    const N::CarChargerRow now = ReadCharger(ch, eid);
+    SentCharger& sent = g_sentCh[ch];
+    if (sent.any && sent.row.eid == eid && SameClips(sent.row, now) && sent.row.flags == now.flags) return;
+    sent.row = now;
+    sent.any = true;
+    Send(*s, {now}, {}, -1);
+}
+
+// HOST: battery `bat`'s row when its pins changed, or its charge moved (at once past kChargeJump, else every kChargeGapMs).
+void HostBattery(void* bat) {
+    N::Session* s = nullptr;
+    if (!HostReady(s) || !BatteryReady() || !Of(bat, g_l.battery)) return;
+    const uint32_t eid = EidOf(bat);
+    if (!eid) return;
     const uint64_t t = Now();
-    if (!force && t < g_nextPoll) return;
-    g_nextPoll = t + kPollMs;
-    if (!s.AnyWorldReadyPeer()) return;
-    std::vector<N::CarChargerRow> chs;
-    std::vector<N::CarBatteryRow> bats;
-    if (ChargerReady())
-        for (void* ch : All(g_l.charger)) {
-            const uint32_t eid = EidOf(ch);
-            if (!eid) continue;
-            const N::CarChargerRow now = ReadCharger(ch, eid);
-            SentCharger& sent = g_sentCh[ch];
-            if (sent.any && sent.row.eid == eid && SameClips(sent.row, now) && sent.row.flags == now.flags) continue;
-            sent.row = now;
-            sent.any = true;
-            chs.push_back(now);
-        }
-    if (BatteryReady())
-        for (void* bat : All(g_l.battery)) {
-            const uint32_t eid = EidOf(bat);
-            if (!eid) continue;
-            const N::CarBatteryRow now = ReadBattery(bat, eid);
-            SentBattery& sent = g_sentBat[bat];
-            const float moved = sent.any ? std::fabs(sent.row.charge - now.charge) : 0.f;
-            const bool due = !sent.any || sent.row.eid != eid || sent.row.pins != now.pins || moved >= kChargeJump ||
-                             (moved >= kChargeEps && t - sent.at >= kChargeGapMs);
-            if (!due) continue;
-            sent.row = now;
-            sent.at = t;
-            sent.any = true;
-            bats.push_back(now);
-        }
-    if (!chs.empty() || !bats.empty()) Send(s, chs, bats, -1);
+    const N::CarBatteryRow now = ReadBattery(bat, eid);
+    SentBattery& sent = g_sentBat[bat];
+    const float moved = sent.any ? std::fabs(sent.row.charge - now.charge) : 0.f;
+    const bool due = !sent.any || sent.row.eid != eid || sent.row.pins != now.pins || moved >= kChargeJump ||
+                     (moved >= kChargeEps && t - sent.at >= kChargeGapMs);
+    if (!due) return;
+    sent.row = now;
+    sent.at = t;
+    sent.any = true;
+    Send(*s, {}, {now}, -1);
     if (g_sentBat.size() > 128)
         for (auto it = g_sentBat.begin(); it != g_sentBat.end();) it = R::IsLive(it->first) ? std::next(it) : g_sentBat.erase(it);
+}
+
+// HOST: a clip moved, so every battery's pins may have: the ones whose pins changed are sent.
+void HostAllBatteries() {
+    if (BatteryReady())
+        for (void* bat : All(g_l.battery)) HostBattery(bat);
 }
 
 // ---------------------------------------------------------------- CLIENT
@@ -275,7 +293,6 @@ struct ParkedBattery {
 };
 std::unordered_map<uint32_t, ParkedCharger> g_parkedCh;
 std::unordered_map<uint32_t, ParkedBattery> g_parkedBat;
-uint64_t g_nextLook = 0;
 // The cord put-backs of each charger since the host's last row or the last one that held, and the earliest the next
 // may run: a cord something else on this client keeps flipping was put back every look for good. Past kFreeReplugs the
 // wait doubles from 2 s to a minute.
@@ -286,11 +303,14 @@ struct Replug {
 std::unordered_map<uint32_t, Replug> g_replug;
 constexpr uint8_t kFreeReplugs = 3;
 uint32_t g_applied = 0, g_asked = 0, g_replugs = 0;
+bool g_applying = false;   // CLIENT: this lane writes a charger, whose setBulb is then the host's, not this player's
 
 bool ApplyCharger(const N::CarChargerRow& r) {
     void* const ch = ActorOf(r.eid);
     if (!ch || !Of(ch, g_l.charger) || (r.red && !ActorOf(r.red)) || (r.blue && !ActorOf(r.blue))) return false;
+    g_applying = true;
     WriteCharger(ch, r);
+    g_applying = false;
     g_told[r.eid] = r;
     g_replug.erase(r.eid);   // the host's row: its cord stands again
     ++g_applied;
@@ -307,55 +327,57 @@ bool ApplyBattery(const N::CarBatteryRow& r) {
     return true;
 }
 
-// This player's clip moves: each charger whose clips differ from the host's last row, as its used event or drag left
-// them here.
-void ClientLook(N::Session& s) {
+
+// This player's clip move on charger `ch`, as its used event or drag left it here, against the host's last row.
+void ClientLook(N::Session& s, void* ch) {
+    if (g_applying || !ChargerReady() || !Of(ch, g_l.charger)) return;
     const uint64_t t = Now();
-    if (t < g_nextLook || !ChargerReady()) return;
-    g_nextLook = t + kPollMs;
-    for (void* ch : All(g_l.charger)) {
-        const uint32_t eid = EidOf(ch);
-        const auto told = g_told.find(eid);
-        if (!eid || told == g_told.end()) continue;   // nothing told yet: the host's first row primes it
-        // [dev] the red arm: another writer of this client's cord reads it the other way at every look, as a cord
-        // sync of its own would.
-        static unsigned s_flipped = 0;
-        if (coop::dev_refuse::Refuse("cord", s_flipped))
-            SetB(ch, g_l.plugged, (told->second.flags & N::kCarChargerPlugged) == 0);
-        const N::CarChargerRow now = ReadCharger(ch, eid);
-        // Its cord is the host's: a local plug or unplug (this copy's own cord event) is put back, never asked.
-        const bool cordOff = ((now.flags ^ told->second.flags) & N::kCarChargerPlugged) != 0;
-        Replug& rp = g_replug[eid];
-        if (!cordOff) rp = Replug{};   // the last put-back held
-        if (cordOff && t >= rp.after) {
-            if (rp.tries < 0xFF) ++rp.tries;
-            if (rp.tries > kFreeReplugs) {
-                const int doublings = std::min<int>(rp.tries - kFreeReplugs - 1, 5);
-                rp.after = t + std::min<uint64_t>(2000ull << doublings, 60000ull);
-                if (rp.tries == kFreeReplugs + 1)
-                    UE_LOGW("car_charger_sync: car charger eid=%u's cord was put back %u times here and something flips "
-                            "it again -- put back less often", eid, static_cast<unsigned>(kFreeReplugs));
-            }
-            SetB(ch, g_l.plugged, (told->second.flags & N::kCarChargerPlugged) != 0);
-            CallNoArgs(ch, L"setBulb");
-            ++g_replugs;
-            if (g_replugs == 1 || g_replugs % 100 == 0)
-                UE_LOGI("car_charger_sync: car charger eid=%u's cord read %s here -- the host's %s put back (#%u)", eid,
-                        (now.flags & N::kCarChargerPlugged) ? "in" : "out",
-                        (told->second.flags & N::kCarChargerPlugged) ? "in" : "out", g_replugs);
-        }
-        if (SameClips(told->second, now)) continue;
-        N::CarChargerIntentPayload p{};
-        p.row = now;
-        if (s.SendReliable(N::ReliableKind::CarChargerIntent, &p, sizeof(p))) ++g_asked;
-        // Asked once; the host's row answers. Only the clips are this player's: the cord and done stay the host's.
-        const uint8_t clips = N::kCarClipRedToRed | N::kCarClipBlueToRed;
-        told->second.red = now.red;
-        told->second.blue = now.blue;
-        told->second.flags = static_cast<uint8_t>((now.flags & clips) | (told->second.flags & ~clips));
-        UE_LOGI("car_charger_sync: this player moved a clip of car charger eid=%u (red on %u, blue on %u, flags %u) -- "
-                "told the host", eid, now.red, now.blue, static_cast<unsigned>(now.flags));
+    const uint32_t eid = EidOf(ch);
+    const auto told = g_told.find(eid);
+    if (!eid || told == g_told.end()) return;   // nothing told yet: the host's first row primes it
+    // [dev] the red arm: another writer of this client's cord reads it the other way at every look, as a cord
+    // sync of its own would.
+    static unsigned s_flipped = 0;
+    static const bool s_cordOff = coop::config::ResolveFlag(coop::config_registry::rows::car_charger_cord_off);
+    if (s_cordOff) {
+        UE_LOGI("[REFUSE] cord refused (#%u)", ++s_flipped);
+        SetB(ch, g_l.plugged, (told->second.flags & N::kCarChargerPlugged) == 0);
     }
+    const N::CarChargerRow now = ReadCharger(ch, eid);
+    // Its cord is the host's: a local plug or unplug (this copy's own cord event) is put back, never asked.
+    const bool cordOff = ((now.flags ^ told->second.flags) & N::kCarChargerPlugged) != 0;
+    Replug& rp = g_replug[eid];
+    if (!cordOff) rp = Replug{};   // the last put-back held
+    if (cordOff && t >= rp.after) {
+        if (rp.tries < 0xFF) ++rp.tries;
+        if (rp.tries > kFreeReplugs) {
+            const int doublings = std::min<int>(rp.tries - kFreeReplugs - 1, 5);
+            rp.after = t + std::min<uint64_t>(2000ull << doublings, 60000ull);
+            if (rp.tries == kFreeReplugs + 1)
+                UE_LOGW("car_charger_sync: car charger eid=%u's cord was put back %u times here and something flips "
+                        "it again -- put back less often", eid, static_cast<unsigned>(kFreeReplugs));
+        }
+        SetB(ch, g_l.plugged, (told->second.flags & N::kCarChargerPlugged) != 0);
+        g_applying = true;
+        CallNoArgs(ch, L"setBulb");
+        g_applying = false;
+        ++g_replugs;
+        if (g_replugs == 1 || g_replugs % 100 == 0)
+            UE_LOGI("car_charger_sync: car charger eid=%u's cord read %s here -- the host's %s put back (#%u)", eid,
+                    (now.flags & N::kCarChargerPlugged) ? "in" : "out",
+                    (told->second.flags & N::kCarChargerPlugged) ? "in" : "out", g_replugs);
+    }
+    if (SameClips(told->second, now)) return;
+    N::CarChargerIntentPayload p{};
+    p.row = now;
+    if (s.SendReliable(N::ReliableKind::CarChargerIntent, &p, sizeof(p))) ++g_asked;
+    // Asked once; the host's row answers. Only the clips are this player's: the cord and done stay the host's.
+    const uint8_t clips = N::kCarClipRedToRed | N::kCarClipBlueToRed;
+    told->second.red = now.red;
+    told->second.blue = now.blue;
+    told->second.flags = static_cast<uint8_t>((now.flags & clips) | (told->second.flags & ~clips));
+    UE_LOGI("car_charger_sync: this player moved a clip of car charger eid=%u (red on %u, blue on %u, flags %u) -- "
+            "told the host", eid, now.red, now.blue, static_cast<unsigned>(now.flags));
 }
 
 // ---------------------------------------------------------------- the watch
@@ -366,42 +388,51 @@ sg::Verdict OnTickPre(const sg::Call& c) {
     return sg::Verdict::Cancel;
 }
 
-bool g_watchRegistered = false, g_watchSettled = false;
+// The host's charger ticks only while its cord is in, and that tick charges its red clip's battery.
+void OnTickPost(const sg::Call& c) {
+    if (!c.object || IsClient() || !ChargerReady() || !Of(c.object, g_l.charger)) return;
+    HostCharger(c.object);
+    HostBattery(Ref(c.object, g_l.red));
+    HostBattery(Ref(c.object, g_l.blue));
+}
 
-void SettleWatch() {
-    if (g_watchSettled) return;
-    if (!g_watchRegistered) {
-        g_watchRegistered = true;
-        if (!sg::WatchName(kRowTick, kTag, &OnTickPre, nullptr)) {
-            g_watchSettled = true;
-            UE_LOGE("car_charger_sync: the gate took no watch on %ls -- a client's car chargers charge on their own",
-                    kRowTick.Name());
-            return;
-        }
-    }
-    sg::ResolvePendingNames();
-    if (!sg::NameWatchSettled(kRowTick, kTag)) return;
-    g_watchSettled = true;
-    if (sg::NameWatchLive(kRowTick, kTag)) UE_LOGI("car_charger_sync: the watch on %ls is live", kRowTick.Name());
-    else UE_LOGE("car_charger_sync: the watch settled dead -- a client's car chargers charge on their own");
+// A clip's release, a cord or a done (setBulb), or a drag's start: on the host the row goes out, on a client this
+// player's clip move is asked and its own cord put back.
+void OnChangePost(const sg::Call& c) {
+    if (!c.object || !ChargerReady() || !Of(c.object, g_l.charger)) return;
+    N::Session* const s = g_session.load(std::memory_order_acquire);
+    if (!s || !s->running() || !s->connected()) return;
+    if (s->role() != N::Role::Host) return ClientLook(*s, c.object);
+    HostCharger(c.object);
+    HostAllBatteries();
 }
 
 }  // namespace
 
-void Install(coop::net::Session* session) { g_session.store(session, std::memory_order_release); }
+void Install(coop::net::Session* session) {
+    g_session.store(session, std::memory_order_release);
+    static bool s_watched = false;
+    if (s_watched) return;
+    s_watched = true;
+    const bool a = sg::WatchName(kRowTick, kTag, &OnTickPre, &OnTickPost);
+    const bool b = sg::WatchName(kRowSetBulb, kTag, nullptr, &OnChangePost);
+    const bool d = sg::WatchName(kRowDrag, kTag, nullptr, &OnChangePost);
+    if (!a || !b || !d)
+        UE_LOGE("car_charger_sync: the gate took no watch on %ls -- a client's car chargers charge on their own",
+                !a ? kRowTick.Name() : !b ? kRowSetBulb.Name() : kRowDrag.Name());
+}
 
 void Tick() {
+    g_refusals.Flush(N::RefusalTally::Clock::now());
     N::Session* s = g_session.load(std::memory_order_acquire);
     if (!s || !s->running() || !s->connected()) return;
-    SettleWatch();
     Refresh();
-    if (s->role() == N::Role::Host) return HostTick(*s, false);
+    if (s->role() == N::Role::Host) return;
     const uint64_t t = Now();
     for (auto it = g_parkedCh.begin(); it != g_parkedCh.end();)
         it = (ApplyCharger(it->second.row) || t >= it->second.until) ? g_parkedCh.erase(it) : std::next(it);
     for (auto it = g_parkedBat.begin(); it != g_parkedBat.end();)
         it = (ApplyBattery(it->second.row) || t >= it->second.until) ? g_parkedBat.erase(it) : std::next(it);
-    ClientLook(*s);
 }
 
 void OnPeerWorldReady(int slot) {
@@ -423,13 +454,14 @@ void OnPeerWorldReady(int slot) {
 
 void OnIntent(int slot, const coop::net::CarChargerIntentPayload& p) {
     N::Session* s = g_session.load(std::memory_order_acquire);
-    if (!s || s->role() != N::Role::Host) return;
+    if (!s || s->role() != N::Role::Host || slot <= 0 || slot >= static_cast<int>(N::kMaxPeers)) return;
     Refresh();
     void* const ch = ActorOf(p.row.eid);
     void* const red = ActorOf(p.row.red);
     void* const blue = ActorOf(p.row.blue);
     const char* why = nullptr;
-    if (!ChargerReady() || !BatteryReady()) why = "the classes' fields did not resolve";
+    if (!g_bucket[slot].Take(kBudget, N::NowMs())) why = "past the slot's budget";
+    else if (!ChargerReady() || !BatteryReady()) why = "the classes' fields did not resolve";
     else if (!ch || !Of(ch, g_l.charger)) why = "the host holds no such car charger";
     else if (!coop::element::IntentTarget::ForClientIntent(*s, static_cast<uint8_t>(slot), kReachCm).Authorize(ch))
         why = "out of the sender's reach";
@@ -437,9 +469,9 @@ void OnIntent(int slot, const coop::net::CarChargerIntentPayload& p) {
         why = "a clip names no ATV battery the host holds";
     if (why) {
         ++g_refused;
-        UE_LOGI("car_charger_sync: slot %d's clip move on car charger eid=%u refused: %s", slot, p.row.eid, why);
+        g_refusals.Note(static_cast<uint8_t>(slot), why, N::RefusalTally::Clock::now());
         if (ch) g_sentCh.erase(ch);   // its own copy moved the clip: the host's row is owed to it again
-        HostTick(*s, true);
+        HostCharger(ch);
         return;
     }
     N::CarChargerRow r = p.row;
@@ -451,7 +483,8 @@ void OnIntent(int slot, const coop::net::CarChargerIntentPayload& p) {
     ++g_edits;
     UE_LOGI("car_charger_sync: slot %d's clips on car charger eid=%u set here (red on %u, blue on %u, flags %u)", slot,
             p.row.eid, p.row.red, p.row.blue, static_cast<unsigned>(r.flags));
-    HostTick(*s, true);
+    HostCharger(ch);
+    HostAllBatteries();
 }
 
 void OnState(const coop::net::CarChargerStatePayload& p) {
@@ -475,8 +508,9 @@ void OnDisconnect() {
     g_parkedCh.clear();
     g_parkedBat.clear();
     g_replug.clear();
-    g_nextPoll = g_nextLook = 0;
     g_rowsSent = g_edits = g_refused = g_applied = g_asked = g_replugs = 0;
+    for (N::IntentBucket& b : g_bucket) b.Reset();
+    g_refusals.Clear();
 }
 
 }  // namespace coop::car_charger_sync

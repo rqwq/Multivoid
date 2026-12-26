@@ -17,29 +17,44 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace ue_wrap::object_index {
 
-// Register the listeners, and the drain as the game-thread dispatcher's prologue: before every batch
-// of posted tasks, from the first after boot, the index applies the engine's notifications up to its
-// per-drain budget, so after a level load it trails for a few batches. Idempotent; false until
-// reflection has resolved. The seed
+// Register the listeners, and the drain as the game-thread dispatcher's share: before every frame's
+// posted tasks, from the first after boot, and inside a level load at outermost dispatches, the index
+// applies the engine's notifications up to its per-drain budget, so after a level load it trails for a
+// few frames. Idempotent; false until reflection has resolved. The seed
 // runs on the first Drain, so events recorded between the two are folded in rather than lost.
 bool Install();
 
-// Apply the queued events, seeding first; budgeted per call, and the dispatcher's prologue calls it
-// once per batch of posted tasks, so a level load's backlog spreads over batches (a frame with several
-// batches applies several budgets). Returns the number of events applied. Game thread; re-entry from
-// inside a drain applies nothing.
+// Apply the queued events, seeding first; budgeted per call: each frame calls it once, before its
+// tasks, and a level load, which runs no frame, in shares, so a load's backlog spreads instead of
+// landing whole on one call. Returns the number of events applied. Game thread; re-entry from inside
+// a drain applies nothing.
 size_t Drain();
 
 bool IsSeeded();
 
+// Hand reflection's finders the index's answers (reflection::SetClassIndex). Once, at boot beside Install: they ask only on
+// the game thread once the index is seeded, and walk the object array until then.
+void AnswerFinders();
+
+// True while the drain's callbacks run (a listener's OnClassLoaded, a class_ready `ready`): the engine's object array is
+// being walked, so a callback there may read and may not create or destroy an object; it posts the work to the game thread
+// instead. engine::DestroyActor and the spawn wrappers assert it false. Game thread.
+bool InDrain();
+
 // The events the last drain took from the engine's notifications and left for the next, being over
 // its budget: zero when, as of that drain, the index held every birth and death the engine had
-// announced. After a level load it stays above zero for a few batches, and an object born in the
+// announced. After a level load it stays above zero for a few frames, and an object born in the
 // load may be missing until then: the events apply in order, so at zero every one is in. Game thread.
 size_t Backlog();
+
+// The births the engine has announced and no drain has applied, at this instant: a level load leaves many. It
+// moves what the listeners queued behind the pending events, as a finder does, and applies nothing; it costs a
+// pass over them. Zero before the seed and inside a drain. Game thread.
+size_t UnappliedBirths();
 
 using InstanceFn = void (*)(void* ctx, void* obj, int32_t index);
 using ClassFn    = void (*)(void* ctx, void* cls, void* anyInstance);
@@ -50,12 +65,26 @@ using ClassFn    = void (*)(void* ctx, void* cls, void* anyInstance);
 size_t ForEachInstance(void* cls, InstanceFn fn, void* ctx);
 
 // Every class with at least one such instance, with one of them. Same contract.
-size_t ForEachClass(ClassFn fn, void* ctx);
+// `unreadable` receives how many listed classes were passed over, no instance of theirs being readable yet: their
+// finishing moves no ClassSetVersion, so a list kept by that number is complete only when it is 0.
+size_t ForEachClass(ClassFn fn, void* ctx, size_t* unreadable = nullptr);
 
 // Every live instance of `base` or of any class descending from it (16 hops at most): ForEachInstance over each listed
 // class whose parent chain reaches `base`, so a Blueprint subclass with no body of its own is met with its parent's.
 // Same contract; a walk of the listed classes per call.
 size_t ForEachInstanceOfKind(void* base, InstanceFn fn, void* ctx);
+
+// Every instance of each loaded class `accept` takes, copied, in slot order, for a caller that would else
+// walk the object array. `accept` is asked once a class, with one of its instances. Default objects and
+// objects still loading or dying are left out. It counts the births no drain has applied and applies none;
+// before the seed and inside a drain it walks the object array. The list is a copy, so the caller may
+// create or destroy objects as it goes and re-checks liveness when it does. Game thread; event or 1 Hz
+// rate. `accept` may ask a finder; it must not drain (Drain, DrainAll): it is asked while the lists are walked.
+std::vector<void*> InstancesWhere(bool (*accept)(void* cls, void* anyInstance));
+
+// Every instance of the loaded class named (exactly it, not its subclasses): InstancesWhere's list, contract and order
+// for one class.
+std::vector<void*> InstancesOf(const wchar_t* className);
 
 // A number that moves whenever a class gains its first listed instance or loses its last. ClassByName
 // answers null while a class loads, and the class finishing moves no number, so a list derived from
@@ -86,37 +115,64 @@ uint64_t ClassListingId(void* cls);
 
 // The loaded class whose short name is `name`, compared without case as the engine compares names:
 // a class object the index holds, found in one lookup whether or not the class has an instance.
-// Null when no such class is loaded, or while it is still being loaded. Where two packages load
-// classes of one name, the first still standing. Game thread.
+// Null when no such class is loaded, or while it is still being loaded. Where two listings of one
+// name stand at once (a world's class and its successor, or two packages), the newest loaded one.
+// Game thread.
 void* ClassByName(const wchar_t* name);
 
-// The one observer of the class set and of births (the scan hub): a class's first instance
-// appeared, its last one went, an instance was born (after the class callback, when both fire).
-// Called from Drain; seeded objects appear only through OnClassAppeared.
-struct Observer {
-    void* ctx;
-    void (*OnClassAppeared)(void* ctx, void* cls, void* firstObj);
-    void (*OnClassGone)(void* ctx, void* cls);
-    void (*OnObjectCreated)(void* ctx, void* obj, void* cls, int32_t index);
-};
-void SetObserver(const Observer& o);
+// The short name the index lists the class object `cls` under now, or null when it lists no such class. `cls` is read only
+// while its listed slot holds it: a pointer to a class unloaded since answers null, its death applied or not. The text is
+// the index's own, valid until the next drain or the class's unlisting, so a caller compares it at once and keeps no
+// pointer to it. No allocation. Game thread (asserted).
+const wchar_t* ClassListedName(void* cls);
 
-// Every birth and death of a listed object, at the drain that applies it, for a consumer that keeps its own
-// index of a few classes as current as this one: after the observer's callbacks for a birth, before the
-// unlink for a death, which carries the class the slot was listed under (a tenant replaced before its own
-// death drained is reported dead too). Seeded objects are not reported, so a listener enumerates what it
-// needs with ForEachInstance when it starts. A death's object may already be freed: compare its pointer,
-// never read through it. A callback must not create or destroy objects. Any number; a second add of the
-// same callbacks is a no-op; false only for a listener with no callback. Game thread. Source keeps entity listeners the same way
-// (reference/source-sdk-2013/src/game/server/entitylist.h:343, IEntityListener).
+// Every birth and death of a listed object, and every class's first appearance and last departure, at the drain
+// that applies it, for a consumer that keeps its own index of a few classes as current as this one. Each
+// listener is called in registration order, and an event is delivered in one order to all of them:
+//   a birth that makes its class's count 1: every OnClassAppeared (the class, with that first instance), then
+//     every OnCreated;
+//   a death, or a slot's tenant replaced before its own death drained: every OnDeleted, then the unlink, then,
+//     when the class lost its last instance, every OnClassGone.
+// OnDeleted carries the class the slot was listed under. Seeded objects are not reported as births: the seed
+// walk calls OnClassAppeared once per class with its first instance, and a listener enumerates the instances
+// it needs with ForEachInstance when it starts. A late listener meets every listed class once at its add (each
+// class with a readable instance, the same pair the seed gives), then the live ones; a listener added before
+// the seed hears them from the seed walk, not twice. A death's object may already be freed: compare its pointer,
+// never read through it. A callback must not create or destroy objects. Any number; a second add of the same
+// callbacks and ctx is a no-op; false for a listener with no callback, and inside a drain (the drain walks
+// the list by position). Game thread.
 struct Listener {
+    // The engine keeps its own create and delete listeners as lists (FUObjectCreateListener, ported in
+    // ue_wrap/core/uobject_listeners; UE4SS registers on them at reference/RE-UE4SS/UE4SS/src/GUI/LiveView.cpp:809), and
+    // Source keeps entity listeners the same way (reference/source-sdk-2013/src/game/server/entitylist.h:343,
+    // IEntityListener).
     void* ctx;
     void (*OnCreated)(void* ctx, void* obj, void* cls, int32_t index);
     void (*OnDeleted)(void* ctx, void* obj, void* cls, int32_t index);
+    void (*OnClassAppeared)(void* ctx, void* cls, void* firstObj) = nullptr;
+    // A class with no readable instance at the add (or at the seed) is never announced, yet its Gone arrives when it
+    // empties: OnClassGone must tolerate a class its listener never met.
+    void (*OnClassGone)(void* ctx, void* cls) = nullptr;
+    // Once per listing of a class, when that listing reads loaded (its functions linked): in the drain that lists it when it
+    // already does, else in the first later drain that finds it so, after that drain's other events. A listing unlisted before
+    // it loaded is never announced; a class loaded again is a new listing, announced again. A late listener meets every listing
+    // already announced once at its add, and a listing still waiting reaches it with the rest. This is a check, not an event:
+    // the engine announces no load finish (the flag clears inside its native loader, which neither the create and delete lists,
+    // the script gate nor ProcessEvent sees), so the index looks at the listings still waiting once per drain, and only while
+    // there are any. MTA's model streaming is a pulse check too (CStreamingSA.cpp, HasModelLoaded).
+    void (*OnClassLoaded)(void* ctx, void* cls) = nullptr;
+    // Once when a listed class object is unlisted (its listing ends: the class unloaded, or its slot reused), with the
+    // listing's identity, the number ClassListingId answered while it was listed. The listing is already gone when the
+    // callback runs, so ClassListingId(cls) answers 0 (or a newer listing's id at the same address): the holder of what it
+    // derived from the class compares `listingId` with the one it stored. Never read through `cls`; the class is freed or
+    // about to be. Delivered in the drain that applies the death, in registration order, even for a listing that was never
+    // announced loaded. A holder drops what it took from the class here, and takes it again when the next listing is announced.
+    void (*OnClassUnlisted)(void* ctx, void* cls, uint64_t listingId) = nullptr;
 };
+// A late add is one walk of the listed classes on the game thread.
 bool AddListener(const Listener& l);
 
-// Take back a listener added with the same three fields: false when none matches, and inside a drain (a callback may not
+// Take back a listener added with the same fields: false when none matches, and inside a drain (a callback may not
 // change the list the drain is walking). For a short-lived reader, such as a drill waiting on one birth. Game thread.
 bool RemoveListener(const Listener& l);
 
@@ -132,7 +188,7 @@ bool IsDeadTenant(void* obj, int32_t index, void* cls);
 // and death up to this call, so a reader whose "not there" must be true at this instant asks for it. It lands
 // a level load's backlog on one task, which the budget exists to spread, so it answers a miss, never a tick.
 // Returns the events applied, or SIZE_MAX when it could not run: off the game thread, before Install, or
-// inside a drain (an observer's or a listener's callback). Its calls, events and slowest call are in the
+// inside a drain (a listener's callback). Its calls, events and slowest call are in the
 // 60 s summary.
 size_t DrainAll();
 
@@ -148,14 +204,24 @@ struct Parity {
 };
 Parity DebugCompareWithWalk();
 
-// A boot check of the class listing identity (ClassListingId) on fake class objects and a fake name driven
-// through the listing functions, so it needs no engine: listed, unlisted, listed again at the same address, a
-// second class unlisting, and an address listed under two slots. Run before Install; it leaves no entry
-// behind, and advances ClassUnlistVersion by 4 (no reader holds its absolute value). It runs on the boot thread
+// A boot check of the class listing identity (ClassListingId), the listener list and the load announce on fake class
+// objects, a fake name and a fake log lookup driven through the listing functions, so it needs no engine: listed,
+// unlisted, listed again at the same address, a second class unlisting, an address listed under two slots, and
+// the announce and the late replay of OnClassLoaded. Run before Install; it leaves no entry
+// behind, and advances ClassUnlistVersion by 8 (no reader holds its absolute value). It runs on the boot thread
 // and calls a game-thread accessor, silent there only because the game thread is not yet known: it must stay
 // before Install.
 // Logs "object_index selftest ALL PASS (<n> checks)" or one FAIL line per check.
 bool RunSelftest();
+
+// Red arm of coop/dev/object_index_probe: while on, a listener added with class callbacks silences the class callbacks of every
+// listener added before it, which reproduces the one-slot observer defect the listener list removed. Off by default.
+// Game thread.
+void DebugSetSingleSlot(bool on);
+
+// Red arm of coop/dev/class_ready_drill: while on, a listing that reads loaded leaves the waiting set with no OnClassLoaded
+// announced to anyone. Off by default. Game thread.
+void DebugSetAnnounceOff(bool on);
 
 // Test hooks: coop/dev/recycled_slot_drill stages a recycled slot through them. Game thread.
 // Unlink whatever the slot lists; nothing when it lists nothing.

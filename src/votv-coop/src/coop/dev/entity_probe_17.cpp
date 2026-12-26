@@ -3,6 +3,7 @@
 
 #include "entity_probe_detail.h"   // co-located private header
 #include "ue_wrap/actors/paper_canvas.h"   // the paper mode's picture read
+#include "coop/world/alien_dropper_sync.h"   // the halloween mode's dropper hints
 
 namespace coop::dev::entity_probe::detail {
 
@@ -89,16 +90,15 @@ void OmegaHoldStep(coop::net::Session& session, bool host, uint64_t t) {
             host ? "host" : "client", static_cast<unsigned long long>(t / 1000u),
             held ? R::ClassNameOf(held).c_str() : L"nothing", attached ? 1 : 0, kill ? 1 : 0,
             hand && R::IsLive(hand) ? R::ClassNameOf(hand).c_str() : L"nothing");
-    if (host && t >= 96000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 96000u) ArmDone();
 }
 
-// VOTVCOOP_ENTITY_PROBE=erie: a client's acts on the living Erie (coop/creatures/erie_sync). HOST 60 s: a living Erie
+// VOTVCOOP_ENTITY_PROBE=erie: a client's acts on the living Erie (coop/props/prop_act_erie, coop/creatures/erie_carry_sync). HOST 60 s: a living Erie
 // 2 m before it, slot 1 sent 1 m before it. Slot 1, through the Erie's own bodies on its copy: 66 s a cheese into its
 // hand, 68 s the feed (playerUsedOn); 74 s a hit (addDamage); 80 s a cut (slice); 92 s the pick-up of the nearest Erie
 // (actionOptionIndex 7). Every peer, each 2 s from 62 s (`[ERIE]`): the Eries, chops, drags and Erie holds, and the hand.
 bool ErieMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "erie";
-    return v;
+    return ArmIs("erie");
 }
 
 void ErieStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -177,15 +177,14 @@ void ErieStep(coop::net::Session& session, bool host, uint64_t t) {
             host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), count(L"eriePlushLive_C"),
             count(L"eriePlushLive_evil_C"), count(L"eriePlushLive_good_C"), count(L"erieChop_C"), count(L"erieDrag_C"),
             count(L"prop_erieHold_C"), hand && R::IsLive(hand) ? R::ClassNameOf(hand).c_str() : L"nothing");
-    if (host && t >= 102000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 102000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=plank: a saw's cut of a plank. HOST 60 s: a plank 2 m before it, slot 1 sent 1 m before it. Slot 1:
 // 66 s a saw into its hand, 68 s its look set on the plank and its right use. Every peer, each 2 s from 62 s (`[PLANK]`): the
 // planks there and their scales.
 bool PlankMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "plank";
-    return v;
+    return ArmIs("plank");
 }
 
 void PlankStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -238,7 +237,7 @@ void PlankStep(coop::net::Session& session, bool host, uint64_t t) {
         list += b;
     }
     UE_LOGI("[PLANK] %s t=%llu: planks %d, scales%s", host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), n, list.c_str());
-    if (host && t >= 86000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 86000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=paper: a drawable paper's drawing. HOST 60 s: a drawable paper 2 m before it, slot 1 sent 1 m before
@@ -246,8 +245,7 @@ void PlankStep(coop::net::Session& session, bool host, uint64_t t) {
 // the paper's render target painted red, 72 s the screen closed (its active interface cleared). Every peer, each 2 s from
 // 62 s (`[PAPER]`): a hash of its copy's picture.
 bool PaperMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "paper";
-    return v;
+    return ArmIs("paper");
 }
 
 void PaperStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -312,7 +310,7 @@ void PaperStep(coop::net::Session& session, bool host, uint64_t t) {
     for (uint8_t b : png) h = (h ^ b) * 16777619u;
     UE_LOGI("[PAPER] %s t=%llu: paper %d picture %zu bytes hash %08x", host ? "host" : "client", static_cast<unsigned long long>(t / 1000u),
             ok ? 1 : 0, png.size(), h);
-    if (host && t >= 92000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 92000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=doll: the Store's bunny doll, a ragdoll. HOST 60 s: a bunny doll 2 m before it, slot 1 sent 1 m
@@ -337,14 +335,12 @@ bool DollMeshMove(void* doll, const ue_wrap::FVector& to) {
 }
 
 bool DollMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "doll" ||
-                          coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "corpse";
-    return v;
+    return ArmIs("doll") || ArmIs("corpse");
 }
 
 // The ragdoll the doll drill lays: the bunny doll, or for `corpse` a zombie's corpse (ragdoll_zombie_C), one no client has.
 const wchar_t* DollClass() {
-    static const bool corpse = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "corpse";
+    const bool corpse = ArmIs("corpse");
     return corpse ? L"ragdoll_zombie_C" : L"ragdoll_bunnydoll_C";
 }
 
@@ -405,18 +401,19 @@ void DollStep(coop::net::Session& session, bool host, uint64_t t) {
     DollMeshPlace(doll, at);
     UE_LOGI("[DOLL] %s t=%llu: dolls %d | nearest at (%.0f, %.0f, %.0f)", host ? "host" : "client", static_cast<unsigned long long>(t / 1000u),
             n, at.X, at.Y, at.Z);
-    if (host && t >= 130000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 130000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=halloween: the Halloween pumpkins, a zombie's rise and the alien dropper (coop/world/
-// halloween_sync, coop/creatures/zombie_sync). HOST 60 s: a Halloween master named the gamemode's, three pumpkins 2 to 4 m
+// halloween_sync, coop/creatures/creature_show_looks). HOST 60 s: a Halloween master named the gamemode's, three pumpkins 2 to 4 m
 // before it, slot 1 sent 1 m before it. Slot 1, 64 s: a pumpkin of its own beside it (the host has none there); 72 s
 // the take of the nearest pumpkin (actionOptionIndex). HOST 80 s: a zombie 3 m up beside it (its landing rises it);
 // 100 s: the alien summoner 4 m up 15 m away. Every peer, each 2 s from 62 s (`[HLW]`): pumpkins, the master's count,
-// zombies and the nearest one's skin, hidden, rise and mesh height, droppers and alien zombies.
+// zombies and the nearest one's skin, hidden, rise and mesh height, droppers and alien zombies. Every peer, 140 s: its
+// health set to 50, so the dropper's heal (its third hint, about 61 s after it lands) shows; the report runs to 198 s
+// with the dropper's hints taken here, the heal armed here and the health.
 bool HalloweenMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "halloween";
-    return v;
+    return ArmIs("halloween");
 }
 
 void HalloweenStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -474,8 +471,22 @@ void HalloweenStep(coop::net::Session& session, bool host, uint64_t t) {
                     }) ? 1 : 0);
         }
     }
+    void* slotObj = nullptr;
+    if (const int32_t so = gm ? R::FindPropertyOffset(R::ClassOf(gm), L"saveSlot") : -1; so >= 0)
+        std::memcpy(&slotObj, static_cast<uint8_t*>(gm) + so, sizeof(slotObj));
+    if (slotObj && !R::IsLive(slotObj)) slotObj = nullptr;
+    const int32_t ho = slotObj ? R::FindPropertyOffset(R::ClassOf(slotObj), L"health") : -1;
+    static bool s_hurt = false;
+    if (!s_hurt && t >= 140000u && ho >= 0) {
+        s_hurt = true;
+        const float half = 50.f;
+        std::memcpy(static_cast<uint8_t*>(slotObj) + ho, &half, sizeof(half));
+        UE_LOGI("[HLW] %s: its health set to 50", host ? "host" : "client");
+    }
+    float health = -1.f;
+    if (ho >= 0) std::memcpy(&health, static_cast<uint8_t*>(slotObj) + ho, sizeof(health));
     static uint64_t s_report = 0;
-    if (t < 62000u || t > 136000u || t < s_report) return;
+    if (t < 62000u || t > 200000u || t < s_report) return;
     s_report = t + 2000u;
     int32_t counted = -1;
     void* master = nullptr;
@@ -511,18 +522,18 @@ void HalloweenStep(coop::net::Session& session, bool host, uint64_t t) {
             rise = (static_cast<uint8_t*>(anim)[off] & mask) ? 1 : 0;
     }
     UE_LOGI("[HLW] %s t=%llu: pumpkins %d (counted %d) | zombies %d, nearest skin %d hidden %d rise %d mesh %.0f | droppers %d | "
-            "alien zombies %d",
+            "alien zombies %d | hints taken %u, heal armed %d, health %.0f",
             host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), count(L"halloweenPumpkin_C"), counted,
-            count(L"npc_zombie_C"), skinAt, hidden, rise, meshZ, count(L"ufoAlienDropper_C"), count(L"npc_zombie_alien_C"));
-    if (host && t >= 134000u) UE_LOGI("[ENTITY] done");
+            count(L"npc_zombie_C"), skinAt, hidden, rise, meshZ, count(L"ufoAlienDropper_C"), count(L"npc_zombie_alien_C"),
+            coop::alien_dropper_sync::HintsTaken(), coop::alien_dropper_sync::HealArmed() ? 1 : 0, health);
+    if (host && t >= 198000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=pranks: the eventer's pranks made the host's (coop/world/prank_sync, the catch). HOST 60 s: the
 // salt event; 66 s: the oil prank; 72 s: the jumping alien prank; 80 s: the nearest alien shown, as its box does.
 // Every peer, each 2 s from 62 s (`[PRANK]`): salt piles, oil spawners, oil stains, aliens and whether the nearest hides.
 bool PrankMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "pranks";
-    return v;
+    return ArmIs("pranks");
 }
 
 void PrankStep(bool host, uint64_t t) {
@@ -544,7 +555,10 @@ void PrankStep(bool host, uint64_t t) {
         ue_wrap::FVector at{};
         E::TryGetActorLocation(me, at);
         void* const a = Tools2NearestOf(L"alienJump_C", at, 1e6f);
-        UE_LOGI("[PRANK] host: the alien shown (ok=%d)", a && E::SetActorHiddenInGame(a, false) ? 1 : 0);
+        // Its box's own overlap, as a player walking in runs it: the show prank_sync watches.
+        UE_LOGI("[PRANK] host: the alien shown by its box (ok=%d)",
+                BaskCall(a, L"BndEvt__hillRollerSpawner_Box_K2Node_ComponentBoundEvent_1_ComponentBeginOverlapSignature__"
+                            L"DelegateSignature") ? 1 : 0);
     }
     const auto count = [](const wchar_t* cls) {
         int n = 0;
@@ -564,17 +578,16 @@ void PrankStep(bool host, uint64_t t) {
     UE_LOGI("[PRANK] %s t=%llu: salt piles %d | oil spawners %d | oil stains %d | aliens %d (nearest hidden %d)",
             host ? "host" : "client", static_cast<unsigned long long>(t / 1000u), count(L"saltpile_C"), count(L"oilStainSpawn_C"),
             count(L"grime_oil_C"), count(L"alienJump_C"), hidden);
-    if (host && t >= 110000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 110000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=easter: the Easter bunny the host's (coop/world/easter_sync, coop/world/prank_sync). HOST 60 s:
 // an ominous bunny 3 m before it, slot 1 sent 1 m before it; 64 s: its talk's end (fin: the eggs and the thrown items).
-// Slot 1, 72 s: an egg given to the bunny (playerUsedOn). HOST 84 s: the bunny hidden, as an eaten egg's spawner does;
+// Slot 1, 72 s: an egg given to the bunny (playerUsedOn). HOST 84 s: an eaten egg's spawner (bunnySpawner_C), which hides it 4 s on;
 // 92 s: the bunny ended with its eggs out (the angry bunny). Every peer, each 2 s from 62 s (`[EASTER]`): bunnies and
 // whether the nearest hides, eggs, angry bunnies.
 bool EasterMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "easter";
-    return v;
+    return ArmIs("easter");
 }
 
 void EasterStep(coop::net::Session& session, bool host, uint64_t t) {
@@ -601,8 +614,9 @@ void EasterStep(coop::net::Session& session, bool host, uint64_t t) {
         UE_LOGI("[EASTER] host: the bunny's talk ends (ran=%d)", BaskCall(bunny(), L"fin") ? 1 : 0);
     } else if (host && s_hostDid == 2 && t >= 84000u) {
         s_hostDid = 3;
-        void* const b = bunny();
-        UE_LOGI("[EASTER] host: the bunny hidden (ok=%d)", b && E::SetActorHiddenInGame(b, true) ? 1 : 0);
+        // An eaten egg's spawner, the game's own: 4 s on it hides the bunny and mints the angry one.
+        UE_LOGI("[EASTER] host: an eaten egg's bunny spawner (ok=%d)",
+                SpawnStamped(L"bunnySpawner_C", ue_wrap::FVector{s_base.X - 300.f, s_base.Y, s_base.Z}) ? 1 : 0);
     } else if (host && s_hostDid == 3 && t >= 92000u) {
         s_hostDid = 4;
         UE_LOGI("[EASTER] host: the bunny ended (ok=%d)", E::DestroyActor(bunny()) ? 1 : 0);
@@ -634,16 +648,15 @@ void EasterStep(coop::net::Session& session, bool host, uint64_t t) {
     UE_LOGI("[EASTER] %s t=%llu: bunnies %d (nearest hidden %d) | eggs %d | angry bunnies %d", host ? "host" : "client",
             static_cast<unsigned long long>(t / 1000u), count(L"ominousBunny_C"), hidden, count(L"prop_easteregg_bunnyOwn_C"),
             count(L"superHolyShitAngryBunny_C"));
-    if (host && t >= 114000u) UE_LOGI("[ENTITY] done");
+    if (host && t >= 114000u) ArmDone();
 }
 
 // VOTVCOOP_ENTITY_PROBE=church: the church and the fires the host's (coop/world/prank_sync, the catch, the refusals).
-// HOST 60 s: the wandering church moved 8 m; 66 s: a lightning height probe 15 m away (its strikes); 72 s: a green fire
+// HOST 60 s: the wandering church's own wander (tp); 66 s: a lightning height probe 15 m away (its strikes); 72 s: a green fire
 // 6 m before it; 84 s: that fire ended. Every peer, each 2 s from 62 s (`[CHURCH]`): the church's place, green fires,
 // lightning strikes and probes.
 bool ChurchMode() {
-    static const bool v = coop::config::ReadEnv("VOTVCOOP_ENTITY_PROBE") == "church";
-    return v;
+    return ArmIs("church");
 }
 
 }  // namespace coop::dev::entity_probe::detail

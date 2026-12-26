@@ -2,8 +2,13 @@
 
 #include "coop/creatures/kerfur_color_sync.h"
 
+#include "coop/config/config.h"
+#include "coop/config/config_registry.h"
 #include "coop/element/intent_authority.h"
 #include "coop/element/registry.h"
+#include "coop/net/intent_bucket.h"
+#include "coop/net/net_clock.h"
+#include "coop/net/refusal_tally.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
@@ -191,6 +196,9 @@ sg::Verdict OnApplyPre(const sg::Call& c) {
         if (off >= 0) std::memcpy(g_picked[c.object].data(), c.locals + off, sizeof(float) * 3);
     }
     if (g_applying || !IsClient() || !c.object || !PaintedOf(c.object)) return sg::Verdict::Run;
+    // Dev red of the sibling drill, never set: the pick runs on this copy alone, as before the ask existed.
+    static const bool askOff = coop::config::ResolveFlag(::coop::config_registry::rows::kerfur_color_ask_off);
+    if (askOff) return sg::Verdict::Run;
     const uint32_t eid = EidOf(c.object);
     const int32_t off = c.locals ? R::FindParamOffset(c.function, L"color") : -1;
     if (!eid || off < 0) return sg::Verdict::Run;
@@ -240,48 +248,39 @@ void OnApplyPost(const sg::Call& c) {
     if (IsHost() && c.object) HostAnnounce(c.object);
 }
 
+// HOST: each sender's picks at the picker's own pace (its 50 ms merge, so 20 a second); refusals summed per window.
+constexpr N::IntentBudget kBudget{20.0f, 20.0f};
+N::IntentBucket g_bucket[N::kMaxPeers];
+N::RefusalTally g_refusals{"kerfur_color_sync"};
+
 // A refused pick: the host's colour, to the sender alone, so a copy that drifted is put back.
-void Refuse(int slot, const char* why, void* actor, uint32_t eid) {
+void Refuse(int slot, const char* why, void* actor, uint32_t /*eid*/) {
     ++g_intentsRefused;
-    UE_LOGI("kerfur_color_sync: slot %d's pick on eid=%u refused: %s", slot, eid, why);
+    g_refusals.Note(static_cast<uint8_t>(slot), why, N::RefusalTally::Clock::now());
     N::KerfurColorPayload p{};
     if (actor && MakePayload(actor, p)) SendTo(slot, p);
 }
 
-bool g_watchesRegistered = false, g_watchesSettled = false;
-
-void SettleWatches() {
-    if (g_watchesSettled) return;
-    if (!g_watchesRegistered) {
-        g_watchesRegistered = true;
-        const bool a = sg::WatchName(kRowApplyOmega, kTag, &OnApplyPre, &OnApplyPost);
-        const bool b = sg::WatchName(kRowApplyKerfus, kTag, &OnApplyPre, &OnApplyPost);
-        const bool g = sg::WatchName(kRowApplyGlow, kTag, &OnApplyPre, &OnApplyPost);
-        const bool w = sg::WatchName(kRowApplyWinder, kTag, &OnApplyPre, &OnApplyPost);
-        if (!a || !b || !g || !w) {
-            g_watchesSettled = true;
-            UE_LOGE("kerfur_color_sync: the gate took no watch on the picker's apply -- a colour stays on its own copy");
-            return;
-        }
-    }
-    sg::ResolvePendingNames();
-    if (!sg::NameWatchSettled(kRowApplyOmega, kTag) || !sg::NameWatchSettled(kRowApplyKerfus, kTag) ||
-        !sg::NameWatchSettled(kRowApplyGlow, kTag) || !sg::NameWatchSettled(kRowApplyWinder, kTag))
-        return;
-    g_watchesSettled = true;
-    UE_LOGI("kerfur_color_sync: the picker's apply watches settled (Omega live=%d, Kerfus live=%d)",
-            sg::NameWatchLive(kRowApplyOmega, kTag) ? 1 : 0, sg::NameWatchLive(kRowApplyKerfus, kTag) ? 1 : 0);
-}
-
 }  // namespace
 
-void Install(coop::net::Session* session) { g_session.store(session, std::memory_order_release); }
+void Install(coop::net::Session* session) {
+    g_session.store(session, std::memory_order_release);
+    static bool s_watched = false;
+    if (s_watched) return;
+    s_watched = true;
+    const bool a = sg::WatchName(kRowApplyOmega, kTag, &OnApplyPre, &OnApplyPost);
+    const bool b = sg::WatchName(kRowApplyKerfus, kTag, &OnApplyPre, &OnApplyPost);
+    const bool g = sg::WatchName(kRowApplyGlow, kTag, &OnApplyPre, &OnApplyPost);
+    const bool w = sg::WatchName(kRowApplyWinder, kTag, &OnApplyPre, &OnApplyPost);
+    if (!a || !b || !g || !w)
+        UE_LOGE("kerfur_color_sync: the gate took no watch on the picker's apply -- a colour stays on its own copy");
+}
 
 void Tick() {
+    g_refusals.Flush(N::RefusalTally::Clock::now());
     N::Session* s = g_session.load(std::memory_order_acquire);
     if (!s || !s->running()) return;
     ResolveClasses();
-    SettleWatches();
     if (s->role() == N::Role::Client) ClientTick(*s);
 }
 
@@ -304,6 +303,8 @@ void OnIntent(int senderSlot, const coop::net::KerfurColorIntentPayload& p) {
     if (!IsHost()) return;
     void* const actor = ActorOf(p.eid);
     const Painted* const k = PaintedOf(actor);
+    if (senderSlot <= 0 || senderSlot >= static_cast<int>(N::kMaxPeers)) return;
+    if (!g_bucket[senderSlot].Take(kBudget, N::NowMs())) return Refuse(senderSlot, "past the slot's budget", actor, p.eid);
     if (!actor || !k) return Refuse(senderSlot, "the host holds no such coloured prop", actor, p.eid);
     void* const fn = R::FindDispatchFunctionCached(R::ClassOf(actor), L"intComs_applyColor");
     if (!fn) return Refuse(senderSlot, "its class takes no picked colour", actor, p.eid);
@@ -349,6 +350,8 @@ void OnDisconnect() {
             static_cast<unsigned long long>(g_intentsRefused), static_cast<unsigned long long>(g_applied),
             static_cast<unsigned long long>(g_asked));
     g_announced = g_intentsRun = g_intentsRefused = g_applied = g_asked = 0;
+    for (N::IntentBucket& b : g_bucket) b.Reset();
+    g_refusals.Clear();
 }
 
 }  // namespace coop::kerfur_color_sync

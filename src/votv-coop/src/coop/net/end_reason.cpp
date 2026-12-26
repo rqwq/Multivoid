@@ -42,8 +42,8 @@ constexpr Row kRows[] = {
     {EndReason::CouldNotSendProof,   {"MV-J16", L10N_MARK("Could not send the identity proof to the host.")}},
     {EndReason::ClientBacklogFatal,  {"MV-J17", L10N_MARK("The connection fell too far behind and was closed.")}},
     {EndReason::LeftSession,         {"MV-J18", L10N_MARK("Left the session.")}},
-    {EndReason::RendezvousUnreachable, {"MV-J19", L10N_MARK("This machine has no working connection to the signaling server, so the host could not be dialled.")}},
-    {EndReason::NoRendezvousAnswer,    {"MV-J20", L10N_MARK("The host did not answer through the signaling server. It may be offline, or reconnecting -- try again in a minute.")}},
+    {EndReason::RendezvousUnreachable, {"MV-J19", L10N_MARK("This machine has no working connection to the server list, so the host could not be dialled.")}},
+    {EndReason::NoRendezvousAnswer,    {"MV-J20", L10N_MARK("The host did not answer through the server list. It may be offline, or reconnecting -- try again in a minute.")}},
     {EndReason::HostWorldNotPrepared,  {"MV-J21", L10N_MARK("The host never finished preparing its world for you.")}},
     {EndReason::WorldDownloadStalled,  {"MV-J22", L10N_MARK("The download of the host's world stopped part way through.")}},
     {EndReason::HostWorldNotSent,      {"MV-J23", L10N_MARK("The host stopped sending the world it owed, or the connection stopped delivering it.")}},
@@ -51,13 +51,20 @@ constexpr Row kRows[] = {
     {EndReason::WorldUnusable,         {"MV-J25", L10N_MARK("The host's world arrived damaged and could not be used.")}},
     {EndReason::ProfileNotSent,        {"MV-J26", L10N_MARK("The host never sent your inventory.")}},
     {EndReason::WorldNeverSettled,     {"MV-J27", L10N_MARK("Your game loaded the world but never finished settling into it.")}},
-    {EndReason::IcePolicyUnreadable,   {"MV-J28", L10N_MARK("Your net.ice setting could not be read as all or relay. Set it to one of them in multivoid.ini, or make the file readable.")}},
-    {EndReason::RelayWithoutServer,    {"MV-J29", L10N_MARK("Your net.ice=relay allows only a relayed connection, and this session has no relay server.")}},
-    {EndReason::RelayRefusesDirect,    {"MV-J30", L10N_MARK("Your net.ice=relay keeps your address from other players, and a direct connection would show it to the host. Join a lobby that is not direct, or remove net.ice from multivoid.ini.")}},
+    {EndReason::IcePolicyUnreadable,   {"MV-J28", L10N_MARK("Your address in multivoid.ini (net.ice) is not all or relay, or the file cannot be read, so internet sessions are refused until it is set in Settings > Multiplayer: Connection > Your address.")}},
+    {EndReason::RelayWithoutServer,    {"MV-J29", L10N_MARK("Always use the relay is on, and this session has no relay server.")}},
+    {EndReason::RelayRefusesDirect,    {"MV-J30", L10N_MARK("This is an open-port game: joining it shows the host your address. Set Your address to Connect directly when possible to join it.")}},
     {EndReason::WorldNotLeft,          {"MV-J31", L10N_MARK("Your game could not leave this world for the main menu.")}},
     {EndReason::ScriptHooksUnavailable, {"MV-J32", L10N_MARK("Multivoid could not hook this game version where its scripts run, so it cannot match objects between players and no session can start. Check for a Multivoid update made for your game version.")}},
+    {EndReason::HostJoinUnreadable,    {"MV-J33", L10N_MARK("The host sent join data this game could not read. Make sure you both run the same Multivoid build.")}},
+    {EndReason::OnlineServicesOff,     {"MV-J34", L10N_MARK("Online services are off. Turn them on in Settings > Multiplayer: Connection > Online services to use the relay.")}},
+    {EndReason::CodeUnknown,           {"MV-J35", L10N_MARK("No game with this code on the selected server list.")}},
+    {EndReason::CodeBusy,              {"MV-J36", L10N_MARK("The server list is busy, try again shortly.")}},
+    {EndReason::CodeTooMany,           {"MV-J37", L10N_MARK("Too many tries. Wait a minute, then try again.")}},
+    {EndReason::CodeUnsupported,       {"MV-J38", L10N_MARK("This server list does not support game codes.")}},
+    {EndReason::UdpPortInUse,          {"MV-J39", L10N_MARK("Another program is using the UDP port this game hosts on.")}},
     // H -- the host decided
-    {EndReason::WrongPassword,           {"MV-H01", L10N_MARK("Wrong password.")}},
+    {EndReason::WrongPassword,          {"MV-H01", L10N_MARK("Wrong password.")}},
     {EndReason::PasswordRequired,        {"MV-H02", L10N_MARK("This server needs a password.")}},
     {EndReason::TooManyPasswordAttempts, {"MV-H03", L10N_MARK("Too many password attempts. Try again in ten minutes.")}},
     {EndReason::HostCannotCheckPassword, {"MV-H04", L10N_MARK("The host could not check the password.")}},
@@ -75,8 +82,9 @@ constexpr Row kRows[] = {
     {EndReason::IdentityProofTimedOut,   {"MV-H16", L10N_MARK("The identity proof did not arrive in time.")}},
     {EndReason::TooSlowToProve,          {"MV-H17", L10N_MARK("The host was busy, and this connection was the slowest to prove itself.")}},
     {EndReason::Banned,                  {"MV-H18", L10N_MARK("You are banned from this server.")}},
-    {EndReason::BannedByHost,            {"MV-H19", L10N_MARK("The host banned you.")}},
-    {EndReason::KickedByHost,            {"MV-H20", L10N_MARK("The host kicked you.")}},
+    // A guest may kick and ban too: these two name nobody, and the close's own text names the maker.
+    {EndReason::BannedByHost,            {"MV-H19", L10N_MARK("You were banned.")}},
+    {EndReason::KickedByHost,            {"MV-H20", L10N_MARK("You were kicked.")}},
     {EndReason::HostFull,                {"MV-H21", L10N_MARK("The server is full.")}},
     {EndReason::GameVersionRefused,      {"MV-H22", L10N_MARK("The host plays a different version of the game.")}},
     {EndReason::BuildMismatch,           {"MV-H23", L10N_MARK("Your mod build differs from the host's.")}},
@@ -86,8 +94,8 @@ constexpr Row kRows[] = {
     {EndReason::AcceptFailed,            {"MV-H27", L10N_MARK("The host could not accept the connection.")}},
     {EndReason::HostClosed,              {"MV-H28", L10N_MARK("The host closed the connection.")}},
     {EndReason::ConnectFlood,            {"MV-H29", L10N_MARK("Too many connections from you in a short time. Try again shortly.")}},
-    {EndReason::UnofficialClientRefused, {"MV-H30", L10N_MARK("This server admits only the official Multivoid build. Install the official release (the whole zip).")}},
-    {EndReason::OfficialClientRefused,   {"MV-H31", L10N_MARK("This server runs a modified (unofficial) Multivoid build and admits only modified builds.")}},
+    {EndReason::UnsignedClientRefused,   {"MV-H30", L10N_MARK("This server admits only the Multivoid release build. Install it from the releases page (the whole zip).")}},
+    {EndReason::ReleaseClientRefused,    {"MV-H31", L10N_MARK("This server runs an unsigned Multivoid build and admits only unsigned builds.")}},
     {EndReason::ReliableFlood,           {"MV-H32", L10N_MARK("This machine sent the host more than a player can. Wait ten minutes before joining again.")}},
     {EndReason::RepeatedRequest,         {"MV-H33", L10N_MARK("This machine asked the host for its world a second time in one visit, which this game never does.")}},
     {EndReason::RepeatedWorldReady,      {"MV-H34", L10N_MARK("This machine told the host its world was ready far more often than a join does.")}},
@@ -96,11 +104,15 @@ constexpr Row kRows[] = {
     {EndReason::MalformedTransfer,       {"MV-H37", L10N_MARK("This machine sent the host a malformed transfer.")}},
     {EndReason::WorldNotSent,            {"MV-H38", L10N_MARK("The host could not send its world to this machine.")}},
     {EndReason::MalformedPicture,        {"MV-H39", L10N_MARK("This machine sent the host pictures an honest sender never makes.")}},
+    {EndReason::MalformedJoin,           {"MV-H40", L10N_MARK("Your game sent join data this server could not read. Make sure you both run the same Multivoid build.")}},
+    {EndReason::HostsOwnIdentity,        {"MV-H41", L10N_MARK("You are joining as the same player as the host, so you cannot join. Both games use the same mod folder, so the mod takes them for one player. To play as two players on one PC, give the second game a mod folder of its own (in a mod manager, another profile).")}},
+    {EndReason::WispThrewYouOut,         {"MV-H42", L10N_MARK("A wisp threw you out of the game. You can join again.")}},
+    {EndReason::HostWispQuit,            {"MV-H43", L10N_MARK("A wisp closed the host's game.")}},
     // T -- the transport decided
     {EndReason::Timeout,            {"MV-T01", L10N_MARK("No answer from the host.")}},
     {EndReason::NoRoute,            {"MV-T02", L10N_MARK("No route to the host through its firewall or router.")}},
-    {EndReason::Rendezvous,         {"MV-T03", L10N_MARK("The signaling server could not reach the host.")}},
-    {EndReason::TransportHandshake, {"MV-T04", L10N_MARK("The transport handshake with the host failed.")}},
+    {EndReason::Rendezvous,         {"MV-T03", L10N_MARK("The server list could not reach the host.")}},
+    {EndReason::TransportHandshake, {"MV-T04", L10N_MARK("The connection to the host could not be set up.")}},
     {EndReason::LinkLost,           {"MV-T05", L10N_MARK("The connection was lost.")}},
 };
 
@@ -114,6 +126,9 @@ constexpr int kLast = 127;
 static_assert(V(EndReason::kTransportLast) <= kLast, "the code range is 1..127");
 static_assert(k_ESteamNetConnectionEnd_App_Min + kLast <= k_ESteamNetConnectionEnd_App_Max,
               "every code must fit the transport's application range");
+// A family that grows past its range takes the next one's codes, and the first row found would then speak for both.
+static_assert(V(EndReason::kJoinerLast) < V(EndReason::kHostFirst) && V(EndReason::kHostLast) < V(EndReason::kTransportFirst),
+              "a family of codes runs into the next one");
 // Every enumerator has a row: the families are contiguous, so the row count is the sum of the
 // three spans (the self-test below rules out a duplicated code, which is the other way to reach
 // this count).
@@ -152,6 +167,9 @@ const EndReasonInfo& Describe(EndReason code) {
 
 namespace {
 constexpr char kMaxPlayersKey[] = "max_players=";
+constexpr char kUdpPortKey[] = "udp_port=";
+constexpr char kUdpPortCopy[] = " copy";
+constexpr char kUdpPortProgram[] = " program=";
 }  // namespace
 
 std::string MaxPlayersDetail(int n) { return kMaxPlayersKey + std::to_string(n); }
@@ -167,6 +185,31 @@ bool ReadMaxPlayersDetail(const std::string& detail, int& n) {
         v = v * 10 + (detail[i] - '0');
     }
     n = v;
+    return true;
+}
+
+std::string UdpPortDetail(int port, bool sameProgram, const std::string& program) {
+    std::string out = kUdpPortKey + std::to_string(port);
+    if (sameProgram) out += kUdpPortCopy;
+    else if (!program.empty()) out += kUdpPortProgram + program;
+    return out;
+}
+
+bool ReadUdpPortDetail(const std::string& detail, int& port, bool& sameProgram, std::string& program) {
+    constexpr size_t kKeyLen = sizeof(kUdpPortKey) - 1;
+    constexpr size_t kProgramLen = sizeof(kUdpPortProgram) - 1;
+    if (detail.compare(0, kKeyLen, kUdpPortKey) != 0) return false;
+    size_t i = kKeyLen;
+    int v = 0;
+    while (i < detail.size() && i < kKeyLen + 5 && detail[i] >= '0' && detail[i] <= '9') v = v * 10 + (detail[i++] - '0');
+    if (i == kKeyLen) return false;
+    const std::string rest = detail.substr(i);
+    const bool copy = rest == kUdpPortCopy;
+    const bool named = rest.size() > kProgramLen && rest.compare(0, kProgramLen, kUdpPortProgram) == 0;
+    if (!rest.empty() && !copy && !named) return false;
+    port = v;
+    sameProgram = copy;
+    program = named ? rest.substr(kProgramLen) : std::string();
     return true;
 }
 
@@ -242,6 +285,21 @@ bool RunSelftest() {
         check(!ReadMaxPlayersDetail("max_players=", n) && !ReadMaxPlayersDetail("max_players=2x", n) &&
                   !ReadMaxPlayersDetail("no seat is free yet", n) && n == 7,
               "another cause's detail is not read as a limit", "MV-H21");
+    }
+    {
+        int port = 0;
+        bool copy = false;
+        std::string program;
+        check(ReadUdpPortDetail(UdpPortDetail(47621, true, ""), port, copy, program) && port == 47621 && copy && program.empty(),
+              "another copy's port reads back", "MV-J39");
+        check(ReadUdpPortDetail(UdpPortDetail(65535, false, "a b.exe"), port, copy, program) && port == 65535 && !copy &&
+                  program == "a b.exe",
+              "a program's port reads back", "MV-J39");
+        check(ReadUdpPortDetail(UdpPortDetail(1, false, ""), port, copy, program) && port == 1 && !copy && program.empty(),
+              "a nameless holder's port reads back", "MV-J39");
+        check(!ReadUdpPortDetail("udp_port=", port, copy, program) && !ReadUdpPortDetail("udp_port=5x", port, copy, program) &&
+                  !ReadUdpPortDetail(std::string(kUdpPortShutDetail) + "5", port, copy, program) && port == 1,
+              "another cause's detail is not read as a held port", "MV-J39");
     }
     check(FromTransportEnd(k_ESteamNetConnectionEnd_App_Generic) == EndReason::HostClosed,
           "the bare application code reads as a host close", "MV-H28");

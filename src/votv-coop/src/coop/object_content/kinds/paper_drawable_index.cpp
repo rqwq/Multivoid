@@ -58,7 +58,6 @@ struct Paper {
 std::vector<Paper> g_papers;   // a few: the base's papers and what a player carries
 std::vector<Key>   g_gone;     // keys of papers that died, for the lane
 uint64_t           g_frame = 0;
-bool               g_rtWatched = false;
 bool               g_listening = false;
 bool               g_seeded = false;
 void*              g_cls = nullptr;
@@ -181,19 +180,30 @@ bool ParseClaimKey(const wchar_t* claimKey, Key& key) {
     return true;
 }
 
+void RegisterRtWatch() {
+    // A refusal is final for this game build: one attempt, the outcome said once.
+    if (SG::WatchName(kRowSetRt, kWatchTag, nullptr, &OnSetRtPost))
+        UE_LOGI("paper_drawable_index: the watch on a paper's setRt is registered");
+    else
+        UE_LOGE("paper_drawable_index: the watch on a paper's setRt was refused -- a paper is read at its deadline only");
+}
+
 void IndexTick() {
     ++g_frame;
     RefreshClass();
     if (!g_listening) {
-        OI::AddListener(OI::Listener{nullptr, &OnCreated, &OnDeleted});
-        g_listening = true;
+        g_listening = OI::AddListener(OI::Listener{nullptr, &OnCreated, &OnDeleted});
+        static bool sRefusalSaid = false;
+        if (!g_listening && !sRefusalSaid) {
+            sRefusalSaid = true;
+            UE_LOGE("paper_drawable_index: the object index refused the listener (a drain was running); the next tick retries");
+        }
     }
     // The listener hears births from its registration on; papers listed before it are read once, when the class is there.
     if (g_listening && !g_seeded && g_cls) {
         OI::ForEachInstance(g_cls, &SeedOne, nullptr);
         g_seeded = true;
     }
-    if (!g_rtWatched) g_rtWatched = SG::WatchName(kRowSetRt, kWatchTag, nullptr, &OnSetRtPost);
     // A paper not known yet is read once it is ready: its setRt ran (its key is written by its own init, before), or its deadline
     // passed. Nothing is read while it waits, and nothing once all are known.
     for (size_t i = 0; i < g_papers.size();) {

@@ -17,11 +17,11 @@
 #include "coop/config/config_registry.h"
 #include "coop/element/element.h"
 #include "coop/net/intent_bucket.h"
-#include "coop/net/net_clock.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "coop/props/prop_act_families.h"
+#include "coop/props/prop_act_judge.h"
 #include "coop/props/prop_act_request.h"
 #include "coop/props/prop_synth_key.h"
 
@@ -31,6 +31,7 @@
 #include "ue_wrap/actors/prop_use.h"
 #include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/reflection_props.h"
 #include "ue_wrap/core/types.h"
@@ -95,7 +96,7 @@ void* MountedTorch(void* holder) {
     if (!HoldAt(holder, at)) return nullptr;
     void* best = nullptr;
     float bestSq = kMountedUU * kMountedUU;
-    for (void* t : R::FindObjectsByClass(kTorchClass)) {
+    for (void* t : ue_wrap::object_index::InstancesOf(kTorchClass)) {
         ue_wrap::FVector q{};
         if (!IsClass(t, kTorchClass) || !E::TryGetActorLocation(t, q)) continue;
         const float d = DistSq(q, at);
@@ -110,7 +111,7 @@ void* HolderOf(void* torch, bool ownOnly) {
     if (!IsClass(torch, kTorchClass) || !E::TryGetActorLocation(torch, q)) return nullptr;
     void* best = nullptr;
     float bestSq = kMountedUU * kMountedUU;
-    for (void* h : R::FindObjectsByClass(kHolderClass)) {
+    for (void* h : ue_wrap::object_index::InstancesOf(kHolderClass)) {
         if (!IsClass(h, kHolderClass)) continue;
         void* const* const own = Field<void*>(h, L"torch");
         if (own && *own == torch) return h;
@@ -202,7 +203,7 @@ float NearestHoldUU(void* torch) {
     ue_wrap::FVector q{};
     if (!E::TryGetActorLocation(torch, q)) return -1.f;
     float best = -1.f;
-    for (void* h : R::FindObjectsByClass(kHolderClass)) {
+    for (void* h : ue_wrap::object_index::InstancesOf(kHolderClass)) {
         ue_wrap::FVector at{};
         if (!IsClass(h, kHolderClass) || !HoldAt(h, at)) continue;
         const float d = std::sqrt(DistSq(q, at));
@@ -253,15 +254,13 @@ uint8_t TakeCommit(void*, const PF::Verb&) {
 
 // ---- the host's half ----
 
-N::IntentBucket g_budget[N::kMaxPeers];
-
 std::optional<Tally> Judge(N::Session&, uint8_t slot, const N::PropActRequestPayload& req, void* torch) {
     if (!InRoster(slot)) return Tally::FitFamilyArg;
     for (char b : req.verb)
         if (b != 0) return Tally::FitFamilyArg;
     if (!IsClass(torch, kTorchClass)) return Tally::FitFamilyArg;
     if (!HolderOf(torch, true)) return Tally::FitFamilyRule;   // no holder holds it: a torch, not a mounted one
-    if (!g_budget[slot].Take(kBudget, N::NowMs())) return Tally::FitFamilyBudget;
+    if (!coop::prop_act_judge::TakeBudget(req.family, slot)) return Tally::FitFamilyBudget;
     return std::nullopt;
 }
 
@@ -280,11 +279,7 @@ std::optional<Tally> Apply(uint8_t slot, void* torch) {
 // An aborted take changed nothing on either copy.
 void Aborted(uint8_t, void*) {}
 
-void OnPeerGone(uint8_t slot) {
-    if (InRoster(slot)) g_budget[slot].Reset();
-}
 void OnDisconnect() {
-    for (N::IntentBucket& b : g_budget) b.Reset();
     g_replaying = nullptr;
     g_noRunSaid = false;
     g_rekeyed.Set(nullptr);
@@ -297,7 +292,7 @@ const PF::WatchDef kWatches[] = {{kRowTake, kTagTake, &PreTake, "a torch taken f
                                  {kRowBegin, kTagBegin, &PreBegin, "a torch holder's own torch", kDeadBegin}};
 const PF::Family kTorchTake = {
     static_cast<uint8_t>(N::PropActFamily::TorchTake), "torch take", EL::ElementType::Prop, PF::Apply::AtCommit, kWatches, 2,
-    &RunTake, &TakeCommit, &Judge, nullptr, &Apply, &Aborted, nullptr, &OnPeerGone, &OnDisconnect};
+    &RunTake, &TakeCommit, &Judge, nullptr, &Apply, &Aborted, nullptr, nullptr, &OnDisconnect, kBudget};
 const PF::Registrar kRegister(kTorchTake);
 
 }  // namespace

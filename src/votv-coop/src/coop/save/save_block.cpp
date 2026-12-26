@@ -2,6 +2,9 @@
 
 #include "coop/save/save_block.h"
 
+#include "coop/player/level_visit.h"
+#include "ue_wrap/actors/vitals.h"
+
 #include "coop/net/session.h"
 #include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/log.h"
@@ -29,15 +32,17 @@ std::atomic<coop::net::Session*> g_session{nullptr};
 // and written as its real byte and bit).
 ue_wrap::CachedObjRef g_gm;
 
+std::atomic<uint64_t> g_blocked{0};
+
 void LogBlockedSave(const wchar_t* slot) {
     // Throttle: the first few blocks + every 20th. Autosave fires every few
     // minutes so this is naturally sparse, but a forced-save loop shouldn't
     // be able to flood the log.
-    static std::atomic<uint64_t> sCount{0};
-    const uint64_t n = sCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t n = g_blocked.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n > 3 && (n % 20) != 0) return;
-    UE_LOGI("save_block: BLOCKED client world-save to slot '%ls' (block #%llu) -- host-only "
-            "persistence; client save left untouched", slot, static_cast<unsigned long long>(n));
+    UE_LOGI("save_block: BLOCKED client world-save to slot '%s' (block #%llu) -- host-only "
+            "persistence; client save left untouched", ue_wrap::log::Text(slot).c_str(),
+            static_cast<unsigned long long>(n));
 }
 
 // The world a client plays in is a mirror of the host's, and it can outlive the session that
@@ -59,21 +64,27 @@ bool MirrorWorldIsCurrent() {
 // Cancelling returns false to the Blueprint save flow -- "the save did not happen", which is
 // honest -- and the on-disk .sav is never opened, so the client's pre-coop world save is preserved
 // byte for byte.
-bool WorldSaveGate(void* /*saveObject*/, const wchar_t* slotName) {
+bool WorldSaveGate(void* saveObject, const wchar_t* slotName) {
     coop::net::Session* s = g_session.load(std::memory_order_acquire);
     const bool client = s && s->running() && s->role() == coop::net::Role::Client;
-    if (!client && !MirrorWorldIsCurrent()) return true;
+    if (!client && !MirrorWorldIsCurrent()) {
+        // The host in a visited map is saved where it goes back to (a cave's entrance): a reload starts it there.
+        if (float x, y, z; coop::level_visit::ReturnSpot(x, y, z)) ue_wrap::vitals::WritePlayerTransform(saveObject, x, y, z, 0.f);
+        return true;
+    }
     LogBlockedSave(slotName);
     return false;
 }
 
 }  // namespace
 
+unsigned long long BlockedSaves() { return g_blocked.load(std::memory_order_relaxed); }
+
 void Install(coop::net::Session* session) {
     if (!session) return;  // session not ready yet -- retry next pump tick
     g_session.store(session, std::memory_order_release);
-    // The gate first, so the detour never arms without it; the hook's own install retries until
-    // saveSlot_C is loaded and is a cheap latch after that.
+    // The gate first: once the class is known the detour asks it of every world save. The hook's own
+    // install retries until saveSlot_C is loaded and is a cheap latch after that.
     ue_wrap::save_to_slot_hook::SetGate(&WorldSaveGate);
     ue_wrap::save_to_slot_hook::Install();
 }

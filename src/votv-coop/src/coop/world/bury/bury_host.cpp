@@ -99,11 +99,11 @@ bool g_streamSaid = false;
 uint32_t g_unplaced = 0;                       // mounds whose class reads and place does not: no row can be made
 uint32_t g_waitGaveUp = 0;                     // grab rows still waiting for their prop's element id when the prop snapshot ended
 uint32_t g_forceWaitId = 0;                    // the grab row the forcing row holds (0: none yet)
-std::atomic<uint32_t> g_minted{0};             // the prop lane's mints since the last tick (its callback may run on any thread)
+std::atomic<uint32_t> g_minted{0};             // the prop lane's mints since the last tick
 
 UE_FACT_FN(kRowPullOut, "bury", L"dirthole_item_C", L"pullOut", Declared);
 constexpr int kTagPullOut = 0x4252504F;  // 'BRPO'
-bool g_pullWatched = false;
+bool g_pullWatchedTried = false;
 
 BirthHook g_birthHook = nullptr;   // the bury drill's (SetBirthHook)
 DrainHook g_drainHook = nullptr;   // the bury drill's (SetDrainHook)
@@ -504,7 +504,8 @@ void DrainSlot(int slot) {
     coop::bury_hole_host::OnMoundsLive(slot);   // its holes follow its mounds
 }
 
-// The prop lane's mint of a host prop's element id, any thread: it only says "a mint happened"; the tick asks the grab mounds that wait.
+// The prop lane's mint of a host prop's element id: it only says "a mint happened"; the tick asks the grab mounds
+// that wait.
 void OnPropMinted(void*, coop::element::ElementId) { g_minted.store(1, std::memory_order_release); }
 bool g_mintSubscribed = false;
 
@@ -513,7 +514,14 @@ bool g_mintSubscribed = false;
 void Install(coop::net::Session* session) {
     g_session = session;
     coop::host_spawn_watcher::RegisterFamily(&IsMoundClass, &OnBirth, &OnDrain);
-    if (!g_pullWatched) g_pullWatched = sg::WatchName(kRowPullOut, kTagPullOut, &OnPullPre, &OnPullPost);
+    if (!g_pullWatchedTried) {
+        g_pullWatchedTried = true;
+        // A refusal is final for this game build: one attempt, the outcome said once.
+        if (sg::WatchName(kRowPullOut, kTagPullOut, &OnPullPre, &OnPullPost))
+            UE_LOGI("bury_host: the watch on %ls::%ls is registered", (kRowPullOut).Class(), (kRowPullOut).Name());
+        else
+            UE_LOGE("bury_host: the watch on %ls::%ls was refused", (kRowPullOut).Class(), (kRowPullOut).Name());
+    }
     if (!g_mintSubscribed && session && session->role() == N::Role::Host) {   // only a host's prop lane mints
         g_mintSubscribed = true;   // asked once: a full table is final, and said
         if (!coop::prop_element_tracker::SubscribeHostPropExpressed(&OnPropMinted))

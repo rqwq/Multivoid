@@ -53,13 +53,12 @@ std::atomic<bool> g_countOn{false};
 namespace detail {
 Entry g_fnTable[kSlots];
 Entry g_nameTable[kSlots];
+NameWatch g_nameList[kMaxKeyed];
+std::atomic<int> g_nameListCount{0};
 std::atomic<int> g_fnWatches{0};
 std::atomic<int> g_nameWatches{0};
-std::atomic<int> g_namesPending{0};
-std::atomic<int> g_unjudged{0};
-std::uint64_t g_judgedAtClassSet = 0;
-int g_fnKeyed = 0;
-int g_nameKeyed = 0;
+std::atomic<int> g_fnKeyed{0};
+std::atomic<int> g_nameKeyed{0};
 std::mutex g_regMutex;
 }  // namespace detail
 
@@ -102,13 +101,16 @@ struct ActiveScope {
     ActiveScope* prev;
     int prevTag; void* prevObject; void* prevFunction; const wchar_t* prevName;
     void* self;     // the body THIS node published, so a walk reads each node without re-deriving
+    void* on;       // the object it runs on
     void* caller;   // PreviousFrame->Node: WHO called this body, which a verb shared by several
                     // callers needs to tell a player's route from the world's own
     uintptr_t bits; // the scope mark the PREs of this call put on it (MarkScope)
+    uintptr_t chain;  // and the OR of its own and every outer body's (ChainBits)
     ActiveScope(int tag, void* object, void* function, const wchar_t* name, void* callerFunction,
                 uintptr_t markBits)
         : prev(t_activeHead), prevTag(t_tag), prevObject(t_object), prevFunction(t_function),
-          prevName(t_name), self(function), caller(callerFunction), bits(markBits) {
+          prevName(t_name), self(function), on(object), caller(callerFunction), bits(markBits),
+          chain(markBits | (t_activeHead ? t_activeHead->chain : 0)) {
         ++t_depth; t_tag = tag; t_object = object; t_function = function; t_name = name;
         t_activeHead = this;
     }
@@ -159,7 +161,7 @@ bool FireTable(Entry* table, std::uint64_t key, const Call& base, bool post) {
         if (k == 0) break;
         if (k != key) continue;
         Entry& e = table[i];
-        if (!e.enabled.load(std::memory_order_acquire) || !e.resolved.load(std::memory_order_acquire)) continue;
+        if (!e.enabled.load(std::memory_order_acquire)) continue;
         if (OtherOwner(e, base.function, owner)) continue;
         Call call = base;
         call.tag = e.tag;
@@ -182,8 +184,7 @@ const Entry* FirstMatch(Entry* table, std::uint64_t key, void* fn) {
     for (int i = SlotOf(key), n = 0; n < kSlots; ++n, i = (i + 1) & (kSlots - 1)) {
         const std::uint64_t k = table[i].key.load(std::memory_order_acquire);
         if (k == 0) return nullptr;
-        if (k == key && table[i].enabled.load(std::memory_order_acquire) &&
-            table[i].resolved.load(std::memory_order_acquire) && !OtherOwner(table[i], fn, owner))
+        if (k == key && table[i].enabled.load(std::memory_order_acquire) && !OtherOwner(table[i], fn, owner))
             return &table[i];
     }
     return nullptr;
@@ -200,6 +201,7 @@ __declspec(noinline) std::uintptr_t __fastcall LoopDetour(void* ctx, void* stack
         if (GT::IsGameThread()) g_callsGT.fetch_add(1, std::memory_order_relaxed);
     }
     void* fn = Read<void*>(stack, P::off::FFrame_Node);
+    if (!fn) return g_trampoline(ctx, stack, result);   // a frame that names no function is nobody's watch
     const std::uint64_t fnKey = reinterpret_cast<std::uintptr_t>(fn);
     const Entry* hit = g_fnWatches.load(std::memory_order_relaxed) > 0 ? FirstMatch(g_fnTable, fnKey, fn) : nullptr;
     std::uint64_t nameKey = 0;
@@ -215,15 +217,19 @@ __declspec(noinline) std::uintptr_t __fastcall LoopDetour(void* ctx, void* stack
         return g_trampoline(ctx, stack, result);
     }
     g_matched.fetch_add(1, std::memory_order_relaxed);
-    // A watched body nested this deep is a loop (a Blueprint re-entering itself through a watched call): said once, with
-    // the body, its object's class and the watch, before the stack runs out.
+    // A watched body nested this deep is a loop (a Blueprint re-entering itself through a watched call, as lib_C::End does
+    // for a bare npc_orborb_C or screamingCorpse_C): said once, with the body, its object's class and the watch, and the
+    // body is not run, so the loop unwinds instead of overflowing the stack and taking the game (and the session) down.
     if (t_depth >= g_loopNestDepth.load(std::memory_order_relaxed)) {
         if (!g_loopSaid.exchange(true, std::memory_order_relaxed)) {
             void* const obj = Read<void*>(stack, P::off::FFrame_Object);
-            UE_LOGE("script_gate: watched calls nested %d deep -- body '%ls' on a %ls, watch '%ls' tag=%d", t_depth,
+            UE_LOGE("script_gate: watched calls nested %d deep -- body '%ls' on a %ls, watch '%ls' tag=%d; the loop is "
+                    "broken here (the body is not run)", t_depth,
                     fn ? R::ToString(R::NameOf(fn)).c_str() : L"<null>", obj ? R::ClassNameOf(obj).c_str() : L"<null>",
                     hit->name ? hit->name : L"<unnamed>", hit->tag);
         }
+        g_cancelled.fetch_add(1, std::memory_order_relaxed);
+        return 0;
     }
 
     Call call{};
@@ -336,32 +342,29 @@ namespace detail {
 
 // Registration under the mutex: an idempotent re-register re-enables the same slot; a new pair
 // takes the first empty slot of the probe chain. `enabled` false keeps an entry for a later re-register
-// without firing it. Returns false when the chain is full.
-bool Register(Entry* table, std::atomic<int>& count, int& keyed, std::uint64_t key, int tag,
+// without firing it. `slotOut`, when given, receives the entry's slot. Returns false when the chain is full.
+bool Register(Entry* table, std::atomic<int>& count, std::atomic<int>& keyed, std::uint64_t key, int tag,
               PreFn pre, PostFn post, const wchar_t* name, const wchar_t* className,
-              std::uint64_t classKey, bool resolved, bool enabled, bool unjudged) {
+              std::uint64_t classKey, bool enabled, int* slotOut) {
     for (int i = SlotOf(key), n = 0; n < kSlots; ++n, i = (i + 1) & (kSlots - 1)) {
         Entry& e = table[i];
         const std::uint64_t k = e.key.load(std::memory_order_relaxed);
-        // A dead entry keeps its literals for the settled question and is never enabled again: a re-watch of it
-        // takes a slot of its own, which dies the same way.
         if (k == key && e.tag == tag && e.pre == pre && e.post == post && e.name == name &&
-            e.className == className && !e.dead.load(std::memory_order_relaxed)) {
+            e.className == className) {
             if (enabled && !e.enabled.exchange(true, std::memory_order_release))
                 count.fetch_add(1, std::memory_order_release);
+            if (slotOut) *slotOut = i;
             return true;
         }
         if (k != 0) continue;
-        if (keyed >= kMaxKeyed) return false;
+        if (keyed.load(std::memory_order_relaxed) >= kMaxKeyed) return false;
         e.tag = tag; e.pre = pre; e.post = post; e.name = name;
         e.className = className; e.classKey = classKey;
-        e.resolved.store(resolved, std::memory_order_relaxed);
         e.enabled.store(enabled, std::memory_order_relaxed);
-        e.unjudged.store(unjudged, std::memory_order_relaxed);
         e.key.store(key, std::memory_order_release);   // published last: the reader sees a whole entry
-        ++keyed;
+        keyed.fetch_add(1, std::memory_order_relaxed);
         if (enabled) count.fetch_add(1, std::memory_order_release);
-        if (unjudged) g_unjudged.fetch_add(1, std::memory_order_relaxed);
+        if (slotOut) *slotOut = i;
         return true;
     }
     return false;
@@ -408,7 +411,7 @@ bool WatchFn(void* ufunction, int tag, PreFn pre, PostFn post) {
         UE_LOGW("script_gate: %p has no bytecode; the watch can never fire", ufunction);
     std::lock_guard<std::mutex> lk(g_regMutex);
     const bool ok = Register(g_fnTable, g_fnWatches, g_fnKeyed, reinterpret_cast<std::uintptr_t>(ufunction),
-                             tag, pre, post, nullptr, nullptr, 0, /*resolved=*/true);
+                             tag, pre, post, nullptr, nullptr, 0);
     if (!ok) UE_LOGE("script_gate: watch table full (%d keyed slots) -- cannot watch %p", kMaxKeyed, ufunction);
     return ok;
 }
@@ -497,6 +500,18 @@ uintptr_t ScopeBits(void* function) {
     return 0;
 }
 
+uintptr_t ChainBits() { return t_activeHead ? t_activeHead->chain : 0; }
+
+int FindMarkedScope(void* object, uintptr_t mask, uintptr_t* bits) {
+    int depth = t_depth;
+    for (const ActiveScope* s = t_activeHead; s; s = s->prev, --depth)
+        if (s->on == object && (s->bits & mask)) {
+            if (bits) *bits = s->bits;
+            return depth;
+        }
+    return 0;
+}
+
 uintptr_t ScopeBitFor(const void* owner) {
     UE_ASSERT_GAME_THREAD("script_gate::ScopeBitFor");
     constexpr int kBits = 64;
@@ -563,9 +578,16 @@ Stats GetStats() {
     s.offGameThread = g_offGT.load(std::memory_order_relaxed);
     s.faults = g_faults.load(std::memory_order_relaxed);
     s.watches = g_fnWatches.load(std::memory_order_relaxed);
-    // Live name watches: the enabled count less the placeholders still waiting for their name.
-    s.nameWatches = g_nameWatches.load(std::memory_order_relaxed) - g_namesPending.load(std::memory_order_relaxed);
-    s.nameKeyed = g_nameKeyed;     // written on the game thread only, read there by the perf probe
+    // Live name watches, counted from the list: a cold caller, and the two counters' difference reads low
+    // for a record retired while its watch stood.
+    const int listed = g_nameListCount.load(std::memory_order_acquire);
+    for (int i = 0; i < listed; ++i) {
+        const NameWatch& w = g_nameList[i];
+        if (w.enabled.load(std::memory_order_acquire) &&
+            w.state.load(std::memory_order_acquire) == static_cast<int>(NameState::Live))
+            ++s.nameWatches;
+    }
+    s.nameKeyed = g_nameKeyed.load(std::memory_order_relaxed);
     s.nameKeyedCap = kMaxKeyed;
     s.enabled = g_enabled.load(std::memory_order_relaxed);
     s.installed = g_installed.load(std::memory_order_relaxed);

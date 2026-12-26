@@ -16,6 +16,8 @@
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
 #include "coop/session/net_pump.h"  // IsInAnnouncedWorld: an ATV of a world still loading is not asked about
+#include "coop/world/act_sounds.h"
+#include "coop/world/sound_relay.h"  // the sender's press is heard at the device
 #include "ue_wrap/core/hot_path_guard.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
@@ -70,7 +72,6 @@ constexpr const wchar_t* kWheelClass   = L"prop_atvWheel_C";
 std::atomic<coop::net::Session*> g_session{nullptr};
 bool g_watchAsked = false;
 uint32_t g_registered = 0;  // bit i: row i's watch registered (game thread)
-bool g_settled = false;
 Stats g_stats{};
 
 // HOST, per sender: its budget. The part a fit or stow spends is counted by hand_spend, one use per hold.
@@ -379,17 +380,6 @@ void Install(coop::net::Session* session) {
     UE_LOGI("atv_part: %d/%d ATV watches registered by class and name", watched, kRowCount);
 }
 
-void SettleWatches() {
-    if (g_settled || !g_registered) return;
-    for (int i = 0; i < kRowCount; ++i)
-        if ((g_registered & (1u << i)) && !sg::NameWatchSettled(*kRows[i], kTagPart)) return;
-    g_settled = true;
-    for (int i = 0; i < kRowCount; ++i)
-        if ((g_registered & (1u << i)) && !sg::NameWatchLive(*kRows[i], kTagPart))
-            UE_LOGW("atv_part: the watch on ATV_C::%ls settled dead -- a client's %s changes only its own copy",
-                    kRows[i]->Name(), kRowTag[i]);
-}
-
 void OnIntent(coop::net::Session& session, const coop::net::AtvPartIntentPayload& payload, uint8_t senderSlot) {
     UE_ASSERT_GAME_THREAD("atv_part_intent::OnIntent");
     if (session.role() != coop::net::Role::Host || senderSlot < 1 || senderSlot >= coop::net::kMaxPeers) return;
@@ -437,7 +427,16 @@ void OnIntent(coop::net::Session& session, const coop::net::AtvPartIntentPayload
     }
     Got got = Got::kNothing;
     if (!why) {
-        got = Run(view.actor, payload, snap, senderSlot);
+        if (coop::act_sounds::Off()) {
+            got = Run(view.actor, payload, snap, senderSlot);
+        } else {
+            // The bolt's sound is the host's copy's alone and is heard at the ATV by all; the sender's own copy ends the
+            // hold (resetUnscrew), whose toolbox sound its machine sends.
+            coop::sound_relay::ScopedSuppress2D quiet;
+            got = Run(view.actor, payload, snap, senderSlot);
+            if (const int placed = quiet.PlaceForAll(view.actor, L"car_fix"))
+                UE_LOGI("atv_part: %d sound(s) of slot %u's ask played at the ATV", placed, static_cast<unsigned>(senderSlot));
+        }
         if (got == Got::kNothing) why = "the change did not take on the host's copy";
     }
     if (why) {

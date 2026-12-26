@@ -33,7 +33,7 @@ namespace sg = ue_wrap::script_gate;
 UE_FACT_FN(kRowGrabPrelude, "coast_grab", L"prop_C", L"playerGrabbed_pre", Declared);
 constexpr int kTag = 0x43474201;  // 'CGB'
 
-bool g_watched = false, g_settled = false;
+bool g_watched = false;
 uint32_t g_yields = 0, g_retakes = 0;
 void* g_looked = nullptr;   // the copy this player's look took from the coast, until it is taken or looked away from
 uint64_t g_awaySince = 0;   // when the look last left it (0: on it)
@@ -60,6 +60,8 @@ struct NailEndAsk {
     void* actor;
     bool found;
 };
+}  // namespace
+
 bool IsNailEnd(void* actor) {
     NailEndAsk ask{actor, false};
     ue_wrap::nail::ForEachLiveNail(
@@ -72,6 +74,8 @@ bool IsNailEnd(void* actor) {
         &ask);
     return ask.found;
 }
+
+namespace {
 
 bool Off() {
     // The drill's red arm: no yield, so a coasting copy stays parked under the look and the grab.
@@ -123,7 +127,8 @@ void Look() {
         // The game asks a prop's lookAt again only when what the player looks at changes, so the answer it took while
         // the copy was parked (no) would stand: its cached look-at is cleared, and its next look asks again.
         ue_wrap::engine::WriteMainPlayerLookAtActor(me, nullptr);
-    } else if (at && !justLetGo && coop::prop_rest_park::IsParked(at) && !IsNailEnd(at) && coop::prop_rest_park::YieldToLook(at)) {
+    } else if (at && !justLetGo && coop::prop_rest_park::IsParked(at) &&
+               !coop::prop_rest_park::IsLocked(at) && !IsNailEnd(at) && coop::prop_rest_park::YieldToLook(at)) {
         // client_park_rest: a copy parked at the host's rest is given its physics, asleep, while it is looked at; the rest park
         // takes it back once the look leaves without a grab (prop_rest_park).
         ++g_yields;
@@ -150,18 +155,13 @@ bool LookWouldTake(void* actor) {
            !coop::prop_drive_stream::RelayedRows(actor);
 }
 
+void Install() {
+    if (!g_watched && !(g_watched = sg::WatchName(kRowGrabPrelude, kTag, &OnPreludePre, nullptr)))
+        UE_LOGE("coast_grab: the gate took no watch on a prop's grab prelude");
+}
+
 void Tick(const coop::net::Session& session) {
     if (session.role() == coop::net::Role::Client || HostLookYield()) Look();
-    if (!g_watched) {
-        if (!sg::WatchName(kRowGrabPrelude, kTag, &OnPreludePre, nullptr)) return;
-        g_watched = true;
-    }
-    if (g_settled) return;
-    sg::ResolvePendingNames();
-    if (!sg::NameWatchSettled(kRowGrabPrelude, kTag)) return;
-    g_settled = true;
-    if (sg::NameWatchLive(kRowGrabPrelude, kTag)) UE_LOGI("coast_grab: the watch on a prop's grab prelude is live");
-    else UE_LOGE("coast_grab: the grab prelude watch is not live -- a coasting prop cannot be taken until it rests");
 }
 
 void OnDisconnect() {

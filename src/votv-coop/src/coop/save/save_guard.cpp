@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <functional>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -25,8 +27,18 @@ namespace {
 // meaningful one (taken before ANY coop state existed).
 std::atomic<bool> g_done{false};
 
-// Bound disk use: keep only the newest N timestamped backups.
-constexpr int kKeepBackups = 3;
+// Bound disk use: the newest complete backups, and as many that are not whole. An entry that fails at every start leaves no
+// new complete backup, and the partial ones are then the only copies of the recent world.
+constexpr size_t kKeepComplete = 3;
+constexpr size_t kKeepPartial = 3;
+
+// What a backup's directory ends with until every entry of the save directory is in it.
+constexpr wchar_t kPartialSuffix[] = L"_partial";
+
+bool IsPartial(const std::wstring& name) {
+    const size_t n = std::size(kPartialSuffix) - 1;
+    return name.size() >= n && name.compare(name.size() - n, n, kPartialSuffix) == 0;
+}
 
 std::wstring TimestampNow() {
     SYSTEMTIME st{};
@@ -37,25 +49,97 @@ std::wstring TimestampNow() {
     return buf;
 }
 
-// Keep only the newest kKeepBackups timestamped dirs under coop_backup\.
-// Names are zero-padded timestamps, so lexicographic sort == chronological.
 void PruneOld(const fs::path& backupRoot) {
     std::error_code ec;
-    std::vector<fs::path> dirs;
+    std::vector<std::wstring> names;
     for (auto it = fs::directory_iterator(backupRoot, ec);
          !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        if (it->is_directory(ec)) dirs.push_back(it->path());
+        std::error_code entryEc;
+        if (it->is_directory(entryEc)) names.push_back(it->path().filename().wstring());
     }
-    if (dirs.size() <= static_cast<size_t>(kKeepBackups)) return;
-    std::sort(dirs.begin(), dirs.end());
-    const size_t toRemove = dirs.size() - static_cast<size_t>(kKeepBackups);
-    for (size_t i = 0; i < toRemove; ++i) {
+    for (const std::wstring& name : ToPrune(std::move(names))) {
         std::error_code rec;
-        fs::remove_all(dirs[i], rec);
+        fs::remove_all(backupRoot / name, rec);
+    }
+}
+
+// One copy: what is missing from it is counted here and, unless `quiet`, said.
+struct Copy {
+    bool quiet = false;
+    bool whole = true;
+
+    void Lost(const fs::path& what, const std::error_code& ec) {
+        whole = false;
+        if (!quiet)
+            UE_LOGW("save_guard: copy of '%ls' failed (%s) -- the backup is not complete", what.filename().c_str(),
+                    ec.message().c_str());
+    }
+};
+
+// Every file of the player's key, whatever follows the name: the key, a set-aside one, a temporary. A
+// backup is a folder people send, so none goes into it, wherever it lies.
+bool IsKeyFile(const fs::path& file) {
+    static constexpr wchar_t kStem[] = L"multivoid_identity";
+    return ::_wcsnicmp(file.filename().c_str(), kStem, sizeof(kStem) / sizeof(kStem[0]) - 1) == 0;
+}
+
+// The tree under `from`, made under `to`, without the key's files. A file that fails is
+// counted as lost and the rest goes on. A folder that is a link is copied as what it leads to.
+void CopyTree(const fs::path& from, const fs::path& to, Copy& copy, std::error_code& ec) {
+    fs::create_directories(to, ec);
+    if (ec) return;
+    for (auto it = fs::recursive_directory_iterator(from, fs::directory_options::follow_directory_symlink, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const fs::path target = to / it->path().lexically_relative(from);
+        std::error_code cec;
+        if (it->is_directory(cec))
+            fs::create_directories(target, cec);
+        else if (it->is_regular_file(cec) && !IsKeyFile(it->path()))
+            fs::copy_file(it->path(), target, fs::copy_options::overwrite_existing, cec);
+        if (cec) copy.Lost(it->path(), cec);
     }
 }
 
 }  // namespace
+
+// Which of the backup directories go. Names are zero-padded timestamps, so lexicographic sort == chronological. The two
+// kinds are counted apart: a run of partial backups never pushes a complete one out.
+std::vector<std::wstring> ToPrune(std::vector<std::wstring> names) {
+    std::sort(names.begin(), names.end(), std::greater<>());
+    std::vector<std::wstring> gone;
+    size_t complete = 0, partial = 0;
+    for (std::wstring& name : names) {
+        const bool kept = IsPartial(name) ? ++partial <= kKeepPartial : ++complete <= kKeepComplete;
+        if (!kept) gone.push_back(std::move(name));
+    }
+    return gone;
+}
+
+bool CopySaves(const fs::path& saves, const fs::path& into, size_t& files, uintmax_t& bytes, bool quiet) {
+    // Every top-level entry EXCEPT coop_backup itself (never recurse into our own backups) and a
+    // `multivoid` folder, which build 397 left in SaveGames and which holds the password and the bans.
+    // Covers <slot>.sav, data.sav, b_*.sav, and the _bin\ asset dir. Best-effort per entry: a single
+    // failed copy warns but does not abort the rest -- a partial backup still beats none.
+    Copy copy{quiet};
+    std::error_code ec;
+    for (auto it = fs::directory_iterator(saves, ec);
+         !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        const fs::path p = it->path();
+        if (p.filename() == L"coop_backup") continue;
+        std::error_code cec;
+        if (::_wcsicmp(p.filename().c_str(), L"multivoid") == 0) continue;
+        if (it->is_directory(cec)) {
+            CopyTree(p, into / p.filename(), copy, cec);
+        } else if (it->is_regular_file(cec) && !IsKeyFile(p)) {
+            const uintmax_t sz = fs::file_size(p, cec);
+            fs::copy_file(p, into / p.filename(), fs::copy_options::overwrite_existing, cec);
+            if (!cec) { ++files; bytes += sz; }
+        }
+        if (cec) copy.Lost(p, cec);
+    }
+    if (ec) copy.Lost(saves, ec);
+    return copy.whole;
+}
 
 void BackupSaveOnSessionStart() {
     // The engine's answer, kept from its one game-thread ask at boot (this runs on the bringup thread). Unanswered, the
@@ -76,7 +160,8 @@ void BackupSaveOnSessionStart() {
     }
 
     const fs::path backupRoot = src / L"coop_backup";
-    const fs::path dst = backupRoot / TimestampNow();
+    const std::wstring stamp = TimestampNow();
+    fs::path dst = backupRoot / (stamp + kPartialSuffix);
     fs::create_directories(dst, ec);
     if (ec) {
         UE_LOGW("save_guard: cannot create backup dir '%ls' (%s) -- skipping",
@@ -84,32 +169,16 @@ void BackupSaveOnSessionStart() {
         return;
     }
 
-    // Copy every top-level entry EXCEPT coop_backup itself (never recurse into
-    // our own backups). Covers <slot>.sav, data.sav, b_*.sav, and the _bin\ asset
-    // dir. Best-effort per entry: a single failed copy warns but does not abort
-    // the rest -- a partial backup still beats none.
     size_t files = 0;
     uintmax_t bytes = 0;
-    for (auto it = fs::directory_iterator(src, ec);
-         !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        const fs::path p = it->path();
-        if (p.filename() == L"coop_backup") continue;
-        std::error_code cec;
-        if (it->is_directory(cec)) {
-            fs::copy(p, dst / p.filename(),
-                     fs::copy_options::recursive | fs::copy_options::overwrite_existing, cec);
-        } else if (it->is_regular_file(cec)) {
-            const uintmax_t sz = fs::file_size(p, cec);
-            fs::copy_file(p, dst / p.filename(), fs::copy_options::overwrite_existing, cec);
-            if (!cec) { ++files; bytes += sz; }
-        }
-        if (cec) {
-            UE_LOGW("save_guard: copy of '%ls' failed (%s) -- backup may be incomplete",
-                    p.filename().c_str(), cec.message().c_str());
-        }
+    const bool whole = CopySaves(src, dst, files, bytes);
+    if (whole) {
+        fs::rename(dst, backupRoot / stamp, ec);
+        if (!ec) dst = backupRoot / stamp;
+        else UE_LOGW("save_guard: the complete backup could not take its name (%s)", ec.message().c_str());
     }
 
-    UE_LOGI("save_guard: pre-session save backup -> '%ls' (%zu file(s), %.1f MB)",
+    UE_LOGI("save_guard: pre-session save backup%s -> '%ls' (%zu file(s), %.1f MB)", whole ? "" : " NOT COMPLETE",
             dst.c_str(), files, static_cast<double>(bytes) / (1024.0 * 1024.0));
     PruneOld(backupRoot);
 }

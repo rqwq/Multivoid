@@ -7,6 +7,7 @@
 #include "ue_wrap/actors/prop.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/ufunction_hook.h"
 #include "ue_wrap/engine/world_identity.h"
 
 #include <chrono>
@@ -104,9 +105,13 @@ void NoteEnqueue(void* actor, const std::wstring& cls, const std::wstring& seamK
     if (present) ++g_keyAtSeam;
     if (g_live.size() < kLiveCap)
         g_live[actor] = Entry{cls, present ? seamKey : std::wstring(), containerExtract, ++g_enqSeq};
+    // The Blueprint frame the spawn ran in, when one did: the world logic that made it.
+    const ue_wrap::ufunction_hook::CallerFrame caller = ue_wrap::ufunction_hook::CurrentCallerFrame();
     UE_LOGW("prop_birth_key_probe: ENQUEUE actor=%p cls='%ls' key-at-seam='%ls' container-extract=%d "
-            "world=%p (current %p)",
+            "by %ls.%ls world=%p (current %p)",
             actor, cls.c_str(), present ? seamKey.c_str() : L"<none>", containerExtract ? 1 : 0,
+            caller.function && R::OuterOf(caller.function) ? R::ToString(R::NameOf(R::OuterOf(caller.function))).c_str() : L"native",
+            caller.function ? R::ToString(R::NameOf(caller.function)).c_str() : L"-",
             ue_wrap::world_identity::WorldOf(actor), ue_wrap::world_identity::CurrentWorld());
     g_dirty = true;
 }
@@ -210,6 +215,11 @@ uint64_t EnqueueMark() { return g_enqSeq; }
 std::string ExitSince(const std::wstring& cls, uint64_t mark) {
     const auto it = g_lastExit.find(cls);
     return (it == g_lastExit.end() || it->second.seq <= mark) ? std::string() : it->second.verdict;
+}
+
+int ExitCount(const char* verdict) {
+    const auto it = g_exits.find(verdict ? verdict : "");
+    return it == g_exits.end() ? 0 : it->second;
 }
 
 void Tick() {
